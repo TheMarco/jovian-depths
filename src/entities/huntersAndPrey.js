@@ -1998,11 +1998,12 @@ export class HuntersAndPreySystem {
         b.alarm = Math.max(b.alarm, 0.45);
       }
     } else {
-      // Gently relocate shoal only if it drifted out of view/far away; otherwise steer patrolTarget forward
+      // ONLY relocate a shoal if it is safely OFF-SCREEN behind the camera (>110 deg) or dissolved in far mist (>640m)
       _tmpVecA.subVectors(shoal.center, camPos);
       const cDist = _tmpVecA.length();
       const fwdDot = cDist > 1 ? _tmpVecA.dot(fwd) / cDist : 0;
-      if (cDist > 420 || fwdDot < -0.1) {
+      const isOffscreen = fwdDot < -0.35 || cDist > 640;
+      if (isOffscreen) {
         const shiftX = targetShoalCenter.x - shoal.center.x;
         const shiftY = targetShoalCenter.y - shoal.center.y;
         const shiftZ = targetShoalCenter.z - shoal.center.z;
@@ -2017,6 +2018,16 @@ export class HuntersAndPreySystem {
       shoal.patrolTarget.copy(targetShoalCenter);
     }
 
+    // Helper: check if a world position is safely behind the player (>110 deg, ultra-wide safe!) or dissolved in far mist
+    const isSafelyHidden = (pos) => {
+      _tmpVecA.subVectors(pos, camPos);
+      const dist = _tmpVecA.length();
+      if (dist > 640) return true;
+      if (dist < 1) return false;
+      const dot = _tmpVecA.dot(fwd) / dist;
+      return dot < -0.35;
+    };
+
     // 2. Choose dominant active predator species for current biome (Comb-Dragon vs Storm-Shrike pack)
     const dragonPres = this.combDragons[0]?.presence ?? 0;
     const shrikePres = this.stormShrikes[0]?.presence ?? 0;
@@ -2024,65 +2035,118 @@ export class HuntersAndPreySystem {
 
     const launchOrigin = _tmpVecB
       .copy(camPos)
-      .addScaledVector(fwd, immediateLaunch ? 268 : 352)
-      .addScaledVector(right, immediateLaunch ? -96 : -168)
-      .addScaledVector(up, immediateLaunch ? 30 : 46);
+      .addScaledVector(fwd, immediateLaunch ? 268 : 390)
+      .addScaledVector(right, immediateLaunch ? -96 : -195)
+      .addScaledVector(up, immediateLaunch ? 30 : 48);
 
     const attackDir = _tmpVecA.subVectors(shoal.center, launchOrigin);
     safeNormalizeVec(attackDir, right.x, right.y, right.z);
 
     if (useDragon) {
-      const d = this.combDragons[0];
-      d.pos.copy(launchOrigin);
-      d.dir.copy(attackDir);
-      const speed = immediateLaunch ? d.lungeSpeed * 0.94 : d.cruiseSpeed * 1.25;
-      d.vel.copy(attackDir).multiplyScalar(speed);
-      d.state = immediateLaunch ? STATE_LUNGE : STATE_STALK;
-      d.stateTimer = 0;
-      d.cooldown = 0;
-      d.targetShoalIdx = bestShoalIdx;
-      d.lungeFactor = immediateLaunch ? 0.95 : 0.35;
-      setOrientedQuat(_tmpQuat, d.dir, 0.32, d.right, d.up);
-      _tmpBackDir.copy(d.dir).negate();
-      d.trail.resetAt(
-        _tmpTrailEmitter.copy(d.pos).addScaledVector(_tmpBackDir, d.baseScale * 0.42),
-        _tmpBackDir,
-        d.right,
-        d.up,
-        immediateLaunch ? 3.8 : 2.2,
-        immediateLaunch ? 1.85 : 0.72,
-        immediateLaunch ? 1.55 : 1.15
-      );
+      // Pick an OFF-SCREEN / far Comb-Dragon first so we NEVER yank a visible predator out of view!
+      let candidate = null;
+      let bestHiddenScore = -Infinity;
+      for (let i = 0; i < this.combDragons.length; i++) {
+        const d = this.combDragons[i];
+        if (isSafelyHidden(d.pos)) {
+          const dist = d.pos.distanceTo(camPos);
+          if (dist > bestHiddenScore) {
+            bestHiddenScore = dist;
+            candidate = d;
+          }
+        }
+      }
+
+      if (candidate) {
+        candidate.pos.copy(launchOrigin);
+        candidate.patrolCenter.copy(shoal.center);
+        candidate.dir.copy(attackDir);
+        const speed = immediateLaunch ? candidate.lungeSpeed * 0.94 : candidate.cruiseSpeed * 1.25;
+        candidate.vel.copy(attackDir).multiplyScalar(speed);
+        candidate.state = immediateLaunch ? STATE_LUNGE : STATE_STALK;
+        candidate.stateTimer = 0;
+        candidate.cooldown = 0;
+        candidate.targetShoalIdx = bestShoalIdx;
+        candidate.lungeFactor = immediateLaunch ? 0.95 : 0.35;
+        setOrientedQuat(_tmpQuat, candidate.dir, 0.32, candidate.right, candidate.up);
+        _tmpBackDir.copy(candidate.dir).negate();
+        candidate.trail.resetAt(
+          _tmpTrailEmitter.copy(candidate.pos).addScaledVector(_tmpBackDir, candidate.baseScale * 0.42),
+          _tmpBackDir,
+          candidate.right,
+          candidate.up,
+          immediateLaunch ? 3.8 : 2.2,
+          immediateLaunch ? 1.85 : 0.72,
+          immediateLaunch ? 1.55 : 1.15
+        );
+      } else {
+        // All dragons are currently nearby/visible: NEVER teleport — smoothly steer the nearest one into a live hunt!
+        let nearest = this.combDragons[0];
+        let bestDist = Infinity;
+        for (let i = 0; i < this.combDragons.length; i++) {
+          const dist = this.combDragons[i].pos.distanceTo(shoal.center);
+          if (dist < bestDist) {
+            bestDist = dist;
+            nearest = this.combDragons[i];
+          }
+        }
+        nearest.targetShoalIdx = bestShoalIdx;
+        nearest.cooldown = 0;
+        if (immediateLaunch || nearest.state === STATE_PATROL) {
+          nearest.state = immediateLaunch ? STATE_LUNGE : STATE_STALK;
+          nearest.stateTimer = 0;
+        }
+      }
       return { hunterType: 'comb-dragon', shoalType: shoal.name, targetPos: shoal.center.clone() };
     } else {
-      const pack = this.shrikePacks[0];
-      pack.state = immediateLaunch ? STATE_LUNGE : STATE_STALK;
-      pack.stateTimer = 0;
-      pack.cooldown = 0;
-      pack.targetShoalIdx = bestShoalIdx;
+      // Pick a Storm-Shrike pack where ALL 3 wingmen are safely off-screen/far before relocating
+      let hiddenPack = null;
+      for (let p = 0; p < this.shrikePacks.length; p++) {
+        const pk = this.shrikePacks[p];
+        if (pk.members.every((sr) => isSafelyHidden(sr.pos))) {
+          hiddenPack = pk;
+          break;
+        }
+      }
 
-      for (let m = 0; m < pack.members.length; m++) {
-        const sr = pack.members[m];
-        const slot = sr.slot;
-        sr.pos
-          .copy(launchOrigin)
-          .addScaledVector(right, -slot.lag * 0.8)
-          .addScaledVector(up, slot.vert * 1.2)
-          .addScaledVector(fwd, slot.lat * 0.9);
-        sr.dir.copy(attackDir);
-        const speed = immediateLaunch ? sr.diveSpeed * 0.94 : sr.cruiseSpeed * 1.25;
-        sr.vel.copy(attackDir).multiplyScalar(speed);
-        sr.lungeFactor = immediateLaunch ? 0.95 : 0.35;
+      if (hiddenPack) {
+        hiddenPack.state = immediateLaunch ? STATE_LUNGE : STATE_STALK;
+        hiddenPack.stateTimer = 0;
+        hiddenPack.cooldown = 0;
+        hiddenPack.targetShoalIdx = bestShoalIdx;
 
-        setOrientedQuat(_tmpQuat, sr.dir, 0.36, sr.right, sr.up);
-        _tmpBackDir.copy(sr.dir).negate();
-        const wingSpan = sr.baseScale * 1.05;
-        _tmpWingTipL.copy(sr.pos).addScaledVector(sr.right, -wingSpan).addScaledVector(_tmpBackDir, sr.baseScale * 0.25);
-        _tmpWingTipR.copy(sr.pos).addScaledVector(sr.right, wingSpan).addScaledVector(_tmpBackDir, sr.baseScale * 0.25);
+        for (let m = 0; m < hiddenPack.members.length; m++) {
+          const sr = hiddenPack.members[m];
+          const slot = sr.slot;
+          sr.pos
+            .copy(launchOrigin)
+            .addScaledVector(right, -slot.lag * 0.8)
+            .addScaledVector(up, slot.vert * 1.2)
+            .addScaledVector(fwd, slot.lat * 0.9);
+          sr.dir.copy(attackDir);
+          const speed = immediateLaunch ? sr.diveSpeed * 0.94 : sr.cruiseSpeed * 1.25;
+          sr.vel.copy(attackDir).multiplyScalar(speed);
+          sr.lungeFactor = immediateLaunch ? 0.95 : 0.35;
 
-        const energy = immediateLaunch ? 1.75 : 0.75;
-        sr.trailL.resetAt(_tmpWingTipL, _tmpBackDir, sr.right, sr.up, immediateLaunch ? 3.4 : 2.0, energy, 1.3);
-        sr.trailR.resetAt(_tmpWingTipR, _tmpBackDir, sr.right, sr.up, immediateLaunch ? 3.4 : 2.0, energy, 1.3);
+          setOrientedQuat(_tmpQuat, sr.dir, 0.36, sr.right, sr.up);
+          _tmpBackDir.copy(sr.dir).negate();
+          const wingSpan = sr.baseScale * 1.05;
+          _tmpWingTipL.copy(sr.pos).addScaledVector(sr.right, -wingSpan).addScaledVector(_tmpBackDir, sr.baseScale * 0.25);
+          _tmpWingTipR.copy(sr.pos).addScaledVector(sr.right, wingSpan).addScaledVector(_tmpBackDir, sr.baseScale * 0.25);
+
+          const energy = immediateLaunch ? 1.75 : 0.75;
+          sr.trailL.resetAt(_tmpWingTipL, _tmpBackDir, sr.right, sr.up, immediateLaunch ? 3.4 : 2.0, energy, 1.3);
+          sr.trailR.resetAt(_tmpWingTipR, _tmpBackDir, sr.right, sr.up, immediateLaunch ? 3.4 : 2.0, energy, 1.3);
+        }
+      } else {
+        // Both packs are currently visible: NEVER teleport — smoothly direct Pack 0 into a hunt organically!
+        const pk = this.shrikePacks[0];
+        pk.targetShoalIdx = bestShoalIdx;
+        pk.cooldown = 0;
+        if (immediateLaunch || pk.state === STATE_PATROL) {
+          pk.state = immediateLaunch ? STATE_LUNGE : STATE_STALK;
+          pk.stateTimer = 0;
+        }
       }
       return { hunterType: 'storm-shrike-pack', shoalType: shoal.name, targetPos: shoal.center.clone() };
     }
@@ -2104,7 +2168,7 @@ export class HuntersAndPreySystem {
   // MAIN FRAME UPDATE
   // Returns { nearbyBioCount, activeHuntCount, huntStrikeEvent }
   // --------------------------------------------------------------------------
-  update(dt, elapsed, cameraPos, biome, sonar, stormIntensity, biolumMult, activeBolts) {
+  update(dt, elapsed, cameraPos, biome, sonar, stormIntensity, biolumMult, activeBolts, cameraForward = null) {
     const safeDt = Math.min(Math.max(dt || 0.016, 0.0005), 0.06);
     const t = elapsed || 0;
     const camX = cameraPos ? cameraPos.x : 0;
@@ -2112,7 +2176,12 @@ export class HuntersAndPreySystem {
     const camZ = cameraPos ? cameraPos.z : 0;
     const camPos = _tmpCamPos.set(camX, camY, camZ);
 
-    // 0. Detect floating-origin rebase (4096m step) & infer live flight forward direction
+    // Always track true camera gaze direction when provided (never stale during hover / mouselook!)
+    if (cameraForward && cameraForward.lengthSq() > 0.001) {
+      this._camForward.copy(cameraForward).normalize();
+    }
+
+    // 0. Detect floating-origin rebase (4096m step) & fallback forward inference
     if (!this._initialized) {
       this._lastCameraPos.set(camX, camY, camZ);
     } else {
@@ -2123,7 +2192,7 @@ export class HuntersAndPreySystem {
       if (stepSq > 2600 * 2600) {
         // Floating origin shift -> rebase all entities seamlessly so zero trails stretch!
         this._shiftAllWorldCoords(cdx, cdy, cdz);
-      } else if (stepSq > 0.001 && stepSq < 200 * 200) {
+      } else if (!cameraForward && stepSq > 0.001 && stepSq < 200 * 200) {
         const invLen = 1.0 / Math.sqrt(stepSq);
         _tmpVecA.set(cdx * invLen, cdy * invLen, cdz * invLen);
         this._camForward.lerp(_tmpVecA, 1.0 - Math.exp(-safeDt * 4.5));
@@ -2451,7 +2520,8 @@ export class HuntersAndPreySystem {
         const brz = b.pos.z - camZ;
         const bEdge = computeEdgeFade(brx, bry, brz);
         const combinedFade = bEdge * sh.presence;
-        const renderScale = combinedFade > 0.01 ? b.baseScale * (0.08 + 0.92 * combinedFade) : 0.0001;
+        const smoothPresence = smoothstep(0.0, 0.14, combinedFade);
+        const renderScale = combinedFade > 0.008 ? b.baseScale * smoothPresence * (0.18 + 0.82 * combinedFade) : 0.0001;
 
         setOrientedQuat(_tmpQuat, _tmpForward, b.bank, _tmpRight, _tmpUp);
         _tmpScale.setScalar(renderScale);
@@ -2683,8 +2753,9 @@ export class HuntersAndPreySystem {
       setOrientedQuat(_tmpQuat, d.dir, d.bankAngle, d.right, d.up);
       d.mesh.position.copy(d.pos);
       d.mesh.quaternion.copy(_tmpQuat);
-      const renderScale = d.baseScale * (0.10 + 0.90 * combinedFade);
-      d.mesh.scale.setScalar(renderScale);
+      const smoothPresence = smoothstep(0.0, 0.14, combinedFade);
+      const renderScale = d.baseScale * smoothPresence * (0.18 + 0.82 * combinedFade);
+      d.mesh.scale.setScalar(Math.max(0.0001, renderScale));
 
       const speedNorm = clamp((nextSpd - 20) / 52, 0, 1);
       const bu = d.bodyMat.uniforms;
@@ -2951,8 +3022,9 @@ export class HuntersAndPreySystem {
         setOrientedQuat(_tmpQuat, sr.dir, sr.bankAngle, sr.right, sr.up);
         sr.mesh.position.copy(sr.pos);
         sr.mesh.quaternion.copy(_tmpQuat);
-        const renderScale = sr.baseScale * (0.10 + 0.90 * combinedFade);
-        sr.mesh.scale.setScalar(renderScale);
+        const smoothPresence = smoothstep(0.0, 0.14, combinedFade);
+        const renderScale = sr.baseScale * smoothPresence * (0.18 + 0.82 * combinedFade);
+        sr.mesh.scale.setScalar(Math.max(0.0001, renderScale));
 
         const speedNorm = clamp((nextSpd - 28) / 62, 0, 1);
         const bu = sr.bodyMat.uniforms;
@@ -3005,28 +3077,39 @@ export class HuntersAndPreySystem {
       sf.mat.uniforms.uIntensity.value = sf.intensity;
     }
 
-    // 7. CONTINUOUS FORWARD-HEMISPHERE HUNT DIRECTOR
-    // Ensures players regularly witness breathtaking high-speed chases within 160m–380m ahead!
+    // 7. CONTINUOUS FORWARD-HEMISPHERE HUNT DIRECTOR (Strict No-Pop Guarantee!)
+    // Only stages an OFF-SCREEN predator/shoal when NO visible hunter is already cruising in front of the player!
     this._stageTimer += safeDt;
-    if (this._stageTimer > 4.2) {
+    if (this._stageTimer > 6.5) {
       this._stageTimer = 0;
-      let hasForwardHunt = false;
+      let hasForwardPredator = false;
 
-      for (let s = 0; s < this.shoals.length; s++) {
-        const sh = this.shoals[s];
-        if (sh.presence < 0.25) continue;
-        _tmpVecA.subVectors(sh.center, camPos);
+      for (let i = 0; i < this.combDragons.length; i++) {
+        const d = this.combDragons[i];
+        if (d.presence < 0.22) continue;
+        _tmpVecA.subVectors(d.pos, camPos);
         const dist = _tmpVecA.length();
-        if (dist >= 200 && dist <= 450) {
-          const fwdDot = _tmpVecA.dot(this._camForward) / Math.max(1, dist);
-          if (fwdDot > 0.28 && activeHuntCount > 0) {
-            hasForwardHunt = true;
+        const fwdDot = dist > 1 ? _tmpVecA.dot(this._camForward) / dist : 1;
+        if (dist < 260 || (dist < 560 && fwdDot > 0.08)) {
+          hasForwardPredator = true;
+          break;
+        }
+      }
+      if (!hasForwardPredator) {
+        for (let i = 0; i < this.stormShrikes.length; i++) {
+          const sr = this.stormShrikes[i];
+          if (sr.presence < 0.22) continue;
+          _tmpVecA.subVectors(sr.pos, camPos);
+          const dist = _tmpVecA.length();
+          const fwdDot = dist > 1 ? _tmpVecA.dot(this._camForward) / dist : 1;
+          if (dist < 260 || (dist < 560 && fwdDot > 0.08)) {
+            hasForwardPredator = true;
             break;
           }
         }
       }
 
-      if (!hasForwardHunt) {
+      if (!hasForwardPredator) {
         this._stageForwardHunt(camPos, this._camForward, false);
       }
     }

@@ -896,7 +896,8 @@ function init() {
         lastStormResult.sonar,
         effectiveStorm,
         settings.biolumMultiplier,
-        lastStormResult.activeBolts
+        lastStormResult.activeBolts,
+        flight.forward
       ) || lastHuntResult;
 
       if (lastHuntResult.huntStrikeEvent) {
