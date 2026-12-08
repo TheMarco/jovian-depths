@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>JOVIAN DEPTHS — Inside the Endless Clouds of Jupiter</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3CradialGradient id='g' cx='36%25' cy='32%25' r='68%25'%3E%3Cstop offset='0%25' stop-color='%23ffe3b8'/%3E%3Cstop offset='42%25' stop-color='%23c8743c'/%3E%3Cstop offset='78%25' stop-color='%235a2a1e'/%3E%3Cstop offset='100%25' stop-color='%23160c14'/%3E%3C/radialGradient%3E%3CclipPath id='c'%3E%3Ccircle cx='32' cy='32' r='28'/%3E%3C/clipPath%3E%3C/defs%3E%3Ccircle cx='32' cy='32' r='28' fill='url(%23g)'/%3E%3Cg clip-path='url(%23c)' opacity='0.55'%3E%3Crect x='0' y='15' width='64' height='6' fill='%23f5d4a6'/%3E%3Crect x='0' y='26' width='64' height='7' fill='%238c3921'/%3E%3Crect x='0' y='38' width='64' height='5' fill='%23e8b982'/%3E%3Cellipse cx='40' cy='33' rx='7' ry='4.2' fill='%23d94f2b'/%3E%3C/g%3E%3Ccircle cx='32' cy='32' r='28' fill='none' stroke='%23f2b46d' stroke-opacity='0.45' stroke-width='1.5'/%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@300;400;500;600&family=JetBrains+Mono:wght@300;400;500&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/src/styles/main.css" />
+  </head>
+  <body>
+    <canvas id="jovian-canvas" aria-label="Interactive 3D simulation inside Jupiter's endless volumetric clouds"></canvas>
+
+    <!-- Delicate center flight reticle & sonar ripple indicator -->
+    <div id="reticle" class="reticle" aria-hidden="true">
+      <span class="reticle-ring"></span>
+      <span class="reticle-dot"></span>
+    </div>
+
+    <!-- Minimal Floating Telemetry (Top-Left) -->
+    <aside id="telemetry" class="telemetry" aria-label="Atmospheric telemetry">
+      <div class="telemetry-header">
+        <span class="beacon-dot" id="storm-beacon"></span>
+        <span class="telemetry-kicker">JOVIAN PROBE · INFINITE STRATA</span>
+      </div>
+      <h1 class="biome-title" id="biome-name">AMMONIA CITADELS</h1>
+      <p class="biome-subtitle" id="biome-subtitle">Sunlit Upper Deck · Towering Cumulus</p>
+      <div class="biome-transition" id="biome-transition" hidden aria-live="polite">
+        <span class="biome-transition-text" id="biome-transition-text">DRIFTING &rarr; GREAT RED CYCLONE</span>
+        <span class="biome-transition-track"><span class="biome-transition-fill" id="biome-transition-fill"></span></span>
+      </div>
+      <dl class="telemetry-grid">
+        <div class="metric">
+          <dt>PRESSURE</dt>
+          <dd id="metric-pressure">4.28 <span>BAR</span></dd>
+        </div>
+        <div class="metric">
+          <dt>JET WIND</dt>
+          <dd id="metric-wind">342 <span>KM/H</span></dd>
+        </div>
+        <div class="metric">
+          <dt>THERMAL</dt>
+          <dd id="metric-temp">184 <span>K</span></dd>
+        </div>
+        <div class="metric">
+          <dt>BIO-SIGNALS</dt>
+          <dd id="metric-bio">14 <span>NEAR</span></dd>
+        </div>
+      </dl>
+      <div class="flight-status-row">
+        <span class="status-chip" id="flight-mode-chip">AUTOPILOT CRUISE</span>
+        <span class="status-chip status-chip--subtle" id="fps-chip">60 FPS · HDR</span>
+      </div>
+    </aside>
+
+    <!-- Discreet Top-Right Quick Pill Bar -->
+    <nav class="hud-toolbar" aria-label="Simulation controls">
+      <button type="button" class="pill-btn" id="btn-sonar" title="Emit bioluminescent sonar pulse (Space)">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <circle cx="10" cy="10" r="2.2" fill="currentColor" stroke="none" />
+          <circle cx="10" cy="10" r="5.5" opacity="0.7" />
+          <circle cx="10" cy="10" r="8.6" opacity="0.35" />
+        </svg>
+        <span>Sonar</span>
+      </button>
+
+      <button type="button" class="pill-btn" id="btn-autopilot" aria-pressed="true" title="Toggle Autopilot Cruise (P)">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <path d="M10 2.5L16.5 16.5L10 13.5L3.5 16.5L10 2.5Z" stroke-linejoin="round" />
+        </svg>
+        <span id="autopilot-label">Cruise</span>
+      </button>
+
+      <button type="button" class="pill-btn" id="btn-audio" aria-pressed="false" title="Toggle Soundscape & Music (M)">
+        <svg id="icon-audio-on" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <path d="M3.5 7.5H7L11.5 3.5V16.5L7 12.5H3.5V7.5Z" stroke-linejoin="round" />
+          <path d="M14.2 7.2C15.4 8.5 15.4 11.5 14.2 12.8" stroke-linecap="round" />
+          <path d="M16.5 5C18.6 7.5 18.6 12.5 16.5 15" stroke-linecap="round" opacity="0.55" />
+        </svg>
+        <svg id="icon-audio-off" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" hidden>
+          <path d="M3.5 7.5H7L11.5 3.5V16.5L7 12.5H3.5V7.5Z" stroke-linejoin="round" />
+          <path d="M14 7.5L18 12.5M18 7.5L14 12.5" stroke-linecap="round" />
+        </svg>
+        <span id="audio-label">Audio</span>
+      </button>
+
+      <button type="button" class="pill-btn pill-btn--icon" id="btn-hud" aria-pressed="true" title="Toggle Telemetry HUD (H)" aria-label="Toggle Telemetry HUD">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <path d="M2.2 10C4.2 6.2 7 4.5 10 4.5C13 4.5 15.8 6.2 17.8 10C15.8 13.8 13 15.5 10 15.5C7 15.5 4.2 13.8 2.2 10Z" />
+          <circle cx="10" cy="10" r="2.5" />
+        </svg>
+      </button>
+
+      <button
+        type="button"
+        class="pill-btn pill-btn--accent"
+        id="btn-director"
+        commandfor="director-panel"
+        command="toggle-popover"
+        title="Open Atmosphere & HDR Director"
+      >
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <path d="M3 5.5H17M3 10H17M3 14.5H17" stroke-linecap="round" />
+          <circle cx="7" cy="5.5" r="1.7" fill="currentColor" />
+          <circle cx="13" cy="10" r="1.7" fill="currentColor" />
+          <circle cx="9" cy="14.5" r="1.7" fill="currentColor" />
+        </svg>
+        <span>Director</span>
+      </button>
+    </nav>
+
+    <!-- Collapsible Atmosphere & HDR Director Popover -->
+    <section id="director-panel" popover class="director-panel" aria-label="Atmosphere and HDR Director">
+      <header class="director-header">
+        <div>
+          <h2>Atmosphere Director</h2>
+          <p>Morph strata, storms, HDR &amp; acoustics live</p>
+        </div>
+        <button
+          type="button"
+          class="close-btn"
+          id="btn-close-director"
+          commandfor="director-panel"
+          command="hide-popover"
+          aria-label="Close director panel"
+        >
+          &times;
+        </button>
+      </header>
+
+      <div class="director-body">
+        <div class="control-group">
+          <div class="group-label-row">
+            <span class="group-label">ATMOSPHERIC BIOME · 11 STRATA</span>
+            <span class="group-hint" id="biome-mode-hint">Procedural 3D Drift</span>
+          </div>
+          <div class="biome-grid" role="group" aria-label="Select atmospheric biome">
+            <button type="button" class="biome-chip biome-chip--auto is-active" data-biome="auto">Endless Drift</button>
+            <button type="button" class="biome-chip" data-biome="0">Ammonia Citadels</button>
+            <button type="button" class="biome-chip" data-biome="1">Great Red Cyclone</button>
+            <button type="button" class="biome-chip" data-biome="2">Rose-Gold Alpenglow</button>
+            <button type="button" class="biome-chip" data-biome="3">Turquoise Stratosphere</button>
+            <button type="button" class="biome-chip" data-biome="4">Sulfur Aurora Belt</button>
+            <button type="button" class="biome-chip" data-biome="5">Amber Abyssal Soup</button>
+            <button type="button" class="biome-chip" data-biome="6">Obsidian Supercell</button>
+            <button type="button" class="biome-chip" data-biome="7">Emerald Phosphine</button>
+            <button type="button" class="biome-chip" data-biome="8">Crimson Plasma Squall</button>
+            <button type="button" class="biome-chip" data-biome="9">Crystal Diamond Rain</button>
+            <button type="button" class="biome-chip biome-chip--cosmos" data-biome="10">&#10022; Cosmos Twilight</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="group-label-row">
+            <span class="group-label">WEATHER &amp; EVENTS</span>
+          </div>
+          <div class="action-row">
+            <button type="button" class="action-btn" id="btn-trigger-lightning">
+              <span>&#9889; Trigger Superbolt</span>
+            </button>
+            <button type="button" class="action-btn" id="btn-trigger-whale">
+              <span>&#10023; Call Leviathans</span>
+            </button>
+            <button type="button" class="action-btn action-btn--fx" id="btn-trigger-fx">
+              <span>&#10024; Atmospheric Event</span>
+            </button>
+            <button type="button" class="action-btn action-btn--hunt" id="btn-trigger-hunt" title="Launch a high-speed predator hunt (K)">
+              <span>&#9672; Trigger Hunt</span>
+            </button>
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-meta">
+              <label for="slider-storm">Storm Intensity</label>
+              <output id="out-storm" for="slider-storm">45%</output>
+            </div>
+            <input type="range" id="slider-storm" min="0" max="100" step="1" value="45" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-meta">
+              <label for="slider-density">Cloud Density</label>
+              <output id="out-density" for="slider-density">100%</output>
+            </div>
+            <input type="range" id="slider-density" min="40" max="160" step="1" value="100" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-meta">
+              <label for="slider-turbulence">Smoke Turbulence</label>
+              <output id="out-turbulence" for="slider-turbulence">100%</output>
+            </div>
+            <input type="range" id="slider-turbulence" min="30" max="200" step="1" value="100" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-meta">
+              <label for="slider-fx">Atmospheric FX</label>
+              <output id="out-fx" for="slider-fx">100%</output>
+            </div>
+            <input type="range" id="slider-fx" min="0" max="200" step="1" value="100" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-meta">
+              <label for="slider-wind">Jet Stream Speed</label>
+              <output id="out-wind" for="slider-wind">100%</output>
+            </div>
+            <input type="range" id="slider-wind" min="15" max="250" step="1" value="100" />
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="group-label-row">
+            <span class="group-label">HDR &amp; VOLUMETRIC QUALITY</span>
+          </div>
+          <div class="quality-row" role="group" aria-label="Rendering quality">
+            <button type="button" class="quality-chip" data-quality="medium">Medium</button>
+            <button type="button" class="quality-chip is-active" data-quality="high">High</button>
+            <button type="button" class="quality-chip" data-quality="ultra">Ultra</button>
+            <button type="button" class="quality-chip" data-quality="cinematic">Cinematic</button>
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-meta">
+              <label for="slider-exposure">HDR Exposure</label>
+              <output id="out-exposure" for="slider-exposure">1.15</output>
+            </div>
+            <input type="range" id="slider-exposure" min="60" max="190" step="1" value="115" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-meta">
+              <label for="slider-bloom">HDR Bloom Glow</label>
+              <output id="out-bloom" for="slider-bloom">68%</output>
+            </div>
+            <input type="range" id="slider-bloom" min="0" max="150" step="1" value="68" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-meta">
+              <label for="slider-biolum">Bioluminescence</label>
+              <output id="out-biolum" for="slider-biolum">120%</output>
+            </div>
+            <input type="range" id="slider-biolum" min="30" max="240" step="1" value="120" />
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="group-label-row">
+            <span class="group-label">SPATIAL AUDIO &amp; SCORE</span>
+          </div>
+          <div class="slider-row">
+            <div class="slider-meta">
+              <label for="slider-music">Cosmic Score</label>
+              <output id="out-music" for="slider-music">65%</output>
+            </div>
+            <input type="range" id="slider-music" min="0" max="100" step="1" value="65" />
+          </div>
+          <div class="slider-row">
+            <div class="slider-meta">
+              <label for="slider-sfx">Storm &amp; Bio-Acoustics</label>
+              <output id="out-sfx" for="slider-sfx">80%</output>
+            </div>
+            <input type="range" id="slider-sfx" min="0" max="100" step="1" value="80" />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Subtle Bottom Controls Hint -->
+    <footer id="controls-hint" class="controls-hint" aria-label="Flight controls reference">
+      <span><kbd>WASD</kbd> Fly</span>
+      <span><kbd>Drag / Click</kbd> Look</span>
+      <span><kbd>Q</kbd><kbd>E</kbd> Roll</span>
+      <span><kbd>R</kbd><kbd>F</kbd> Ascend/Dive</span>
+      <span><kbd>Shift</kbd> Boost</span>
+      <span><kbd>Space</kbd> Sonar</span>
+      <span><kbd>V</kbd> Vista</span>
+      <span><kbd>K</kbd> Hunt</span>
+      <span><kbd>[</kbd><kbd>]</kbd> Biomes</span>
+      <span><kbd>P</kbd> Autopilot</span>
+      <span><kbd>H</kbd> HUD</span>
+    </footer>
+
+    <!-- Discreet Entry Splash Overlay (renders transparently over the live volumetric world) -->
+    <div id="entry-overlay" class="entry-overlay">
+      <div class="entry-card">
+        <p class="entry-eyebrow">INFINITE VOLUMETRIC ATMOSPHERE · HDR WEBGL2</p>
+        <h2 class="entry-title">JOVIAN DEPTHS</h2>
+        <p class="entry-desc">
+          No top. No bottom. Drift endlessly through sunlit ammonia citadels, ochre storm canyons,
+          and lightning-torn abyssal supercells teeming with colossal Jovian lifeforms.
+        </p>
+        <div class="entry-actions">
+          <button type="button" id="btn-enter" class="enter-btn">
+            <span>Enter Atmosphere</span>
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+              <path d="M4 10H16M11 5L16 10L11 15" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <button type="button" id="btn-enter-cruise" class="enter-btn enter-btn--ghost">
+            Cinematic Cruise
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
