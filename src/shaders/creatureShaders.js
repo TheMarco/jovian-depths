@@ -341,6 +341,9 @@ ${COMMON_FRAG_HEADER}
 
 uniform sampler2D uAlbedoMap;
 uniform sampler2D uNormalMap;
+uniform sampler2D uMembraneAlbedo;
+uniform sampler2D uMembraneNormal;
+uniform sampler2D uMembraneRoughness;
 uniform float uFloaterStyle; // 0: classic Sagan, 1: tall Cathedral Spire, 2: Armored Ember-Bellows
 
 in vec3 vWorldPos;
@@ -373,6 +376,17 @@ void main() {
   vec3 nCyl = perturbNormal(geoN, vWorldPos, tiledUv, normCyl, normalStrength);
   vec3 nCap = perturbNormal(geoN, vWorldPos, capUv, normCap, normalStrength * 0.75);
   vec3 N = normalize(mix(nCyl, nCap, capBlend));
+
+  // Subtle PATINA 1024² seamless organic membrane micro-texture (veined tissue + micro-normal + roughness)
+  vec2 memUvCyl = vUv * vec2(10.5, 8.0);
+  vec2 memUvCap = vLocalPos.xz * 2.4 + 0.5;
+  vec3 memAlb = mix(texture(uMembraneAlbedo, memUvCyl).rgb, texture(uMembraneAlbedo, memUvCap).rgb, capBlend);
+  vec3 memNrmCyl = texture(uMembraneNormal, memUvCyl).rgb;
+  vec3 memNrmCap = texture(uMembraneNormal, memUvCap).rgb;
+  float memRough = clamp(mix(texture(uMembraneRoughness, memUvCyl).r, texture(uMembraneRoughness, memUvCap).r, capBlend), 0.0, 1.0);
+  vec3 nMemCyl = perturbNormal(N, vWorldPos, memUvCyl, memNrmCyl, mix(0.20, 0.28, vPartMask.x));
+  vec3 nMemCap = perturbNormal(N, vWorldPos, memUvCap, memNrmCap, 0.18);
+  N = normalize(mix(nMemCyl, nMemCap, capBlend));
 
   float angle = atan(vLocalPos.z, vLocalPos.x);
   vec3 nPos = vLocalPos * vec3(2.4, 1.15, 2.4) + vec3(uVariant * 11.3, 0.0, uVariant * 5.7);
@@ -418,6 +432,9 @@ void main() {
 
   vec3 albedo = mix(domeColor, gillBase, vPartMask.x * 0.92);
   albedo = mix(albedo, vec3(0.18, 0.072, 0.048) * (0.75 + bioMottle * 0.45), vPartMask.z * 0.90);
+  // Restrained 0.24 micro-membrane veined albedo blend preserving Sagan ochre/terracotta/ember palette
+  float memVein = dot(memAlb, vec3(0.36, 0.34, 0.30));
+  albedo *= mix(vec3(1.0), mix(vec3(0.84, 0.81, 0.78), memAlb * 1.18, 0.75), 0.24);
 
   vec3 L = normalize(uSunDir);
   float NdotL = dot(N, L);
@@ -430,7 +447,9 @@ void main() {
   vec3 H = normalize(L + V);
   float NdotV = max(dot(N, V), 0.001);
   float fresnel = safePow(1.0 - NdotV, 3.6);
-  float softSheen = safePow(max(dot(N, H), 0.0), mix(10.0, 26.0, isEmber)) * (0.032 + isEmber * 0.08 + uDiamondRain * 0.045) * (1.0 - vPartMask.x * 0.65);
+  float roughSpecMod = mix(1.36, 0.64, memRough);
+  float sheenExp = mix(mix(13.0, 30.0, isEmber), mix(6.5, 16.0, isEmber), memRough);
+  float softSheen = safePow(max(dot(N, H), 0.0), sheenExp) * (0.032 + isEmber * 0.08 + uDiamondRain * 0.045) * roughSpecMod * (1.0 - vPartMask.x * 0.65);
   vec3 sunSpec = uSunColor * softSheen * stormDim;
 
   // Grounded chiaroscuro shadow contrast (deep rich espresso-umber shadow hemisphere vs blazing sunlit crest!)
@@ -444,7 +463,7 @@ void main() {
   // Translucent Honey-Amber / Thermal SSS (extra luscious in Amber Abyssal Soup, Twilight Canyon & Ember-Bellows!)
   vec3 backLightDir = normalize(L + N * 0.48);
   float backScatter = safePow(clamp(dot(V, -backLightDir), 0.0, 1.0), 2.8);
-  float thinness = clamp(0.20 + vPartMask.x * 0.55 + waistShade * 0.25 + fresnel * 0.35, 0.0, 1.0);
+  float thinness = clamp(0.20 + vPartMask.x * 0.55 + waistShade * 0.25 + fresnel * 0.35 + (1.0 - memRough) * 0.12 + (memVein - 0.5) * 0.08, 0.0, 1.0);
   vec3 sssTint = mix(vec3(1.25, 0.48, 0.12), uAccentColor * 1.15, exoticTint * 0.35);
   vec3 sunSSS = sssTint * uSunColor * backScatter * thinness * (0.18 + uHazeAmount * 0.10) * stormDim;
 
@@ -1191,6 +1210,10 @@ void main() {
 export const SIPHONOPHORE_FRAG = /* glsl */ `
 ${COMMON_FRAG_HEADER}
 
+uniform sampler2D uMembraneAlbedo;
+uniform sampler2D uMembraneNormal;
+uniform sampler2D uMembraneRoughness;
+
 in vec3 vWorldPos;
 in vec3 vWorldNormal;
 in vec3 vSpineData;
@@ -1202,8 +1225,15 @@ void main() {
   checkSmokeDissolve(vWorldPos);
 
   vec3 V = normalize(cameraPosition - vWorldPos);
-  vec3 N = normalize(vWorldNormal);
-  if (!gl_FrontFacing) N = -N;
+  vec3 geoN = normalize(vWorldNormal);
+  if (!gl_FrontFacing) geoN = -geoN;
+
+  // Subtle PATINA veined membrane micro-relief along the colossal colonial ribbon veil
+  vec2 memUv = vUv * vec2(3.5, 20.0);
+  vec3 memAlb = texture(uMembraneAlbedo, memUv).rgb;
+  vec3 memNrm = texture(uMembraneNormal, memUv).rgb;
+  float memRough = clamp(texture(uMembraneRoughness, memUv).r, 0.0, 1.0);
+  vec3 N = perturbNormal(geoN, vWorldPos, memUv, memNrm, 0.28);
 
   float spineT = vSpineData.x;
   float finEdge = vSpineData.y;
@@ -1220,11 +1250,15 @@ void main() {
   );
 
   vec3 L = normalize(uSunDir);
+  vec3 H = normalize(L + V);
   float wrapDiff = clamp((dot(N, L) + 0.35) / 1.35, 0.0, 1.0);
+  float memSpec = safePow(max(dot(N, H), 0.0), mix(44.0, 14.0, memRough)) * mix(0.22, 0.06, memRough);
   vec3 veilBase = mix(vec3(0.016, 0.026, 0.072), vec3(0.048, 0.018, 0.088), uVariant);
-  vec3 litVeil = veilBase * (uSunColor * wrapDiff * 0.16 + uAmbientTop * 0.42 + uAmbientBottom * 0.32);
+  veilBase *= mix(vec3(1.0), memAlb * 1.18, 0.26);
+  vec3 litVeil = veilBase * (uSunColor * wrapDiff * 0.16 + uAmbientTop * 0.42 + uAmbientBottom * 0.32) + uSunColor * memSpec * 0.24;
 
-  float striation = 0.55 + 0.45 * sin(spineT * 180.0 + finEdge * 12.0);
+  float memVeinMod = mix(0.86, 1.16, dot(memAlb, vec3(0.35, 0.35, 0.30)));
+  float striation = (0.55 + 0.45 * sin(spineT * 180.0 + finEdge * 12.0)) * memVeinMod;
   float edgeFilament = safePow(clamp(finEdge, 0.0, 1.0), 2.6);
   vec3 finGlow = mix(iridCol, uAccentColor * 1.35, 0.28 + uAuroraStrength * 0.45)
                * (fresnel * 0.42 + edgeFilament * 0.58) * striation * (0.38 + uBiolumMult * 0.32 + uAuroraStrength * 0.25);
@@ -1270,9 +1304,11 @@ uniform float uStormIntensity;
 out vec3 vWorldPos;
 out vec3 vWorldNormal;
 out vec3 vLocalPos;
+out vec2 vUv;
 out vec3 vAlienData;
 
 void main() {
+  vUv = uv;
   vAlienData = aAlienData;
   vec3 pos = position;
   vec3 norm = normal;
@@ -1308,9 +1344,14 @@ void main() {
 export const RADIOLARIAN_FRAG = /* glsl */ `
 ${COMMON_FRAG_HEADER}
 
+uniform sampler2D uCrystalAlbedo;
+uniform sampler2D uCrystalNormal;
+uniform sampler2D uCrystalRoughness;
+
 in vec3 vWorldPos;
 in vec3 vWorldNormal;
 in vec3 vLocalPos;
+in vec2 vUv;
 in vec3 vAlienData;
 
 layout(location = 0) out vec4 fragColor;
@@ -1319,8 +1360,15 @@ void main() {
   checkSmokeDissolve(vWorldPos);
 
   vec3 V = normalize(cameraPosition - vWorldPos);
-  vec3 N = normalize(vWorldNormal);
-  if (!gl_FrontFacing) N = -N;
+  vec3 geoN = normalize(vWorldNormal);
+  if (!gl_FrontFacing) geoN = -geoN;
+
+  // Subtle PATINA 1024² etched ammonia-ice & mineral quartz micro-facets
+  vec2 crysUv = vUv * vec2(5.5, 4.5);
+  vec3 crysAlb = texture(uCrystalAlbedo, crysUv).rgb;
+  vec3 crysNrm = texture(uCrystalNormal, crysUv).rgb;
+  float crysRough = clamp(texture(uCrystalRoughness, crysUv).r, 0.0, 1.0);
+  vec3 N = perturbNormal(geoN, vWorldPos, crysUv, crysNrm, 0.32);
 
   float partType = vAlienData.x;
   float glowW = vAlienData.y;
@@ -1339,10 +1387,12 @@ void main() {
   float dispPhase = (1.0 - NdotV) * 2.1 + length(vLocalPos) * 1.4 - uTime * 0.09 + uPhase;
   vec3 prism = thinFilmPalette(dispPhase);
 
-  // Deep translucent cobalt-teal crystal glass body so bright prismatic rims & nucleus POP!
+  // Deep translucent cobalt-teal crystal glass body + restrained etched mineral quartz grain (0.26 blend)
   vec3 glassBase = mix(vec3(0.04, 0.12, 0.22), vec3(0.10, 0.08, 0.26), uDiamondRain * 0.75 + uVariant * 0.25);
-  float specBroad = safePow(max(dot(N, H), 0.0), 48.0) * 0.65;
-  float specDiamond = safePow(max(dot(N, H), 0.0), 240.0) * 2.65;
+  glassBase = mix(glassBase, glassBase * (0.76 + crysAlb * 0.64) + crysAlb * 0.048, 0.26);
+  float crysGloss = mix(1.26, 0.68, crysRough);
+  float specBroad = safePow(max(dot(N, H), 0.0), mix(56.0, 24.0, crysRough)) * 0.65 * crysGloss;
+  float specDiamond = safePow(max(dot(N, H), 0.0), mix(265.0, 105.0, crysRough)) * 2.65 * crysGloss;
 
   // Crisp mirror sky reflection across faceted crystalline struts
   vec3 R = reflect(-V, N);
@@ -1547,9 +1597,11 @@ uniform float uStormIntensity;
 out vec3 vWorldPos;
 out vec3 vWorldNormal;
 out vec3 vLocalPos;
+out vec2 vUv;
 out vec3 vAlienData;
 
 void main() {
+  vUv = uv;
   vAlienData = aAlienData;
   vec3 pos = position;
   vec3 norm = normal;
@@ -1595,9 +1647,14 @@ void main() {
 export const CROWN_ANEMONE_FRAG = /* glsl */ `
 ${COMMON_FRAG_HEADER}
 
+uniform sampler2D uMembraneAlbedo;
+uniform sampler2D uMembraneNormal;
+uniform sampler2D uMembraneRoughness;
+
 in vec3 vWorldPos;
 in vec3 vWorldNormal;
 in vec3 vLocalPos;
+in vec2 vUv;
 in vec3 vAlienData;
 
 layout(location = 0) out vec4 fragColor;
@@ -1606,8 +1663,15 @@ void main() {
   checkSmokeDissolve(vWorldPos);
 
   vec3 V = normalize(cameraPosition - vWorldPos);
-  vec3 N = normalize(vWorldNormal);
-  if (!gl_FrontFacing) N = -N;
+  vec3 geoN = normalize(vWorldNormal);
+  if (!gl_FrontFacing) geoN = -geoN;
+
+  // Subtle PATINA veined translucent membrane micro-texture across halo-crown & curtains
+  vec2 memUv = vUv * vec2(3.0, 5.0);
+  vec3 memAlb = texture(uMembraneAlbedo, memUv).rgb;
+  vec3 memNrm = texture(uMembraneNormal, memUv).rgb;
+  float memRough = clamp(texture(uMembraneRoughness, memUv).r, 0.0, 1.0);
+  vec3 N = perturbNormal(geoN, vWorldPos, memUv, memNrm, 0.28);
 
   float cilia = vAlienData.x;
   float hangT = vAlienData.y;
@@ -1619,15 +1683,15 @@ void main() {
   vec3 L = normalize(uSunDir);
   float wrapDiff = clamp((dot(N, L) + 0.35) / 1.35, 0.0, 1.0);
   vec3 H = normalize(L + V);
-  float spec = safePow(max(dot(N, H), 0.0), 38.0) * 0.30;
+  float spec = safePow(max(dot(N, H), 0.0), mix(48.0, 18.0, memRough)) * mix(0.38, 0.16, memRough);
 
   // Velvety translucent organic halo body adapting radically across Aurora, Phosphine, Rose-Gold, and Citadels!
   vec3 deepIndigo = vec3(0.032, 0.042, 0.11);
   vec3 rosePlum = vec3(0.24, 0.095, 0.14);
   vec3 baseBody = mix(deepIndigo, rosePlum, clamp(uIridescence * 0.85 + (1.0 - uAuroraStrength) * 0.25, 0.0, 0.85));
-  // Subtle ribbed meridian striping around the sculpted scalloped torus lobes
+  // Subtle ribbed meridian striping around the sculpted scalloped torus lobes + restrained membrane veining
   float rib = 0.5 + 0.5 * cos(ang * 16.0);
-  baseBody *= (0.72 + 0.56 * rib);
+  baseBody *= (0.72 + 0.56 * rib) * mix(vec3(1.0), memAlb * 1.16, 0.24);
 
   float shadowGround = mix(0.55, 1.0, smoothstep(-0.45, 0.35, dot(N, L)));
   float stormDim = 1.0 - uStormIntensity * 0.32;

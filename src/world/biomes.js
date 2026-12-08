@@ -6,6 +6,11 @@ import * as THREE from 'three';
  * - Adds Biome 10: `COSMOS TWILIGHT CANYON` (direct homage to Cosmos Jupiter: pitch-black starry
  *   space vault overhead, blazing golden-ivory wind-striated vapor cliffs, boiling warm ochre
  *   cumulus floor, rising backlit smoke plumes!).
+ * V8 Planetary Cloud Morphology & Eclipse Upgrade:
+ * - Adds 3 real planetary cloud-type weights smoothly blended across all 11 biomes:
+ *     `lenticularStrength`  (aerodynamic stacked wave-disc lenticular saucers above peaks)
+ *     `mammatusStrength`    (brooding bulbous hanging storm pouches beneath supercell anvils)
+ *     `waveBillowStrength`  (Kelvin-Helmholtz breaking wave billows & gravity-wave streets)
  * - Enriches ALL 11 biomes (`0..10`) with multi-type 3D cloud architectural mix ratios:
  *     `canyonWallStrength`  (colossal sweeping curved striated vapor cliffs)
  *     `castleTowerStrength` (monumental hyper-granular vertical cauliflower cumulonimbus castles)
@@ -57,6 +62,9 @@ export const BIOMES = [
     castleTowerStrength: 1.42,
     ribbonShearStrength: 1.18,
     starFieldStrength: 0.14,
+    lenticularStrength: 0.95,
+    mammatusStrength: 0.18,
+    waveBillowStrength: 0.85,
     pressureBase: 3.4,
     tempBase: 172,
     windBase: 310,
@@ -103,6 +111,9 @@ export const BIOMES = [
     castleTowerStrength: 0.96,
     ribbonShearStrength: 1.22,
     starFieldStrength: 0.06,
+    lenticularStrength: 0.45,
+    mammatusStrength: 0.78,
+    waveBillowStrength: 1.32,
     pressureBase: 9.6,
     tempBase: 228,
     windBase: 740,
@@ -149,6 +160,9 @@ export const BIOMES = [
     castleTowerStrength: 1.36,
     ribbonShearStrength: 0.98,
     starFieldStrength: 0.34,
+    lenticularStrength: 1.12,
+    mammatusStrength: 0.24,
+    waveBillowStrength: 0.62,
     pressureBase: 11.2,
     tempBase: 234,
     windBase: 360,
@@ -195,6 +209,9 @@ export const BIOMES = [
     castleTowerStrength: 0.34,
     ribbonShearStrength: 1.44,
     starFieldStrength: 0.52,
+    lenticularStrength: 0.72,
+    mammatusStrength: 0.0,
+    waveBillowStrength: 1.22,
     pressureBase: 1.1,
     tempBase: 118,
     windBase: 615,
@@ -241,6 +258,9 @@ export const BIOMES = [
     castleTowerStrength: 0.68,
     ribbonShearStrength: 0.72,
     starFieldStrength: 1.28,
+    lenticularStrength: 0.38,
+    mammatusStrength: 0.15,
+    waveBillowStrength: 0.78,
     pressureBase: 5.2,
     tempBase: 146,
     windBase: 410,
@@ -287,6 +307,9 @@ export const BIOMES = [
     castleTowerStrength: 0.92,
     ribbonShearStrength: 0.58,
     starFieldStrength: 0.0,
+    lenticularStrength: 0.22,
+    mammatusStrength: 0.62,
+    waveBillowStrength: 0.48,
     pressureBase: 19.8,
     tempBase: 292,
     windBase: 445,
@@ -333,6 +356,9 @@ export const BIOMES = [
     castleTowerStrength: 1.48,
     ribbonShearStrength: 0.90,
     starFieldStrength: 0.20,
+    lenticularStrength: 0.25,
+    mammatusStrength: 1.38,
+    waveBillowStrength: 0.68,
     pressureBase: 28.6,
     tempBase: 314,
     windBase: 690,
@@ -379,6 +405,9 @@ export const BIOMES = [
     castleTowerStrength: 0.98,
     ribbonShearStrength: 0.68,
     starFieldStrength: 0.24,
+    lenticularStrength: 0.32,
+    mammatusStrength: 0.74,
+    waveBillowStrength: 0.56,
     pressureBase: 36.4,
     tempBase: 342,
     windBase: 480,
@@ -425,6 +454,9 @@ export const BIOMES = [
     castleTowerStrength: 1.42,
     ribbonShearStrength: 0.84,
     starFieldStrength: 0.18,
+    lenticularStrength: 0.30,
+    mammatusStrength: 1.22,
+    waveBillowStrength: 0.96,
     pressureBase: 44.2,
     tempBase: 386,
     windBase: 790,
@@ -471,6 +503,9 @@ export const BIOMES = [
     castleTowerStrength: 1.34,
     ribbonShearStrength: 0.92,
     starFieldStrength: 0.80,
+    lenticularStrength: 0.88,
+    mammatusStrength: 0.42,
+    waveBillowStrength: 0.82,
     pressureBase: 62.5,
     tempBase: 418,
     windBase: 560,
@@ -517,6 +552,9 @@ export const BIOMES = [
     castleTowerStrength: 0.92,
     ribbonShearStrength: 0.24,
     starFieldStrength: 1.50,
+    lenticularStrength: 1.04,
+    mammatusStrength: 0.20,
+    waveBillowStrength: 0.92,
     pressureBase: 1.8,
     tempBase: 138,
     windBase: 465,
@@ -659,6 +697,9 @@ export class BiomeDirector {
       castleTowerStrength: b0.castleTowerStrength,
       ribbonShearStrength: b0.ribbonShearStrength,
       starFieldStrength: b0.starFieldStrength,
+      lenticularStrength: b0.lenticularStrength,
+      mammatusStrength: b0.mammatusStrength,
+      waveBillowStrength: b0.waveBillowStrength,
       pressure: b0.pressureBase,
       temp: b0.tempBase,
       wind: b0.windBase,
@@ -914,6 +955,9 @@ export class BiomeDirector {
     let castleTowerStrength = 0;
     let ribbonShearStrength = 0;
     let starFieldStrength = 0;
+    let lenticularStrength = 0;
+    let mammatusStrength = 0;
+    let waveBillowStrength = 0;
     let pressure = 0;
     let temp = 0;
     let wind = 0;
@@ -1004,6 +1048,9 @@ export class BiomeDirector {
       castleTowerStrength += b.castleTowerStrength * w;
       ribbonShearStrength += b.ribbonShearStrength * w;
       starFieldStrength += b.starFieldStrength * w;
+      lenticularStrength += b.lenticularStrength * w;
+      mammatusStrength += b.mammatusStrength * w;
+      waveBillowStrength += b.waveBillowStrength * w;
       pressure += b.pressureBase * w;
       temp += b.tempBase * w;
       wind += b.windBase * w;
@@ -1033,6 +1080,9 @@ export class BiomeDirector {
     c.castleTowerStrength = castleTowerStrength;
     c.ribbonShearStrength = ribbonShearStrength;
     c.starFieldStrength = starFieldStrength;
+    c.lenticularStrength = lenticularStrength;
+    c.mammatusStrength = mammatusStrength;
+    c.waveBillowStrength = waveBillowStrength;
     c.pressure = pressure + Math.sin(worldPos.y * 0.004 + elapsedTime * 0.2) * 0.45;
     c.temp = temp + Math.cos(worldPos.x * 0.003 + elapsedTime * 0.15) * 4.5;
     c.wind = wind + Math.sin(elapsedTime * 0.42 + worldPos.z * 0.002) * 32;

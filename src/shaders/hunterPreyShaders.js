@@ -1,10 +1,11 @@
 /**
- * Custom WebGL2 / GLSL3 HDR Shaders for Fast Alien Predators & Flocking Prey ("Jovian Depths" V3)
+ * Custom WebGL2 / GLSL3 HDR Shaders for Fast Alien Predators & Flocking Prey ("Jovian Depths" V8)
  * Calibrated for HalfFloat HDR (LinearSRGBColorSpace) + Dual-Kawase Bloom + Rec2020 AgX Tone Mapping.
  *
  * Strictly Apple Metal / ANGLE & GLSL ES 3.00 clean:
  * - Zero GLSL ES 3.00 reserved keywords as identifiers
  * - Every pow() guarded via safePow(x, p) = pow(max(1e-5, x), p)
+ * - NaN-safe cotangent-frame micro-normal perturbation (dFdx/dFdy in uniform control flow)
  * - Solid/translucent bodies render opaque depthWrite: true (a = 1.0) for exact volumetric cloud occlusion
  * - Additive HDR plasma trails, wingtip ribbons & stun flashes render premultipliedAlpha: true with a = 0.0
  */
@@ -50,6 +51,13 @@ uniform float uSonarExcite;
 uniform float uScaleFade;
 uniform float uBiomePresence;
 
+uniform sampler2D uChitinAlbedo;
+uniform sampler2D uChitinNormal;
+uniform sampler2D uChitinRoughness;
+uniform sampler2D uCrystalAlbedo;
+uniform sampler2D uCrystalNormal;
+uniform sampler2D uCrystalRoughness;
+
 float safePow(float baseVal, float expVal) {
   return pow(max(1e-5, baseVal), expVal);
 }
@@ -58,6 +66,38 @@ vec3 safeNorm(vec3 v) {
   float lenSq = dot(v, v);
   if (lenSq < 1e-10) return vec3(0.0, 1.0, 0.0);
   return v * inversesqrt(lenSq);
+}
+
+// NaN-safe cotangent-frame normal perturbation (Schueler formulation: zero Jacobian division!)
+// Always invoke in uniform control flow so dFdx/dFdy execute identically across 2x2 pixel quads.
+vec3 perturbNormalMicro(vec3 N, vec3 worldPos, vec2 uvCoord, vec3 mapN, float strength) {
+  vec3 dp1 = dFdx(worldPos);
+  vec3 dp2 = dFdy(worldPos);
+  vec2 duv1 = dFdx(uvCoord);
+  vec2 duv2 = dFdy(uvCoord);
+
+  if (strength <= 0.001) return N;
+
+  vec3 dp2perp = cross(dp2, N);
+  vec3 dp1perp = cross(N, dp1);
+  vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+  vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+
+  float tLenSq = dot(T, T);
+  float bLenSq = dot(B, B);
+  float maxLenSq = max(tLenSq, bLenSq);
+  if (maxLenSq < 1e-10 || maxLenSq > 1e12 || isnan(maxLenSq) || isinf(maxLenSq)) {
+    return N;
+  }
+
+  float invMax = inversesqrt(maxLenSq);
+  vec3 nLocal = mapN * 2.0 - 1.0;
+  nLocal.xy *= clamp(strength, 0.0, 1.0);
+  nLocal.z = max(0.15, nLocal.z);
+
+  vec3 perturbed = T * (nLocal.x * invMax) + B * (nLocal.y * invMax) + N * nLocal.z;
+  if (any(isnan(perturbed)) || any(isinf(perturbed))) return N;
+  return safeNorm(perturbed);
 }
 
 float hash31(vec3 p) {
@@ -212,10 +252,12 @@ uniform float uShoalType;
 out vec3 vWorldPos;
 out vec3 vWorldNormal;
 out vec3 vLocalPos;
+out vec2 vUv;
 out vec3 vPreyData;
 out vec4 vInstMeta;
 
 void main() {
+  vUv = uv;
   vPreyData = aPreyData;
   vInstMeta = aInstMeta;
 
@@ -288,6 +330,7 @@ uniform float uShoalType;
 in vec3 vWorldPos;
 in vec3 vWorldNormal;
 in vec3 vLocalPos;
+in vec2 vUv;
 in vec3 vPreyData;
 in vec4 vInstMeta;
 
@@ -295,8 +338,8 @@ layout(location = 0) out vec4 fragColor;
 
 void main() {
   vec3 V = safeNorm(cameraPosition - vWorldPos);
-  vec3 N = safeNorm(vWorldNormal);
-  if (!gl_FrontFacing) N = -N;
+  vec3 geoN = safeNorm(vWorldNormal);
+  if (!gl_FrontFacing) geoN = -geoN;
   vec3 L = safeNorm(uSunDir);
 
   float axialT = vPreyData.x;
@@ -308,46 +351,95 @@ void main() {
   float speedNorm = vInstMeta.z;
   float instVar = vInstMeta.w;
 
+  vec3 N = geoN;
+  float specExp = 72.0;
+  float specScale = 0.55;
+  float crystalSheenBoost = 0.95;
+
+  // Distinct biome-endemic prey species palettes + photoreal Scenario PBR micro-texture relief
+  // (Branching solely on uniform uShoalType preserves 100% uniform control flow for texture/dFdx/dFdy!)
+  vec3 bodyBase;
+  vec3 finTint;
+  vec3 calmBio;
+  vec3 alarmBio;
+  vec3 albedo;
+
+  if (uShoalType < 0.5) {
+    // Shoal A: Glacial / Prismatic Crystal-Darts (etched ammonia-ice crystal facets & opalescent thin-film sails)
+    vec2 crysUv = vUv * vec2(2.6, 3.4) + vec2(instVar * 0.61, instVar * 0.37);
+    vec3 crysAlb = texture(uCrystalAlbedo, crysUv).rgb;
+    vec3 crysNorm = texture(uCrystalNormal, crysUv).rgb;
+    float crysRough = texture(uCrystalRoughness, crysUv).r;
+
+    N = perturbNormalMicro(geoN, vWorldPos, crysUv, crysNorm, mix(0.36, 0.24, finMask));
+    float facetGloss = clamp(1.0 - (crysRough - 0.18) * 2.4, 0.18, 0.96);
+    specExp = mix(56.0, 145.0, facetGloss);
+    specScale = mix(0.36, 0.84, facetGloss);
+    crystalSheenBoost = 0.95 + 0.30 * facetGloss;
+
+    float NdotVInit = clamp(dot(N, V), 0.001, 1.0);
+    vec3 prism = iridescentSpectrum((1.0 - NdotVInit) * 1.4 + axialT * 1.8 + instVar * 0.6 + uTime * 0.18);
+    bodyBase = mix(vec3(0.06, 0.16, 0.28), vec3(0.18, 0.32, 0.44), instVar);
+    finTint = mix(vec3(0.32, 0.78, 1.05), prism * 1.05, 0.58);
+    calmBio = mix(vec3(0.24, 1.45, 2.30), prism * 1.85, 0.42);
+    alarmBio = vec3(0.75, 2.45, 3.60);
+
+    albedo = mix(bodyBase, finTint, finMask * 0.75);
+    vec3 facetMod = clamp(crysAlb * 1.54, vec3(0.55), vec3(1.42));
+    albedo = mix(albedo, albedo * facetMod + crysAlb * vec3(0.03, 0.05, 0.07), 0.26);
+  } else if (uShoalType < 1.5) {
+    // Shoal B: Phosphine Neon-Polyp Darts (deep indigo-jade aero-squid with satin crystalline dermal grain)
+    vec2 polypUv = vUv * vec2(2.4, 3.2) + vec2(instVar * 0.53, instVar * 0.29);
+    vec3 crysAlb = texture(uCrystalAlbedo, polypUv).rgb;
+    vec3 crysNorm = texture(uCrystalNormal, polypUv).rgb;
+    float crysRough = texture(uCrystalRoughness, polypUv).r;
+
+    N = perturbNormalMicro(geoN, vWorldPos, polypUv, crysNorm, mix(0.22, 0.14, finMask));
+    float satinGloss = clamp(1.0 - (crysRough - 0.18) * 2.2, 0.20, 0.92);
+    specExp = mix(46.0, 96.0, satinGloss);
+    specScale = mix(0.38, 0.68, satinGloss);
+
+    bodyBase = mix(vec3(0.018, 0.055, 0.085), vec3(0.045, 0.025, 0.11), instVar);
+    finTint = mix(vec3(0.08, 0.58, 0.52), vec3(0.35, 0.24, 0.85), fract(instVar * 2.1));
+    calmBio = mix(vec3(0.12, 2.10, 1.45), vec3(0.65, 0.42, 2.45), 0.35 + 0.35 * sin(axialT * 6.0 + instPhase));
+    alarmBio = vec3(0.45, 3.40, 2.70);
+
+    albedo = mix(bodyBase, finTint, finMask * 0.75);
+    albedo = mix(albedo, albedo * (0.76 + crysAlb * 0.37), 0.18);
+  } else {
+    // Shoal C: Ember-Glider Spindles (volcanic obsidian-bronze chitin plating with molten amber-scarlet cores)
+    vec2 chitinUv = vUv * vec2(2.8, 3.4) + vec2(instVar * 0.47, instVar * 0.23);
+    vec3 chitinAlb = texture(uChitinAlbedo, chitinUv).rgb;
+    vec3 chitinNorm = texture(uChitinNormal, chitinUv).rgb;
+    float chitinRough = clamp(texture(uChitinRoughness, chitinUv).r, 0.10, 0.96);
+
+    N = perturbNormalMicro(geoN, vWorldPos, chitinUv, chitinNorm, mix(0.38, 0.22, finMask));
+    float chitinGloss = 1.0 - chitinRough;
+    specExp = mix(40.0, 98.0, chitinGloss);
+    specScale = mix(0.32, 0.74, chitinGloss);
+
+    bodyBase = mix(vec3(0.065, 0.026, 0.018), vec3(0.14, 0.048, 0.022), instVar);
+    finTint = mix(vec3(0.75, 0.26, 0.08), vec3(1.10, 0.52, 0.14), instVar);
+    calmBio = mix(vec3(2.15, 0.72, 0.14), vec3(2.45, 1.25, 0.28), 0.45 + 0.45 * sin(axialT * 8.0 - uTime * 4.0 + instPhase));
+    alarmBio = vec3(3.60, 1.65, 0.42);
+
+    albedo = mix(bodyBase, finTint, finMask * 0.75);
+    vec3 chitinMod = clamp(vec3(0.58) + chitinAlb * 11.0, vec3(0.45), vec3(1.55));
+    albedo = mix(albedo, albedo * chitinMod, mix(0.26, 0.16, finMask));
+  }
+
   float NdotV = clamp(dot(N, V), 0.001, 1.0);
   float fresnel = safePow(1.0 - NdotV, 2.5);
   float NdotL = dot(N, L);
   float wrapDiff = clamp((NdotL + 0.35) / 1.35, 0.0, 1.0);
   vec3 H = safeNorm(L + V);
-  float spec = safePow(max(dot(N, H), 0.0), 72.0) * 0.55;
+  float spec = safePow(max(dot(N, H), 0.0), specExp) * specScale;
   float stormDim = 1.0 - uStormIntensity * 0.25;
 
   // Backlit translucent sail SSS
   vec3 backDir = safeNorm(L + N * 0.4);
   float backScatter = safePow(clamp(dot(V, -backDir), 0.0, 1.0), 2.8);
 
-  // Distinct biome-endemic prey species palettes
-  vec3 bodyBase;
-  vec3 finTint;
-  vec3 calmBio;
-  vec3 alarmBio;
-
-  if (uShoalType < 0.5) {
-    // Shoal A: Glacial / Prismatic Crystal-Darts (ice-sapphire crystal & opalescent thin-film sails)
-    vec3 prism = iridescentSpectrum((1.0 - NdotV) * 1.4 + axialT * 1.8 + instVar * 0.6 + uTime * 0.18);
-    bodyBase = mix(vec3(0.06, 0.16, 0.28), vec3(0.18, 0.32, 0.44), instVar);
-    finTint = mix(vec3(0.32, 0.78, 1.05), prism * 1.05, 0.58);
-    calmBio = mix(vec3(0.24, 1.45, 2.30), prism * 1.85, 0.42);
-    alarmBio = vec3(0.75, 2.45, 3.60);
-  } else if (uShoalType < 1.5) {
-    // Shoal B: Phosphine Neon-Polyp Darts (deep indigo-jade aero-squid with emerald & UV photophores)
-    bodyBase = mix(vec3(0.018, 0.055, 0.085), vec3(0.045, 0.025, 0.11), instVar);
-    finTint = mix(vec3(0.08, 0.58, 0.52), vec3(0.35, 0.24, 0.85), fract(instVar * 2.1));
-    calmBio = mix(vec3(0.12, 2.10, 1.45), vec3(0.65, 0.42, 2.45), 0.35 + 0.35 * sin(axialT * 6.0 + instPhase));
-    alarmBio = vec3(0.45, 3.40, 2.70);
-  } else {
-    // Shoal C: Ember-Glider Spindles (volcanic obsidian-bronze with molten amber-scarlet cores)
-    bodyBase = mix(vec3(0.065, 0.026, 0.018), vec3(0.14, 0.048, 0.022), instVar);
-    finTint = mix(vec3(0.75, 0.26, 0.08), vec3(1.10, 0.52, 0.14), instVar);
-    calmBio = mix(vec3(2.15, 0.72, 0.14), vec3(2.45, 1.25, 0.28), 0.45 + 0.45 * sin(axialT * 8.0 - uTime * 4.0 + instPhase));
-    alarmBio = vec3(3.60, 1.65, 0.42);
-  }
-
-  vec3 albedo = mix(bodyBase, finTint, finMask * 0.75);
   vec3 litSurface = albedo * (uSunColor * wrapDiff * 0.26 * stormDim + uAmbientTop * 0.52 + uAmbientBottom * 0.36)
                   + uSunColor * spec * stormDim * (0.45 + 0.55 * fresnel)
                   + finTint * uSunColor * backScatter * finMask * 0.24 * stormDim;
@@ -374,7 +466,7 @@ void main() {
              + boltSpec
              + evalSunBacklitRim(N, V, L, fresnel, stormDim, 0.65 + finMask * 0.55)
              + evalAuroraBounce(vWorldPos, N, V, 0.55)
-             + evalCrystalSheen(vLocalPos, N, V, L, 0.95)
+             + evalCrystalSheen(vLocalPos, N, V, L, crystalSheenBoost)
              + calmGlow
              + panicGlow;
 
@@ -410,9 +502,11 @@ uniform float uSonarExcite;
 out vec3 vWorldPos;
 out vec3 vWorldNormal;
 out vec3 vLocalPos;
+out vec2 vUv;
 out vec4 vDragonData;
 
 void main() {
+  vUv = uv;
   vDragonData = aDragonData;
 
   vec3 pos = position;
@@ -499,20 +593,35 @@ uniform float uStrikeFlash;
 in vec3 vWorldPos;
 in vec3 vWorldNormal;
 in vec3 vLocalPos;
+in vec2 vUv;
 in vec4 vDragonData;
 
 layout(location = 0) out vec4 fragColor;
 
 void main() {
   vec3 V = safeNorm(cameraPosition - vWorldPos);
-  vec3 N = safeNorm(vWorldNormal);
-  if (!gl_FrontFacing) N = -N;
+  vec3 geoN = safeNorm(vWorldNormal);
+  if (!gl_FrontFacing) geoN = -geoN;
   vec3 L = safeNorm(uSunDir);
 
   float spineT = vDragonData.x;
   float combMask = vDragonData.y;
   float segParam = vDragonData.z;
   float partType = vDragonData.w;
+
+  // Photoreal organic chitin micro-texture (unconditional sampling + dFdx/dFdy in uniform control flow)
+  vec2 chitinUv = vUv * vec2(2.6, 10.0) + vec2(uVariant * 0.53, uVariant * 0.37);
+  vec3 chitinAlbTex = texture(uChitinAlbedo, chitinUv).rgb;
+  vec3 chitinNormTex = texture(uChitinNormal, chitinUv).rgb;
+  float chitinRoughTex = clamp(texture(uChitinRoughness, chitinUv).r, 0.10, 0.96);
+
+  float armorMask = partType < 0.5
+    ? 1.0
+    : (partType < 1.5 ? (1.0 - combMask) * 0.42 : (partType < 2.5 ? 0.72 : 0.0));
+
+  vec3 N = perturbNormalMicro(geoN, vWorldPos, chitinUv, chitinNormTex, 0.42 * armorMask);
+  // Subtle damp clearcoat layer partially smooths over underlying chitin micro-striations
+  vec3 Ncoat = safeNorm(mix(geoN, N, 0.32));
 
   float NdotV = clamp(dot(N, V), 0.001, 1.0);
   float fresnel = safePow(1.0 - NdotV, 3.2);
@@ -521,27 +630,29 @@ void main() {
   vec3 H = safeNorm(L + V);
   float stormDim = 1.0 - uStormIntensity * 0.22;
 
-  // Wet armored abyssal obsidian-chitin carapace with subtle biome iridescence
+  // Wet armored abyssal obsidian-chitin carapace with subtle micro-veining & biome iridescence
   float chitinGrain = noise3D(vLocalPos * 28.0 + vec3(uVariant * 7.3));
   vec3 carapaceCol = mix(vec3(0.012, 0.014, 0.028), vec3(0.036, 0.040, 0.072), chitinGrain);
-  // Subtle biome color adoption along armored plates
   carapaceCol = mix(carapaceCol, carapaceCol + uAccentColor * 0.045, 0.65);
+  vec3 chitinTint = mix(chitinAlbTex, carapaceCol + chitinAlbTex * 0.45, 0.45);
+  carapaceCol = mix(carapaceCol, chitinTint, 0.28 * armorMask);
 
   // Overlapping segment grooves (14 chitinous plates with glowing inter-segment pleural plasma seams!)
   float segCoord = fract(spineT * 14.0);
   float seamMask = (1.0 - smoothstep(0.0, 0.14, segCoord)) + smoothstep(0.88, 1.0, segCoord);
   seamMask = clamp(seamMask, 0.0, 1.0) * (partType < 0.5 ? 1.0 : 0.0);
 
-  // Clearcoat wet specular & sky reflection
-  float specBroad = safePow(max(dot(N, H), 0.0), 42.0) * 0.42;
-  float specCoat = safePow(max(dot(N, H), 0.0), 190.0) * 1.45;
-  vec3 R = reflect(-V, N);
+  // Roughness-driven wet chitin specular & clearcoat sky reflection
+  float chitinGloss = mix(0.55, 1.0 - chitinRoughTex, armorMask);
+  float specBroad = safePow(max(dot(N, H), 0.0), mix(26.0, 62.0, chitinGloss)) * mix(0.28, 0.54, chitinGloss);
+  float specCoat = safePow(max(dot(Ncoat, H), 0.0), mix(120.0, 230.0, chitinGloss)) * mix(0.75, 1.75, safePow(chitinGloss, 1.15));
+  vec3 R = reflect(-V, Ncoat);
   float reflUp = R.y * 0.5 + 0.5;
   vec3 envRefl = mix(uAmbientBottom * 0.25, mix(uSkyHorizon * 0.45, uSkyZenith * 0.55, smoothstep(0.4, 0.9, reflUp)), reflUp);
 
   vec3 litBody = carapaceCol * (uSunColor * (NdotL * 0.32 + 0.05) * stormDim + mix(uAmbientBottom * 0.35, uAmbientTop * 0.55, N.y * 0.5 + 0.5))
                + uSunColor * (specBroad + specCoat) * (0.28 + 0.72 * fresnel) * stormDim
-               + envRefl * (0.04 + 0.44 * fresnel);
+               + envRefl * (0.04 + 0.44 * fresnel) * mix(0.62, 1.24, chitinGloss);
 
   // Biome-adapted apex predator plasma hue (emerald in Phosphine/Aurora, crimson in Squall/Cyclone, violet-cyan in Obsidian!)
   vec3 apexPrimary = mix(vec3(0.18, 1.55, 2.20), uAccentColor * 2.10, 0.72);
@@ -634,9 +745,11 @@ uniform float uSonarExcite;
 out vec3 vWorldPos;
 out vec3 vWorldNormal;
 out vec3 vLocalPos;
+out vec2 vUv;
 out vec3 vShrikeData;
 
 void main() {
+  vUv = uv;
   vShrikeData = aShrikeData;
 
   vec3 pos = position;
@@ -686,19 +799,33 @@ uniform float uStrikeFlash;
 in vec3 vWorldPos;
 in vec3 vWorldNormal;
 in vec3 vLocalPos;
+in vec2 vUv;
 in vec3 vShrikeData;
 
 layout(location = 0) out vec4 fragColor;
 
 void main() {
   vec3 V = safeNorm(cameraPosition - vWorldPos);
-  vec3 N = safeNorm(vWorldNormal);
-  if (!gl_FrontFacing) N = -N;
+  vec3 geoN = safeNorm(vWorldNormal);
+  if (!gl_FrontFacing) geoN = -geoN;
   vec3 L = safeNorm(uSunDir);
 
   float span = vShrikeData.x;
   float chordT = vShrikeData.y;
   float partMask = vShrikeData.z;
+
+  // Chitinous-metallic obsidian leading edge transitioning into razor-translucent iridescent wingblades
+  float bladeMask = smoothstep(0.18, 0.72, partMask) * (1.0 - smoothstep(0.75, 0.95, partMask));
+  float opticMask = smoothstep(0.78, 0.98, partMask);
+
+  // Photoreal chitin micro-striations & wet roughness variation (uniform control flow for texture/dFdx/dFdy)
+  vec2 chitinUv = vUv * vec2(3.2, 2.8) + vec2(uVariant * 0.41, uVariant * 0.29);
+  vec3 chitinAlbTex = texture(uChitinAlbedo, chitinUv).rgb;
+  vec3 chitinNormTex = texture(uChitinNormal, chitinUv).rgb;
+  float chitinRoughTex = clamp(texture(uChitinRoughness, chitinUv).r, 0.10, 0.96);
+
+  float normStrength = mix(0.42, 0.22, bladeMask) * (1.0 - opticMask * 0.75);
+  vec3 N = perturbNormalMicro(geoN, vWorldPos, chitinUv, chitinNormTex, normStrength);
 
   float NdotV = clamp(dot(N, V), 0.001, 1.0);
   float fresnel = safePow(1.0 - NdotV, 2.8);
@@ -707,17 +834,18 @@ void main() {
   vec3 H = safeNorm(L + V);
   float stormDim = 1.0 - uStormIntensity * 0.20;
 
-  // Chitinous-metallic obsidian leading edge transitioning into razor-translucent iridescent wingblades
-  float bladeMask = smoothstep(0.18, 0.72, partMask) * (1.0 - smoothstep(0.75, 0.95, partMask));
-  float opticMask = smoothstep(0.78, 0.98, partMask);
-
   vec3 armorBase = mix(vec3(0.024, 0.032, 0.056), vec3(0.058, 0.044, 0.082), uVariant);
+  armorBase = mix(armorBase, armorBase * 0.45 + chitinAlbTex * 0.65, 0.28);
+
   vec3 wingMembrane = mix(vec3(0.08, 0.22, 0.34), uAccentColor * 0.58, 0.62);
+  wingMembrane = mix(wingMembrane, wingMembrane * clamp(vec3(0.72) + chitinAlbTex * 7.5, vec3(0.55), vec3(1.45)), 0.18);
+
   vec3 iridEdge = iridescentSpectrum((1.0 - NdotV) * 1.8 + span * 1.4 + uTime * 0.25 + uVariant);
   vec3 albedo = mix(armorBase, mix(wingMembrane, iridEdge * 0.45, 0.38 + uIridescence * 0.35), bladeMask);
 
-  float specSharp = safePow(max(dot(N, H), 0.0), 120.0) * 1.15;
-  float specBroad = safePow(max(dot(N, H), 0.0), 32.0) * 0.35;
+  float chitinGloss = 1.0 - chitinRoughTex;
+  float specSharp = safePow(max(dot(N, H), 0.0), mix(72.0, 165.0, chitinGloss)) * mix(0.65, 1.48, chitinGloss);
+  float specBroad = safePow(max(dot(N, H), 0.0), mix(22.0, 48.0, chitinGloss)) * mix(0.24, 0.44, chitinGloss);
 
   // Sunlit backlit membrane subsurface scattering across translucent crescent wingblades
   vec3 backDir = safeNorm(L + N * 0.45);

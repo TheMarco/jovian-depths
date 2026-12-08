@@ -290,6 +290,8 @@ precision highp sampler3D;
 uniform sampler3D uShapeTex;
 uniform sampler3D uDetailTex;
 uniform sampler3D uCurlTex;
+uniform sampler2D uVaporAlbedo;
+uniform sampler2D uVaporNormal;
 
 uniform float uTime;
 uniform float uSpinDir;
@@ -375,9 +377,15 @@ void main() {
   float wispThreads = det2.b * 0.52 + det2.g * 0.30 + det2.a * 0.18;
   float rawSmoke = mix(billowSmoke, wispThreads * 0.58 + billowSmoke * 0.42, clamp(uShellLayer * 0.48 + (1.0 - ndotv) * 0.45, 0.0, 0.92));
 
-  // Diagonal vortex striations wrapping tightly around the funnel waist!
+  // Diagonal vortex striations wrapping tightly around the funnel waist + subtle Scenario silky vapor filaments!
   float spiralBand = 0.5 + 0.5 * sin(v * 26.0 + (sh.a - 0.5) * 6.5 - uTime * (2.6 * uSpinSpeed));
-  rawSmoke = clamp(rawSmoke * (0.76 + 0.34 * spiralBand + 0.14 * vort), 0.0, 1.15);
+  vec2 vaporUv = vec2(
+    vUv.x * 3.0 + v * 1.4 * uSpinDir - uTime * (0.14 * uSpinSpeed) * uSpinDir,
+    v * 4.5 - uTime * (0.22 * uSpinSpeed)
+  ) + curlVec.xz * 0.14;
+  float vaporFibers = texture(uVaporAlbedo, vaporUv).r;
+  vec3 vaporN = texture(uVaporNormal, vaporUv).xyz * 2.0 - 1.0;
+  rawSmoke = clamp(rawSmoke * (0.76 + 0.34 * spiralBand + 0.14 * vort) * mix(1.0, 0.74 + 0.54 * vaporFibers, 0.30), 0.0, 1.15);
 
   // 3. Irregular Cloud-Finger Top & Bottom Dissolution (seamless merge into infinite cloud decks!)
   float vPerturbed = v + (sh.g - 0.5) * 0.13 + (det1.g - 0.5) * 0.07;
@@ -392,12 +400,18 @@ void main() {
   if (alpha <= 0.004) discard;
 
   // 5. Photoreal Volumetric Smoke Lighting:
-  //    - 1-tap directional micro-smoke relief along uSunDir carves crisp sunlit ridges & dark hollows!
+  //    - 1-tap directional micro-smoke relief + subtle silky vapor-normal perturbation carves wind-combed ridges!
   vec3 sunOffRel = pSmoke1 + uSunDir * 14.0;
   float dSunTap = texture(uDetailTex, sunOffRel * (0.0145 * turbScale) + vec3(0.0, -uTime * 0.34, 0.0)).g;
-  float microSlope = clamp((rawSmoke - dSunTap) * 2.4, -0.35, 1.0);
+  float microSlope = clamp((rawSmoke - dSunTap) * 2.4 + (vaporFibers - 0.55) * 0.42, -0.35, 1.0);
 
-  float sunWrap = clamp(dot(N, uSunDir) * 0.58 + 0.42, 0.0, 1.0);
+  vec3 tangXRaw = cross(vec3(0.0, 1.0, 0.0), N);
+  float tangLenSq = dot(tangXRaw, tangXRaw);
+  vec3 tangX = tangLenSq > 1e-5 ? tangXRaw * inversesqrt(tangLenSq) : vec3(1.0, 0.0, 0.0);
+  vec3 tangY = normalize(cross(N, tangX));
+  vec3 Nsilky = normalize(N + (tangX * vaporN.x + tangY * vaporN.y) * 0.32);
+
+  float sunWrap = clamp(dot(Nsilky, uSunDir) * 0.58 + 0.42, 0.0, 1.0);
   float litFactor = clamp(sunWrap * (0.68 + 0.52 * max(0.0, microSlope)) * (1.0 - 0.28 * (1.0 - uShellLayer * 0.5)), 0.0, 1.25);
 
   // Backlit silver-lining scatter along thin wispy tornado rims facing the sun!
@@ -521,6 +535,14 @@ void main() {
   float camDist = max(length(toCam), 1.0);
   vec3 viewDir = toCam / camDist;
 
+  // Vertex-cull behind-camera vortex vapor clumps before Retina rasterization
+  float viewZ = (viewMatrix * vec4(centerPos, 1.0)).z;
+  if (viewZ > 42.0) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    vAlpha = 0.0;
+    return;
+  }
+
   // Tangential spiral motion vector stretches clumps into whipping curved smoke wisps!
   vec3 tangentDir = normalize(vec3(-sin(theta) * spinDir, 0.28, cos(theta) * spinDir));
   vec3 sideRaw = cross(tangentDir, viewDir);
@@ -628,8 +650,20 @@ void main() {
 }
 `;
 
+function createNeutralVaporTex(r, g, b, a, colorSpace) {
+  const data = new Uint8Array([r, g, b, a]);
+  const tex = new THREE.DataTexture(data, 1, 1, THREE.RGBAFormat);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearFilter;
+  tex.colorSpace = colorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export class VortexStormSystem {
-  constructor(scene, cloudTextures = {}) {
+  constructor(scene, cloudTextures = {}, textureLoader = null) {
     this.scene = scene;
     this.group = new THREE.Group();
     this.group.name = 'JovianVortexStorms';
@@ -638,6 +672,11 @@ export class VortexStormSystem {
     this._shapeTex = cloudTextures.shapeTex || null;
     this._detailTex = cloudTextures.detailTex || null;
     this._curlTex = cloudTextures.curlTex || null;
+    this._vaporFallbackAlbedo = createNeutralVaporTex(186, 184, 180, 255, THREE.SRGBColorSpace);
+    this._vaporFallbackNormal = createNeutralVaporTex(128, 128, 255, 255, THREE.NoColorSpace);
+    this._vaporAlbedoTex = this._vaporFallbackAlbedo;
+    this._vaporNormalTex = this._vaporFallbackNormal;
+    this._ownedVaporTex = [];
     this._lastElapsed = 0;
 
     this._spineX = [0];
@@ -693,6 +732,8 @@ export class VortexStormSystem {
             uShapeTex: { value: this._shapeTex },
             uDetailTex: { value: this._detailTex },
             uCurlTex: { value: this._curlTex },
+            uVaporAlbedo: { value: this._vaporAlbedoTex },
+            uVaporNormal: { value: this._vaporNormalTex },
 
             uTime: { value: 0 },
             uHeight: { value: spec.height },
@@ -759,6 +800,42 @@ export class VortexStormSystem {
 
     // 1,440 GPU-Instanced Swirling Vortex Vapor Clumps (single draw call!)
     this._initSwirlingClumps();
+
+    // Non-blocking async load of subtle Scenario silky vapor micro-textures (1x1 neutral fallback until ready)
+    this._loadVaporMicroTextures(textureLoader);
+  }
+
+  _loadVaporMicroTextures(textureLoader) {
+    if (typeof Image === 'undefined') return;
+    const loader = textureLoader || new THREE.TextureLoader();
+
+    const applyTex = (uniformKey, tex, colorSpace) => {
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.colorSpace = colorSpace;
+      tex.needsUpdate = true;
+      this._ownedVaporTex.push(tex);
+      if (uniformKey === 'uVaporAlbedo') this._vaporAlbedoTex = tex;
+      else this._vaporNormalTex = tex;
+      for (const mat of this.shellMaterials) {
+        mat.uniforms[uniformKey].value = tex;
+      }
+    };
+
+    loader.load(
+      '/assets/textures/vapor-albedo.png',
+      (tex) => applyTex('uVaporAlbedo', tex, THREE.SRGBColorSpace),
+      undefined,
+      () => {}
+    );
+    loader.load(
+      '/assets/textures/vapor-normal.png',
+      (tex) => applyTex('uVaporNormal', tex, THREE.NoColorSpace),
+      undefined,
+      () => {}
+    );
   }
 
   _initSwirlingClumps() {
@@ -1113,6 +1190,11 @@ export class VortexStormSystem {
     this.clumpMaterial.dispose();
     for (const mat of this.shellMaterials) {
       mat.dispose();
+    }
+    this._vaporFallbackAlbedo.dispose();
+    this._vaporFallbackNormal.dispose();
+    for (const tex of this._ownedVaporTex) {
+      tex.dispose();
     }
     this.scene.remove(this.group);
   }

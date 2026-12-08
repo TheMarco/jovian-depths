@@ -1257,13 +1257,24 @@ function setOrientedQuat(outQuat, dir, bankRad, outRight, outUp) {
 // ============================================================================
 
 export class HuntersAndPreySystem {
-  constructor(scene) {
+  constructor(scene, textureLoader = null) {
     this.scene = scene;
+    this.loader = textureLoader || new THREE.TextureLoader();
+    this._ownedTextures = [];
+    this._disposed = false;
     this.root = new THREE.Group();
     this.root.name = 'HuntersAndPreyEcosystem';
     this.scene.add(this.root);
 
-    // Shared global HDR atmospheric / lighting / sonar / lightning uniforms
+    // Safe 1x1 mean-matched neutral fallback DataTextures while async Scenario PBR micro-textures load
+    const chitinAlbFallback = this._makeFallbackTexture(57, 56, 52, true);
+    const chitinNormFallback = this._makeFallbackTexture(128, 128, 255, false);
+    const chitinRoughFallback = this._makeFallbackTexture(138, 138, 138, false);
+    const crystalAlbFallback = this._makeFallbackTexture(211, 212, 207, true);
+    const crystalNormFallback = this._makeFallbackTexture(128, 128, 255, false);
+    const crystalRoughFallback = this._makeFallbackTexture(69, 69, 69, false);
+
+    // Shared global HDR atmospheric / lighting / sonar / lightning / PBR micro-texture uniforms
     this.sharedUniforms = {
       uTime: { value: 0 },
       uSunDir: { value: new THREE.Vector3(0.36, 0.42, -0.83).normalize() },
@@ -1286,6 +1297,12 @@ export class HuntersAndPreySystem {
       uRainDensity: { value: 0.04 },
       uSpriteStorm: { value: 0.05 },
       uWispCurl: { value: 0.92 },
+      uChitinAlbedo: { value: chitinAlbFallback },
+      uChitinNormal: { value: chitinNormFallback },
+      uChitinRoughness: { value: chitinRoughFallback },
+      uCrystalAlbedo: { value: crystalAlbFallback },
+      uCrystalNormal: { value: crystalNormFallback },
+      uCrystalRoughness: { value: crystalRoughFallback },
       uLightningPos: {
         value: [
           new THREE.Vector4(0, 0, 0, 0),
@@ -1306,6 +1323,14 @@ export class HuntersAndPreySystem {
       uSonarRadius: { value: 0 },
       uSonarStrength: { value: 0 },
     };
+
+    // Asynchronously load seamless 1024^2 Scenario PBR micro-textures (chitin & crystal)
+    this._loadMicroTexture('/assets/textures/chitin-albedo.png', this.sharedUniforms.uChitinAlbedo, true);
+    this._loadMicroTexture('/assets/textures/chitin-normal.png', this.sharedUniforms.uChitinNormal, false);
+    this._loadMicroTexture('/assets/textures/chitin-roughness.png', this.sharedUniforms.uChitinRoughness, false);
+    this._loadMicroTexture('/assets/textures/crystal-albedo.png', this.sharedUniforms.uCrystalAlbedo, true);
+    this._loadMicroTexture('/assets/textures/crystal-normal.png', this.sharedUniforms.uCrystalNormal, false);
+    this._loadMicroTexture('/assets/textures/crystal-roughness.png', this.sharedUniforms.uCrystalRoughness, false);
 
     // Sculpted procedural alien geometries (built once, zero texture fetch latency)
     this.geometries = {
@@ -1336,6 +1361,52 @@ export class HuntersAndPreySystem {
     this._spawnCombDragons();
     this._spawnStormShrikes();
     this._spawnStunFlashPool();
+  }
+
+  _makeFallbackTexture(r, g, b, isSRGB) {
+    const data = new Uint8Array([r, g, b, 255]);
+    const tex = new THREE.DataTexture(data, 1, 1, THREE.RGBAFormat);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.colorSpace = isSRGB ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.needsUpdate = true;
+    this._ownedTextures.push(tex);
+    return tex;
+  }
+
+  _loadMicroTexture(path, uniformObj, isSRGB) {
+    if (typeof Image === 'undefined' || !this.loader || typeof this.loader.load !== 'function') {
+      return;
+    }
+    try {
+      this.loader.load(
+        path,
+        (tex) => {
+          if (this._disposed) {
+            tex.dispose();
+            return;
+          }
+          tex.wrapS = THREE.RepeatWrapping;
+          tex.wrapT = THREE.RepeatWrapping;
+          tex.colorSpace = isSRGB ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+          tex.generateMipmaps = true;
+          tex.minFilter = THREE.LinearMipmapLinearFilter;
+          tex.magFilter = THREE.LinearFilter;
+          tex.anisotropy = 4;
+          tex.needsUpdate = true;
+          this._ownedTextures.push(tex);
+          uniformObj.value = tex;
+        },
+        undefined,
+        () => {
+          // Keep neutral 1x1 fallback silently if texture load fails
+        }
+      );
+    } catch {
+      // Keep neutral 1x1 fallback safely in non-DOM environments
+    }
   }
 
   _makeMaterial(vertexShader, fragmentShader, extraUniforms = {}, opts = {}) {
@@ -3122,6 +3193,7 @@ export class HuntersAndPreySystem {
   }
 
   dispose() {
+    this._disposed = true;
     for (let s = 0; s < this.shoals.length; s++) {
       this.shoals[s].mat.dispose();
     }
@@ -3145,6 +3217,10 @@ export class HuntersAndPreySystem {
     for (let i = 0; i < this.stunFlashes.length; i++) {
       this.stunFlashes[i].mat.dispose();
     }
+    for (let i = 0; i < this._ownedTextures.length; i++) {
+      this._ownedTextures[i].dispose();
+    }
+    this._ownedTextures.length = 0;
     this.scene.remove(this.root);
   }
 }

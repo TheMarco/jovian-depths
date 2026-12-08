@@ -1517,9 +1517,16 @@ export class JovianEcosystem {
       medusaNormal: this._loadTexture('/assets/textures/medusa-normal.png', false),
       mantaAlbedo: this._loadTexture('/assets/textures/manta-albedo.png', true),
       mantaNormal: this._loadTexture('/assets/textures/manta-normal.png', false),
+      // V8 PATINA 1024² seamless PBR micro-textures (neutral 1x1 fallback until decoded)
+      membraneAlbedo: this._makeNeutralTexture(232, 222, 208, true),
+      membraneNormal: this._makeNeutralTexture(128, 128, 255, false),
+      membraneRoughness: this._makeNeutralTexture(148, 148, 148, false),
+      crystalAlbedo: this._makeNeutralTexture(212, 218, 224, true),
+      crystalNormal: this._makeNeutralTexture(128, 128, 255, false),
+      crystalRoughness: this._makeNeutralTexture(118, 118, 118, false),
     };
 
-    // Shared global HDR atmosphere / lighting / sonar / 10-biome uniform objects (O(1) per-frame updates!)
+    // Shared global HDR atmosphere / lighting / sonar / 11-biome / V8 micro-texture uniform objects (O(1) per-frame updates!)
     this.sharedUniforms = {
       uTime: { value: 0 },
       uSunDir: { value: new THREE.Vector3(0.46, 0.56, -0.68).normalize() },
@@ -1542,6 +1549,12 @@ export class JovianEcosystem {
       uSpriteStorm: { value: 0.0 },
       uWispCurl: { value: 0.5 },
       uFogBankDensity: { value: 0.85 },
+      uMembraneAlbedo: { value: this.textures.membraneAlbedo },
+      uMembraneNormal: { value: this.textures.membraneNormal },
+      uMembraneRoughness: { value: this.textures.membraneRoughness },
+      uCrystalAlbedo: { value: this.textures.crystalAlbedo },
+      uCrystalNormal: { value: this.textures.crystalNormal },
+      uCrystalRoughness: { value: this.textures.crystalRoughness },
       uLightningPos: {
         value: [
           new THREE.Vector4(0, 0, 0, 0),
@@ -1614,6 +1627,51 @@ export class JovianEcosystem {
     this._spawnRadiolarians();
     this._spawnCycloneKites();
     this._spawnCrownAnemones();
+
+    // Asynchronously load V8 PATINA micro-textures & hot-swap into sharedUniforms when decoded
+    this._loadMicroTexture('/assets/textures/membrane-albedo.png', true, 'membraneAlbedo', 'uMembraneAlbedo');
+    this._loadMicroTexture('/assets/textures/membrane-normal.png', false, 'membraneNormal', 'uMembraneNormal');
+    this._loadMicroTexture('/assets/textures/membrane-roughness.png', false, 'membraneRoughness', 'uMembraneRoughness');
+    this._loadMicroTexture('/assets/textures/crystal-albedo.png', true, 'crystalAlbedo', 'uCrystalAlbedo');
+    this._loadMicroTexture('/assets/textures/crystal-normal.png', false, 'crystalNormal', 'uCrystalNormal');
+    this._loadMicroTexture('/assets/textures/crystal-roughness.png', false, 'crystalRoughness', 'uCrystalRoughness');
+  }
+
+  _makeNeutralTexture(r, g, b, isSRGB) {
+    const data = new Uint8Array([r, g, b, 255]);
+    const tex = new THREE.DataTexture(data, 1, 1, THREE.RGBAFormat);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.colorSpace = isSRGB ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  _loadMicroTexture(path, isSRGB, texKey, uniformKey) {
+    if (typeof window === 'undefined' || !this.loader || typeof this.loader.load !== 'function') return;
+    this.loader.load(
+      path,
+      (tex) => {
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.RepeatWrapping;
+        tex.colorSpace = isSRGB ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+        tex.generateMipmaps = true;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.anisotropy = 4;
+        tex.needsUpdate = true;
+        const oldTex = this.textures[texKey];
+        this.textures[texKey] = tex;
+        this.sharedUniforms[uniformKey].value = tex;
+        if (oldTex && oldTex.isDataTexture) oldTex.dispose();
+      },
+      undefined,
+      () => {
+        // Keep neutral 1x1 fallback seamlessly if texture fails to load
+      }
+    );
   }
 
   _loadTexture(path, isSRGB) {

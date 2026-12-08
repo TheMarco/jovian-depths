@@ -526,11 +526,13 @@ export class HudController {
 
     const modeLabel = this._vistaBannerText
       ? this._vistaBannerText
-      : data.boostAmount > 0.35
-        ? 'AFTERBURNER BOOST'
-        : data.autopilot
-          ? 'AUTOPILOT CRUISE'
-          : 'MANUAL FLIGHT';
+      : data.eclipseAmount > 0.35
+        ? 'GALILEAN ECLIPSE'
+        : data.boostAmount > 0.35
+          ? 'AFTERBURNER BOOST'
+          : data.autopilot
+            ? 'AUTOPILOT CRUISE'
+            : 'MANUAL FLIGHT';
     if (modeLabel !== this._lastFlightLabel && this.el.flightModeChip) {
       this._lastFlightLabel = modeLabel;
       this.el.flightModeChip.textContent = modeLabel;

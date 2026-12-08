@@ -14,6 +14,8 @@ const AUDIO_URLS = {
   thunder: '/assets/audio/thunder.mp3',
   whale: '/assets/audio/whale-call.mp3',
   sonar: '/assets/audio/sonar-pulse.mp3',
+  probeTelemetry: '/assets/audio/probe-telemetry.mp3',
+  bolideCrack: '/assets/audio/bolide-crack.mp3',
 };
 
 // Cosmic D-minor / F-major ethereal pentatonic frequencies (Hz) for bioluminescent echoes
@@ -139,6 +141,10 @@ export class JovianAudioEngine {
     this.cloudMuffleFilter = null;
     this.cloudWhooshFilter = null;
     this.cloudWhooshGain = null;
+    this.eclipseOscA = null;
+    this.eclipseOscB = null;
+    this.eclipseFilter = null;
+    this.eclipseGain = null;
     this.echoSend = null;
 
     this.buffers = {
@@ -147,6 +153,8 @@ export class JovianAudioEngine {
       thunder: null,
       whale: null,
       sonar: null,
+      probeTelemetry: null,
+      bolideCrack: null,
     };
 
     this.scoreLooper = null;
@@ -161,6 +169,8 @@ export class JovianAudioEngine {
     this._lastAutoWhaleTime = -10;
     this._lastManualWhaleTime = -10;
     this._lastHuntStrikeTime = -10;
+    this._lastProbeTelemetryTime = -10;
+    this._lastBolideBoomTime = -10;
     this._sparkleCooldown = 0.7;
     this._pendingTimers = new Set();
   }
@@ -434,6 +444,48 @@ export class JovianAudioEngine {
       this.cloudWhooshFilter = null;
       this.cloudWhooshGain = null;
     }
+
+    // Galilean Moon Eclipse Deep Low-Frequency Harmonic Awe Bed (scales smoothly with eclipseAmount)
+    try {
+      this.eclipseFilter = ctx.createBiquadFilter();
+      this.eclipseFilter.type = 'lowpass';
+      this.eclipseFilter.frequency.value = 240;
+      this.eclipseFilter.Q.value = 1.6;
+
+      this.eclipseGain = ctx.createGain();
+      this.eclipseGain.gain.value = 0.0001;
+
+      this.eclipseOscA = ctx.createOscillator();
+      this.eclipseOscA.type = 'sine';
+      this.eclipseOscA.frequency.value = 73.42; // Deep resonant D2
+
+      this.eclipseOscB = ctx.createOscillator();
+      this.eclipseOscB.type = 'triangle';
+      this.eclipseOscB.frequency.value = 110.22; // Warm detuned A2 celestial fifth
+
+      const eclipseMixB = ctx.createGain();
+      eclipseMixB.gain.value = 0.45;
+
+      this.eclipseOscA.connect(this.eclipseFilter);
+      this.eclipseOscB.connect(eclipseMixB);
+      eclipseMixB.connect(this.eclipseFilter);
+      this.eclipseFilter.connect(this.eclipseGain);
+      this.eclipseGain.connect(this.sfxGain);
+      if (this.echoSend) {
+        const eclipseEcho = ctx.createGain();
+        eclipseEcho.gain.value = 0.35;
+        this.eclipseGain.connect(eclipseEcho);
+        eclipseEcho.connect(this.echoSend);
+      }
+
+      this.eclipseOscA.start();
+      this.eclipseOscB.start();
+    } catch {
+      this.eclipseOscA = null;
+      this.eclipseOscB = null;
+      this.eclipseFilter = null;
+      this.eclipseGain = null;
+    }
   }
 
   _createRainNoiseBuffer(ctx) {
@@ -591,6 +643,7 @@ export class JovianAudioEngine {
       vortexIntensity = 0,
       cameraCloudDensity = 0,
       altitudeY = 0,
+      eclipseAmount = 0,
     } = {}
   ) {
     if (!this.ctx || !this.unlocked || !this.enabled) return;
@@ -602,28 +655,37 @@ export class JovianAudioEngine {
     const now = this.ctx.currentTime;
     const normSpeed = clamp(speed / 120, 0, 1.5);
     const fxScale = clamp(fxMultiplier, 0, 2.0);
+    const eclipse = clamp(eclipseAmount, 0, 1);
 
     // True vertical altitude acoustic shaping:
     // High Stratosphere (> +420m) thins into quiet airy stillness; Deep Abyss (< -360m) adds crushing sub-bass pressure!
     const stratThin = clamp((altitudeY - 400) / 520, 0, 1);
     const abyssPress = clamp((-altitudeY - 340) / 860, 0, 1);
 
-    // Modulate wind BiquadFilter frequency & gain smoothly from speed, boost, storm & vertical altitude
+    // Modulate wind BiquadFilter frequency & gain smoothly from speed, boost, storm, altitude & eclipse hush
     if (this.windFilter && this.windGain) {
       const baseFreq = 260 + normSpeed * 950 + boostAmount * 1450 + stormIntensity * 900 * windMultiplier;
       const targetFreq = clamp(
-        baseFreq * (1.0 - abyssPress * 0.42 + stratThin * 0.22),
-        180,
+        baseFreq * (1.0 - abyssPress * 0.42 + stratThin * 0.22) * (1.0 - eclipse * 0.34),
+        160,
         4200
       );
       const baseGain = 0.16 + normSpeed * 0.22 + boostAmount * 0.3 + stormIntensity * 0.26 * Math.min(1.5, windMultiplier);
       const targetGain = clamp(
-        baseGain * (1.0 - stratThin * 0.74) * (1.0 + abyssPress * 0.22),
-        0.03,
+        baseGain * (1.0 - stratThin * 0.74) * (1.0 + abyssPress * 0.22) * (1.0 - eclipse * 0.42),
+        0.025,
         0.92
       );
       this.windFilter.frequency.setTargetAtTime(targetFreq, now, 0.14);
       this.windGain.gain.setTargetAtTime(targetGain, now, 0.16);
+    }
+
+    // Galilean Moon Eclipse ethereal low-frequency harmonic awe bed
+    if (this.eclipseGain && this.eclipseFilter) {
+      const targetEclipseGain = eclipse > 0.01 ? clamp(eclipse * eclipse * 0.115, 0.0001, 0.13) : 0.0001;
+      const targetEclipseFreq = 210 + eclipse * 195;
+      this.eclipseGain.gain.setTargetAtTime(targetEclipseGain, now, 0.45);
+      this.eclipseFilter.frequency.setTargetAtTime(targetEclipseFreq, now, 0.45);
     }
 
     // Proximity to colossal Jovian mesocyclone tornado funnels (< 340m)
@@ -937,6 +999,11 @@ export class JovianAudioEngine {
     const kind = String(type || 'sprite').toLowerCase();
     const now = this.ctx.currentTime;
 
+    if (kind.includes('bolide') || kind.includes('meteor')) {
+      this.playBolideBoom({ distance, pan, intensity });
+      return;
+    }
+
     if (kind.includes('bolt') || kind.includes('squall') || kind.includes('storm')) {
       this.playThunder({ distance, pan, intensity });
     }
@@ -1150,6 +1217,168 @@ export class JovianAudioEngine {
     }
   }
 
+  /**
+   * Plays the haunting vintage NASA/Voyager derelict descent probe radio telemetry chime
+   * with stereo panning, distance attenuation, analog bandpass warmth, and cavern echo on Sonar replies.
+   */
+  playProbeTelemetry({ pan = 0, distance = 120, isSonarReply = false } = {}) {
+    if (!this.ctx || !this.unlocked || !this.enabled) return;
+
+    const now = this.ctx.currentTime;
+    const minCooldown = isSonarReply ? 1.15 : 5.5;
+    if (now - this._lastProbeTelemetryTime < minCooldown) return;
+    this._lastProbeTelemetryTime = now;
+
+    const d = Math.max(20, distance);
+    const distAtten = clamp(1.14 - d / 360, 0.18, 1.0);
+    const vol = distAtten * (isSonarReply ? 0.86 : 0.62);
+    const startAt = now + (isSonarReply ? 0.32 : 0.02);
+
+    if (this.buffers.probeTelemetry) {
+      try {
+        const src = this.ctx.createBufferSource();
+        src.buffer = this.buffers.probeTelemetry;
+        src.playbackRate.value = isSonarReply ? 1.04 : 0.97 + Math.random() * 0.05;
+
+        // Analog vintage radio receiver bandpass warmth
+        const radioBand = this.ctx.createBiquadFilter();
+        radioBand.type = 'bandpass';
+        radioBand.frequency.value = isSonarReply ? 1950 : 1580;
+        radioBand.Q.value = 0.72;
+
+        const distFilter = this.ctx.createBiquadFilter();
+        distFilter.type = 'lowpass';
+        distFilter.frequency.value = clamp(4800 - d * 8.5, 1100, 4800);
+
+        const gain = this.ctx.createGain();
+        gain.gain.value = vol;
+
+        const panner = this._createPanner(pan);
+
+        src.connect(radioBand);
+        radioBand.connect(distFilter);
+        distFilter.connect(gain);
+        gain.connect(panner);
+        panner.connect(this.sfxGain);
+
+        if (this.echoSend) {
+          const echoTap = this.ctx.createGain();
+          echoTap.gain.value = isSonarReply ? 0.68 : 0.28;
+          gain.connect(echoTap);
+          echoTap.connect(this.echoSend);
+        }
+
+        src.start(startAt);
+        return;
+      } catch {
+        // Fall through to procedural radio beep fallback
+      }
+    }
+
+    // Subtle procedural Voyager-style telemetry chime fallback if MP3 buffer isn't decoded yet
+    const tones = isSonarReply ? [1318.5, 1568.0, 1975.5] : [1046.5, 1318.5];
+    for (let i = 0; i < tones.length; i++) {
+      try {
+        const t0 = startAt + i * 0.16;
+        const osc = this.ctx.createOscillator();
+        const env = this.ctx.createGain();
+        const panner = this._createPanner(pan);
+
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(tones[i], t0);
+
+        env.gain.setValueAtTime(0.0001, t0);
+        env.gain.linearRampToValueAtTime(vol * 0.12, t0 + 0.015);
+        env.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.22);
+
+        osc.connect(env);
+        env.connect(panner);
+        panner.connect(this.sfxGain);
+        if (this.echoSend) env.connect(this.echoSend);
+
+        osc.start(t0);
+        osc.stop(t0 + 0.25);
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  /**
+   * Plays a distant hypersonic meteor fireball whistling crack + deep stratospheric sonic boom
+   * with physically delayed speed-of-sound arrival (0.25..0.90s) and stereo panning.
+   */
+  playBolideBoom({ pan = 0, distance = 500, intensity = 1.0 } = {}) {
+    if (!this.ctx || !this.unlocked || !this.enabled) return;
+
+    const now = this.ctx.currentTime;
+    if (now - this._lastBolideBoomTime < 1.4) return;
+    this._lastBolideBoomTime = now;
+
+    const d = Math.max(120, distance);
+    const delaySec = clamp((d - 160) / 860, 0.25, 0.90);
+    const distAtten = clamp(1.16 - d / 1950, 0.24, 1.0);
+    const vol = clamp(distAtten * (0.65 + intensity * 0.45), 0.18, 1.1);
+    const startAt = now + delaySec;
+
+    // 1. Sampled ElevenLabs bolide crack & rolling stratospheric boom
+    if (this.buffers.bolideCrack) {
+      try {
+        const src = this.ctx.createBufferSource();
+        src.buffer = this.buffers.bolideCrack;
+        src.playbackRate.value = clamp(0.92 + Math.random() * 0.16, 0.85, 1.12);
+
+        const filter = this.ctx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.value = clamp(6800 - d * 2.8, 1100, 6800);
+
+        const gain = this.ctx.createGain();
+        gain.gain.value = vol * 0.95;
+
+        const panner = this._createPanner(pan);
+
+        src.connect(filter);
+        filter.connect(gain);
+        gain.connect(panner);
+        panner.connect(this.sfxGain);
+        if (this.echoSend) {
+          const echoTap = this.ctx.createGain();
+          echoTap.gain.value = 0.42;
+          gain.connect(echoTap);
+          echoTap.connect(this.echoSend);
+        }
+
+        src.start(startAt);
+      } catch {
+        // Ignore
+      }
+    }
+
+    // 2. Subtle deep stratospheric pressure wave boom
+    try {
+      const subOsc = this.ctx.createOscillator();
+      const subGain = this.ctx.createGain();
+      const panner = this._createPanner(pan * 0.7);
+
+      subOsc.type = 'sine';
+      subOsc.frequency.setValueAtTime(92, startAt + 0.04);
+      subOsc.frequency.exponentialRampToValueAtTime(26, startAt + 0.95);
+
+      subGain.gain.setValueAtTime(0.0001, startAt + 0.04);
+      subGain.gain.linearRampToValueAtTime(clamp(vol * 0.36, 0.08, 0.42), startAt + 0.09);
+      subGain.gain.exponentialRampToValueAtTime(0.0001, startAt + 1.15);
+
+      subOsc.connect(subGain);
+      subGain.connect(panner);
+      panner.connect(this.sfxGain);
+
+      subOsc.start(startAt + 0.04);
+      subOsc.stop(startAt + 1.2);
+    } catch {
+      // Ignore
+    }
+  }
+
   dispose() {
     for (const id of this._pendingTimers) {
       clearTimeout(id);
@@ -1163,6 +1392,8 @@ export class JovianAudioEngine {
       this.shimmerOscB,
       this.shimmerLfo,
       this.vortexLfo,
+      this.eclipseOscA,
+      this.eclipseOscB,
       this.rainSource,
     ]) {
       try {

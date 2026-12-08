@@ -643,6 +643,7 @@ export class HDRPipeline {
     this._prevRotProj = new THREE.Matrix4();
     this._prevLightningFlash = 0;
     this._prevSkyLuma = 0;
+    this._prevEclipseAmount = 0;
     this._vaporColor = new THREE.Color();
 
     // Shared fullscreen quad scene
@@ -776,6 +777,13 @@ export class HDRPipeline {
         uCastleTowerStrength: { value: 1.0 },
         uRibbonShearStrength: { value: 0.85 },
         uStarFieldStrength: { value: 0.15 },
+
+        uLenticularStrength: { value: 0.95 },
+        uMammatusStrength: { value: 0.18 },
+        uWaveBillowStrength: { value: 0.85 },
+
+        uEclipseAmount: { value: 0.0 },
+        uEclipseDir: { value: new THREE.Vector3(0.36, 0.34, -0.87).normalize() },
 
         uLightningPos: {
           value: [
@@ -1161,6 +1169,27 @@ export class HDRPipeline {
     cu.uRibbonShearStrength.value = b.ribbonShearStrength ?? 0.85;
     cu.uStarFieldStrength.value = b.starFieldStrength ?? 0.15;
 
+    cu.uLenticularStrength.value = b.lenticularStrength ?? 0.45;
+    cu.uMammatusStrength.value = b.mammatusStrength ?? 0.35;
+    cu.uWaveBillowStrength.value = b.waveBillowStrength ?? 0.65;
+
+    const eclipseAmount = THREE.MathUtils.clamp(state.eclipseAmount ?? 0.0, 0.0, 1.0);
+    cu.uEclipseAmount.value = eclipseAmount;
+    if (state.eclipseDir) {
+      cu.uEclipseDir.value.set(
+        state.eclipseDir.x ?? 0,
+        state.eclipseDir.y ?? 0,
+        state.eclipseDir.z ?? -1
+      );
+      if (cu.uEclipseDir.value.lengthSq() > 1e-6) {
+        cu.uEclipseDir.value.normalize();
+      } else {
+        cu.uEclipseDir.value.copy(b.sunDir);
+      }
+    } else {
+      cu.uEclipseDir.value.copy(b.sunDir);
+    }
+
     // Active lightning bolts (camera-relative)
     for (let i = 0; i < 4; i++) {
       const bolt = state.activeBolts[i];
@@ -1190,11 +1219,12 @@ export class HDRPipeline {
     this._currAbsPos.copy(camera.position).add(state.worldOffset);
     this._camDeltaWorld.copy(this._currAbsPos).sub(this._prevAbsPos);
 
-    // Reset history automatically on frame 1, resize, teleport (>200m jump), or instant biome snap
+    // Reset history automatically on frame 1, resize, teleport (>200m jump), instant biome snap, or instant eclipse snap
     const skyLuma = b.skyZenith.r * 0.2126 + b.skyZenith.g * 0.7152 + b.skyZenith.b * 0.0722;
     const abruptBiomeJump = this.historyValid && Math.abs(skyLuma - this._prevSkyLuma) > 0.35;
+    const abruptEclipseJump = this.historyValid && Math.abs(eclipseAmount - this._prevEclipseAmount) > 0.25;
     const teleported = this.historyValid && this._camDeltaWorld.lengthSq() > 40000;
-    const resetHist = !this.historyValid || abruptBiomeJump || teleported;
+    const resetHist = !this.historyValid || abruptBiomeJump || abruptEclipseJump || teleported;
 
     const readHistIdx = this.historyIndex;
     const writeHistIdx = 1 - this.historyIndex;
@@ -1225,6 +1255,7 @@ export class HDRPipeline {
     this._prevAbsPos.copy(this._currAbsPos);
     this._prevLightningFlash = state.lightningFlash || 0;
     this._prevSkyLuma = skyLuma;
+    this._prevEclipseAmount = eclipseAmount;
     this.historyIndex = writeHistIdx;
     this.historyValid = true;
 
@@ -1288,7 +1319,8 @@ export class HDRPipeline {
     const sunDot = Math.max(0, this._camForward.dot(b.sunDir));
     const altYFinal = state.altitudeY ?? (camera.position.y + state.worldOffset.y);
     const stratVacAtten = 1.0 - THREE.MathUtils.clamp((altYFinal - 420) / 420, 0, 0.88);
-    const sunVis = Math.pow(sunDot, 2.0) * (1.0 - state.effectiveStorm * 0.45) * stratVacAtten;
+    const eclipseGlareAtten = 1.0 - Math.pow(eclipseAmount, 1.4) * 0.86;
+    const sunVis = Math.pow(sunDot, 2.0) * (1.0 - state.effectiveStorm * 0.45) * stratVacAtten * eclipseGlareAtten;
 
     const fu = this.finalMaterial.uniforms;
     fu.uBloomTex.value = this.bloomUpTargets[0].texture;
@@ -1301,6 +1333,12 @@ export class HDRPipeline {
     fu.uSunScreenPos.value.set(this._sunProj.x * 0.5 + 0.5, this._sunProj.y * 0.5 + 0.5);
     fu.uSunOnScreen.value = sunVis;
     fu.uSunColor.value.copy(b.sunColor);
+    if (eclipseAmount > 0.01) {
+      const penWarm = Math.sin(eclipseAmount * Math.PI) * 0.48;
+      fu.uSunColor.value.r *= 1.0 + penWarm * 0.42;
+      fu.uSunColor.value.g *= 1.0 - penWarm * 0.36;
+      fu.uSunColor.value.b *= 1.0 - penWarm * 0.62;
+    }
 
     this.fsMesh.material = this.finalMaterial;
     r.setRenderTarget(null);
