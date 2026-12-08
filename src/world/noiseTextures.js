@@ -530,5 +530,174 @@ export function createCloudVolumeTextures() {
   blueNoiseTex.wrapT = THREE.RepeatWrapping;
   blueNoiseTex.needsUpdate = true;
 
-  return { shapeTex, detailTex, curlTex, blueNoiseTex };
+  // =========================================================================
+  // 5. 256x256 Seamless 2D Macro Weather Atlas (weatherTex — 7.2km x 7.2km tile!)
+  //    Eliminates periodic cos(x)*cos(z) cloud grids & replaces 7 redundant 3D lookups
+  //    with a single blazing-fast 2D texture read:
+  //      R: Non-repeating convective supercell / thunderhead tower & cliff massifs
+  //      G: NASA Juno sinuous zonal cloud-band rivers & swirling anticyclonic eddies
+  //      B: Kilometers-wide sunlit canyon basins & rolling cumulus cloud-sea coverage
+  //      A: Local convective top-height & sheared anvil flare modulation
+  // =========================================================================
+  const wSize = 256;
+  const invW = 1.0 / wSize;
+  const wData = new Uint8Array(wSize * wSize * 4);
+
+  const buildGrad2D = (px, py, seed) => {
+    const lat = new Uint8Array(px * py);
+    for (let y = 0; y < py; y++) {
+      for (let x = 0; x < px; x++) {
+        lat[y * px + x] = hashInt3(x, y, 17, seed) & 7;
+      }
+    }
+    return lat;
+  };
+  const G2X = new Float32Array([1, -1, 1, -1, 1.4142, -1.4142, 0, 0]);
+  const G2Y = new Float32Array([1, 1, -1, -1, 0, 0, 1.4142, -1.4142]);
+
+  const samplePerlin2D = (u, v, px, py, lat) => {
+    const gx = ((u % 1) + 1) % 1 * px;
+    const gy = ((v % 1) + 1) % 1 * py;
+    const ix = gx | 0;
+    const iy = gy | 0;
+    const fx = gx - ix;
+    const fy = gy - iy;
+    const ux = fx * fx * fx * (fx * (fx * 6 - 15) + 10);
+    const uy = fy * fy * fy * (fy * (fy * 6 - 15) + 10);
+    const x0 = ix % px;
+    const x1 = (x0 + 1) % px;
+    const y0 = iy % py;
+    const y1 = (y0 + 1) % py;
+
+    const g00 = lat[y0 * px + x0];
+    const g10 = lat[y0 * px + x1];
+    const g01 = lat[y1 * px + x0];
+    const g11 = lat[y1 * px + x1];
+
+    const n00 = G2X[g00] * fx + G2Y[g00] * fy;
+    const n10 = G2X[g10] * (fx - 1) + G2Y[g10] * fy;
+    const n01 = G2X[g01] * fx + G2Y[g01] * (fy - 1);
+    const n11 = G2X[g11] * (fx - 1) + G2Y[g11] * (fy - 1);
+
+    const nx0 = n00 + (n10 - n00) * ux;
+    const nx1 = n01 + (n11 - n01) * ux;
+    return nx0 + (nx1 - nx0) * uy;
+  };
+
+  const buildWorley2D = (cells, seed) => {
+    const pts = new Float32Array(cells * cells * 2);
+    let idx = 0;
+    for (let y = 0; y < cells; y++) {
+      for (let x = 0; x < cells; x++) {
+        pts[idx++] = x + hashFloat3(x, y, 5, seed + 1) * 0.82 + 0.09;
+        pts[idx++] = y + hashFloat3(x, y, 9, seed + 2) * 0.82 + 0.09;
+      }
+    }
+    return pts;
+  };
+
+  const sampleWorley2D = (u, v, cells, pts) => {
+    const gx = ((u % 1) + 1) % 1 * cells;
+    const gy = ((v % 1) + 1) % 1 * cells;
+    const ix = gx | 0;
+    const iy = gy | 0;
+    let minD2 = 10.0;
+    for (let dy = -1; dy <= 1; dy++) {
+      const iyy = iy + dy;
+      const cy = ((iyy % cells) + cells) % cells;
+      const oy = iyy - cy - gy;
+      const row = cy * cells;
+      for (let dx = -1; dx <= 1; dx++) {
+        const ixx = ix + dx;
+        const cx = ((ixx % cells) + cells) % cells;
+        const ox = ixx - cx - gx;
+        const pIdx = (row + cx) * 2;
+        const px = pts[pIdx] + ox;
+        const py = pts[pIdx + 1] + oy;
+        const d2 = px * px + py * py;
+        if (d2 < minD2) minD2 = d2;
+      }
+    }
+    return clamp01(1.0 - Math.sqrt(minD2) * 0.96);
+  };
+
+  // Prebuild seamless 2D noise lattices (power-of-2 periodic)
+  const wWarpX1 = buildGrad2D(4, 4, 2101);
+  const wWarpY1 = buildGrad2D(4, 4, 2137);
+  const wWarpX2 = buildGrad2D(8, 8, 2203);
+  const wWarpY2 = buildGrad2D(8, 8, 2243);
+
+  const wStormW4 = buildWorley2D(4, 2311);
+  const wStormW8 = buildWorley2D(8, 2357);
+  const wStormP4 = buildGrad2D(4, 4, 2411);
+  const wStormP8 = buildGrad2D(8, 8, 2459);
+
+  const wBasinP2 = buildGrad2D(2, 2, 2503);
+  const wBasinP4 = buildGrad2D(4, 4, 2549);
+  const wBasinP8 = buildGrad2D(8, 8, 2591);
+
+  const wBandP2 = buildGrad2D(2, 8, 2633);
+  const wBandP4 = buildGrad2D(4, 16, 2677);
+  const wBandEddy = buildWorley2D(6, 2713);
+
+  const wTopP4 = buildGrad2D(4, 4, 2767);
+  const wTopP8 = buildGrad2D(8, 8, 2801);
+  const wTopP16 = buildGrad2D(16, 16, 2843);
+
+  let wPtr = 0;
+  for (let y = 0; y < wSize; y++) {
+    const v = y * invW;
+    for (let x = 0; x < wSize; x++) {
+      const u = x * invW;
+
+      // Smooth periodic domain warp so storm walls & Juno bands curve organically!
+      const dx =
+        samplePerlin2D(u, v, 4, 4, wWarpX1) * 0.085 +
+        samplePerlin2D(u, v, 8, 8, wWarpX2) * 0.032;
+      const dy =
+        samplePerlin2D(u, v, 4, 4, wWarpY1) * 0.085 +
+        samplePerlin2D(u, v, 8, 8, wWarpY2) * 0.032;
+      const wu = u + dx;
+      const wv = v + dy;
+
+      // R: Massive non-repeating supercell thunderheads & curved storm massifs
+      const stW = sampleWorley2D(wu, wv, 4, wStormW4) * 0.64 + sampleWorley2D(wu, wv, 8, wStormW8) * 0.36;
+      const stP = (samplePerlin2D(wu, wv, 4, 4, wStormP4) * 0.62 + samplePerlin2D(wu, wv, 8, 8, wStormP8) * 0.38) * 0.72 + 0.5;
+      const stormMassif = remap01(stW * 0.56 + stP * 0.44, 0.22, 0.86);
+
+      // G: NASA Juno sinuous zonal cloud-band rivers + anticyclonic vortex ovals!
+      const zonalWave = 0.5 + 0.5 * Math.sin((v * 4.0 + dy * 5.2 + dx * 2.1) * Math.PI * 2.0);
+      const bandFbm =
+        (samplePerlin2D(wu, wv, 2, 8, wBandP2) * 0.60 + samplePerlin2D(wu, wv, 4, 16, wBandP4) * 0.40) * 0.78 + 0.5;
+      const eddyCell = sampleWorley2D(wu * 1.0 + 0.17, wv * 1.0 - 0.11, 6, wBandEddy);
+      const junoBand = remap01(zonalWave * 0.48 + bandFbm * 0.34 + eddyCell * 0.18, 0.12, 0.88);
+
+      // B: Open sunlit canyon basins & broad cumulus sea coverage (zero checkerboard!)
+      const b0 = samplePerlin2D(u + dx * 0.6, v + dy * 0.6, 2, 2, wBasinP2);
+      const b1 = samplePerlin2D(wu, wv, 4, 4, wBasinP4);
+      const b2 = samplePerlin2D(wu, wv, 8, 8, wBasinP8);
+      const basinCov = remap01((b0 * 0.46 + b1 * 0.34 + b2 * 0.20) * 1.18 + 0.5, 0.12, 0.88);
+
+      // A: Local convective cloud-top height & anvil flare modulation
+      const h0 = samplePerlin2D(wu, wv, 4, 4, wTopP4);
+      const h1 = samplePerlin2D(wu, wv, 8, 8, wTopP8);
+      const h2 = samplePerlin2D(wu, wv, 16, 16, wTopP16);
+      const anvilHeight = remap01((h0 * 0.52 + h1 * 0.32 + h2 * 0.16) * 1.15 + 0.5, 0.10, 0.90);
+
+      wData[wPtr++] = toByte(stormMassif);
+      wData[wPtr++] = toByte(junoBand);
+      wData[wPtr++] = toByte(basinCov);
+      wData[wPtr++] = toByte(anvilHeight);
+    }
+  }
+
+  const weatherTex = new THREE.DataTexture(wData, wSize, wSize, THREE.RGBAFormat);
+  weatherTex.type = THREE.UnsignedByteType;
+  weatherTex.minFilter = THREE.LinearFilter;
+  weatherTex.magFilter = THREE.LinearFilter;
+  weatherTex.wrapS = THREE.RepeatWrapping;
+  weatherTex.wrapT = THREE.RepeatWrapping;
+  weatherTex.needsUpdate = true;
+
+  return { shapeTex, detailTex, curlTex, blueNoiseTex, weatherTex, weatherData: wData, weatherSize: wSize };
 }

@@ -524,56 +524,73 @@ export class FlightController {
       this.vistaHoldTimer = Math.max(0, this.vistaHoldTimer - dt);
     }
 
-    // Serene IMAX documentary pacing: slightly slower & grander when skimming vistas, brisker during cloud plunges
+    // V7 4-Layer Vertical IMAX Documentary Tour (120s cycle = 4 acts x 30s):
+    //   Act 0: Sunlit Canyon Overlook Glide (y ~ +55m)
+    //   Act 1: Stratospheric Ascent & Space Skim (climbs to y ~ +790m over Jupiter's cloud tops & glowing limb!)
+    //   Act 2: Sweeping Terracotta Canyon Descent (banks down through sunlit ammonia & canyons to y ~ -110m)
+    //   Act 3: Abyssal Water-Cloud Supercell Dive & Return (plunges to y ~ -690m among superbolts, then lifts!)
     const actElapsed = Math.max(0, this.cruisePhase - 6.0);
-    const actCycle = (actElapsed % 96.0) / 24.0; // 4 acts x 24s each
+    const actCycle = (actElapsed % 120.0) / 30.0;
     const actIdx = Math.floor(actCycle);
     const actT = actCycle - actIdx;
 
-    const actSpeedScale = actIdx === 3 ? 1.18 : actIdx === 1 ? 0.92 : 0.86;
+    const actSpeedScale = actIdx === 1 ? 1.18 : actIdx === 3 ? 1.14 : 0.90;
     const cruiseSpeed = this.cruiseThrottle * actSpeedScale * (1.0 + this.boostAmount * 1.65);
 
     // Hold curated scenic vista framing serenely for ~5s after pressing V before resuming documentary sweeps
     if (!this.isDragging && this.userLookTimer <= 0.01 && this.vistaHoldTimer <= 0.01) {
       const openingBlend = THREE.MathUtils.smoothstep(elapsed, 4.5, 13.0);
+      const curAltY = this.camera.position.y + this.worldOffset.y;
 
-      let yawSweep = Math.sin(this.cruisePhase * 0.078) * 0.48 * openingBlend;
-      let pitchSweep = 0.04 * openingBlend;
+      let yawSweep = Math.sin(this.cruisePhase * 0.072) * 0.48 * openingBlend;
+      let targetAltY = 45.0;
+      let pitchOverlay = 0.0;
 
       if (actIdx === 0) {
-        // Act 0 — Canyon Wall Parallel Glide: sweeping gently alongside colossal striated vapor cliffs
-        yawSweep = (0.34 * Math.sin(this.cruisePhase * 0.068) + 0.16) * openingBlend;
-        pitchSweep = (0.09 + 0.06 * Math.sin(actT * Math.PI)) * openingBlend;
+        // Act 0 — Sunlit Ammonia Canyon Glide: sweeping gently alongside colossal banded cloud cliffs
+        yawSweep = (0.34 * Math.sin(this.cruisePhase * 0.062) + 0.14) * openingBlend;
+        targetAltY = 40.0 + actT * 140.0;
+        pitchOverlay = 0.05 * Math.sin(actT * Math.PI);
       } else if (actIdx === 1) {
-        // Act 1 — Boiling Cumulus Sea Skim: serene low horizon glide over endless turbulent cloud pillows
-        yawSweep = (-0.28 * Math.sin(this.cruisePhase * 0.055) - 0.12) * openingBlend;
-        pitchSweep = (-0.06 + 0.05 * Math.cos(actT * Math.PI)) * openingBlend;
+        // Act 1 — Stratospheric Ascent & Cloud-Top Space Skim (reaches +790m within ~45-55s!)
+        yawSweep = (-0.28 * Math.sin(this.cruisePhase * 0.050) - 0.10) * openingBlend;
+        const climbCurve = THREE.MathUtils.smoothstep(actT, 0.0, 0.62);
+        targetAltY = 180.0 + climbCurve * 630.0;
+        // Once skimming above the cloud tops, tilt gaze slightly down toward Jupiter's glowing curved horizon
+        pitchOverlay = actT > 0.65 ? -0.10 * THREE.MathUtils.smoothstep(actT, 0.65, 0.95) : 0.08;
       } else if (actIdx === 2) {
-        // Act 2 — Sunlit Break & Leviathan Panorama: sweeping wide toward sunlit apertures & giant herds
-        yawSweep = Math.sin(this.cruisePhase * 0.082 + 0.8) * 0.52 * openingBlend;
-        pitchSweep = (0.06 + 0.1 * Math.sin(actT * Math.PI)) * openingBlend;
+        // Act 2 — Sweeping Canyon Descent & Leviathan Panorama (majestic glide from cloud tops into ochre canyons)
+        yawSweep = Math.sin(this.cruisePhase * 0.076 + 0.8) * 0.50 * openingBlend;
+        const descendCurve = THREE.MathUtils.smoothstep(actT, 0.0, 0.85);
+        targetAltY = 760.0 - descendCurve * 920.0;
+        pitchOverlay = -0.04;
       } else {
-        // Act 3 — Cloud-Bank Plunge & Exit Reveal: deliberate dive through dense cumulus then pull-out reveal!
-        const plungeCurve = Math.sin(actT * Math.PI * 2.0); // dips first half, climbs cleanly out second half
-        yawSweep = Math.sin(this.cruisePhase * 0.088) * 0.44 * openingBlend;
-        pitchSweep = (plungeCurve * -0.26 + (cameraCloudDensity > 0.68 ? 0.12 : 0)) * openingBlend;
+        // Act 3 — Abyssal Supercell Plunge & Return Ascent (dives to -700m, then rises back toward sunlit canyons!)
+        yawSweep = Math.sin(this.cruisePhase * 0.082) * 0.44 * openingBlend;
+        const diveArc = Math.sin(actT * Math.PI); // peaks at mid-act (~-700m), climbs back cleanly by act end
+        targetAltY = -140.0 - diveArc * 580.0 + (cameraCloudDensity > 0.72 ? 60.0 : 0.0);
+        pitchOverlay = actT > 0.68 ? 0.12 : -0.05;
       }
+
+      const altErr = targetAltY - curAltY;
+      const altPitch = THREE.MathUtils.clamp(altErr * 0.00088, -0.34, 0.34);
+      const pitchSweep = THREE.MathUtils.clamp((altPitch + pitchOverlay) * openingBlend, -0.38, 0.38);
 
       _steerDir.set(
         Math.sin(yawSweep),
-        THREE.MathUtils.clamp(pitchSweep, -0.38, 0.36),
+        pitchSweep,
         -Math.cos(yawSweep)
       ).normalize();
 
       // Gently incline sightline toward sunlit sky breaks during Acts 0 & 2 for dramatic backlit rims
       if (sunDir && openingBlend > 0.25 && (actIdx === 0 || actIdx === 2)) {
         _sunTiltDir.set(sunDir.x * 0.65, Math.min(0.28, sunDir.y * 0.45), sunDir.z * 0.65 - 0.35).normalize();
-        const sunPull = (actIdx === 2 ? 0.22 : 0.12) * openingBlend;
+        const sunPull = (actIdx === 2 ? 0.16 : 0.10) * openingBlend;
         _steerDir.lerp(_sunTiltDir, sunPull).normalize();
       }
 
-      // Frame distant mega-fauna at grand IMAX standoff (275m-360m) so colossal clouds dwarf even 180m giants!
-      if (showcaseTarget && openingBlend > 0.2 && actIdx !== 3) {
+      // Frame distant mega-fauna at grand IMAX standoff when cruising mid-canyons (skip while climbing into space!)
+      if (showcaseTarget && openingBlend > 0.2 && actIdx !== 1 && curAltY < 480.0) {
         _toTarget.copy(showcaseTarget).sub(this.camera.position);
         const dist = _toTarget.length();
         if (dist > 20 && dist < 960) {
@@ -585,14 +602,14 @@ export class FlightController {
 
           const standoff = actIdx === 2 ? 285 : 330;
           const approachWeight = THREE.MathUtils.clamp((dist - standoff) / 210, -0.55, 0.58);
-          const actAffinity = actIdx === 2 ? 0.62 : 0.34;
+          const actAffinity = actIdx === 2 ? 0.48 : 0.32;
           const targetInfluence = THREE.MathUtils.smoothstep(dist, 940, 420) * actAffinity * openingBlend;
 
           _orbitDir
             .copy(_tangent)
             .multiplyScalar(0.84)
             .addScaledVector(_toTarget, approachWeight)
-            .addScaledVector(_worldUp, Math.sin(this.cruisePhase * 0.11) * 0.12)
+            .addScaledVector(_worldUp, THREE.MathUtils.clamp(altPitch * 0.65, -0.22, 0.22))
             .normalize();
 
           _steerDir.lerp(_orbitDir, targetInfluence).normalize();

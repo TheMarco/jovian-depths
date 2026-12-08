@@ -175,17 +175,20 @@ vec3 sanitizeHdr(vec3 c) {
   return clamp(c, vec3(0.0), vec3(32.0));
 }
 
-// Atmospheric aerial perspective + seamless mist dissolution during biome transitions & toroidal wrapping
+// Physical wavelength-tinted aerial perspective matching V7 volumetric clouds + seamless mist dissolution
 vec3 applyAerialDissolve(vec3 color, vec3 worldPos, vec3 viewDir, float strength, float presenceFade) {
   float dist = length(worldPos - cameraPosition);
   float bankFactor = clamp(uFogBankDensity, 0.4, 2.0);
-  float fogT = 1.0 - exp(-dist * (0.00030 + uHazeAmount * 0.00034 + (bankFactor - 0.7) * 0.00014) * strength);
+  float fogScale = (0.00028 + uHazeAmount * 0.00034 + (bankFactor - 0.7) * 0.00014) * strength;
+  vec3 aerialBeta = vec3(0.84, 0.98, 1.24) * fogScale;
+  vec3 aerialTrans = exp(-aerialBeta * dist);
   float edgeDissolve = 1.0 - smoothstep(0.06, 0.52, min(uScaleFade, presenceFade));
   float sunAlign = safePow(max(dot(-viewDir, safeNorm(uSunDir)), 0.0), 4.5);
-  vec3 hazeCol = mix(uFogColor * 0.60, uSkyHorizon * 0.54, 0.42)
-               + uSunColor * sunAlign * 0.08
-               + uAuroraColorA * uAuroraStrength * 0.05;
-  return mix(color, hazeCol, clamp(max(fogT, edgeDissolve * 0.92), 0.0, 0.92));
+  vec3 hazeCol = mix(uFogColor * 0.60, uSkyHorizon * 0.56, 0.44)
+               + uSunColor * sunAlign * 0.07
+               + uAuroraColorA * uAuroraStrength * 0.035;
+  vec3 veiled = color * aerialTrans + hazeCol * (vec3(1.0) - aerialTrans);
+  return mix(veiled, hazeCol, clamp(edgeDissolve * 0.92, 0.0, 0.92));
 }
 `;
 
@@ -829,23 +832,23 @@ void main() {
 
   float wispBreakup = mix(0.65, 1.15, flowNoise) * shockRings;
 
-  // Biome-synchronized HDR plasma color
+  // Photoreal aerodynamic condensation wake + subtle organic deep-sea bioluminescence (never neon laser jet!)
   vec3 irid = iridescentSpectrum(trailT * 1.5 - uTime * 0.65 + hueSeed);
   vec3 baseHue = uTrailStyle < 0.5
-    ? mix(vec3(0.20, 1.45, 2.35), uAccentColor * 2.05, 0.68)
-    : mix(vec3(0.45, 1.75, 2.45), uAccentColor * 2.15, 0.62);
-  baseHue = mix(baseHue, uAuroraColorA * 2.15, uAuroraStrength * 0.45);
-  baseHue = mix(baseHue, irid * 2.10, (uIridescence * 0.35 + uDiamondRain * 0.35) * (0.4 + 0.6 * uTrailStyle));
+    ? mix(vec3(0.45, 0.78, 1.05), uAccentColor * 1.15, 0.64)
+    : mix(vec3(0.72, 0.86, 1.08), uAccentColor * 1.22, 0.58);
+  baseHue = mix(baseHue, uAuroraColorA * 1.15, uAuroraStrength * 0.35);
+  baseHue = mix(baseHue, irid * 1.18, (uIridescence * 0.28 + uDiamondRain * 0.28) * (0.4 + 0.6 * uTrailStyle));
 
   float sonarWave = evalSonarWave(vWorldPos);
-  vec3 hotCoreCol = mix(baseHue, vec3(2.75, 2.85, 3.25), core * clamp(0.35 + energy * 0.40, 0.0, 0.85));
-  hotCoreCol = mix(hotCoreCol, vec3(0.35, 2.45, 3.10), clamp(sonarWave * 0.75, 0.0, 1.0));
+  vec3 hotCoreCol = mix(baseHue, vec3(1.55, 1.62, 1.78), core * clamp(0.28 + energy * 0.30, 0.0, 0.65));
+  hotCoreCol = mix(hotCoreCol, vec3(0.42, 1.48, 1.85), clamp(sonarWave * 0.65, 0.0, 1.0));
 
   float dist = length(vWorldPos - cameraPosition);
-  float distFade = exp(-dist * (0.00045 + uHazeAmount * 0.00035));
+  float distFade = exp(-dist * (0.00052 + uHazeAmount * 0.00038));
 
   float intensity = (core + halo) * lengthEnv * wispBreakup * energy * presence * distFade
-                  * (0.62 + uBiolumMult * 0.30 + sonarWave * 1.2);
+                  * (0.36 + uBiolumMult * 0.18 + sonarWave * 0.85);
 
   // Additive premultiplied HDR output (a = 0.0 -> zero cloud/sky darkening in HDRPipeline!)
   fragColor = vec4(sanitizeHdr(hotCoreCol * intensity), 0.0);

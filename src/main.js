@@ -19,8 +19,7 @@ const _cloudProbePos = new THREE.Vector3();
 const _vistaFwd = new THREE.Vector3();
 const _vistaPos = new THREE.Vector3();
 
-// 5 Curated IMAX Scenic Vistas (V key / window.__JOVIAN__.nextVista())
-// All coordinates verified 0.000 clear-air density across a 60m sphere around the lens!
+// 6 Curated IMAX Scenic Vistas across ALL 4 Vertical Strata (V key / window.__JOVIAN__.nextVista())
 const SCENIC_VISTAS = [
   {
     name: 'Canyon Wall Overlook',
@@ -29,10 +28,16 @@ const SCENIC_VISTAS = [
     lookAt: [160, -15, -460],
   },
   {
+    name: 'Stratosphere Breakout',
+    biomeIndex: 0, // Ammonia Citadels cloud tops from Exosphere!
+    pos: [0, 860, 40],
+    lookAt: [110, 745, -520],
+  },
+  {
     name: 'Boiling Cumulus Sea',
     biomeIndex: 0, // Ammonia Citadels
-    pos: [20, 38, 45],
-    lookAt: [105, 55, -520],
+    pos: [20, 145, 45],
+    lookAt: [105, 95, -520],
   },
   {
     name: 'Starry Twilight Cliff',
@@ -41,18 +46,18 @@ const SCENIC_VISTAS = [
     lookAt: [165, 118, -460],
   },
   {
-    name: 'Supercell Mesocyclone',
-    biomeIndex: 6, // Obsidian Supercell
-    pos: [-20, -6, 40],
-    lookAt: [95, 58, -410],
+    name: 'Abyssal Supercell Trench',
+    biomeIndex: 6, // Obsidian Supercell deep water-cloud abyss
+    pos: [-20, -780, 40],
+    lookAt: [95, -720, -410],
     spawnTornado: true,
     triggerLightning: true,
   },
   {
-    name: 'Abyssal Aurora Cathedral',
+    name: 'Polar Aurora Cathedral',
     biomeIndex: 4, // Sulfur Aurora Belt
-    pos: [18, -18, 30],
-    lookAt: [-55, 195, -430],
+    pos: [18, 220, 30],
+    lookAt: [-55, 360, -430],
   },
 ];
 
@@ -218,7 +223,12 @@ function init() {
     },
   });
 
-  const syncSceneLights = (biome, effectiveStorm, activeBolts, auroraPulse = 0) => {
+  const syncSceneLights = (biome, effectiveStorm, activeBolts, auroraPulse = 0, altitudeY = 0) => {
+    const abyssDepth = THREE.MathUtils.clamp((-altitudeY - 340) / 860, 0, 1);
+    const stratFactor = THREE.MathUtils.clamp((altitudeY - 340) / 560, 0, 1);
+    const sunAltAtten = THREE.MathUtils.lerp(1.0, 0.08, abyssDepth);
+    const ambAltAtten = THREE.MathUtils.lerp(1.0, 0.24, abyssDepth);
+
     // Keep sun direction anchored to camera so directional speculars & shadows stay uniform everywhere
     _sunPos.copy(biome.sunDir).multiplyScalar(650).add(camera.position);
     sunLight.position.copy(_sunPos);
@@ -227,7 +237,7 @@ function init() {
 
     // biome.sunColor already carries HDR intensity (~2.6..5.4); scale smoothly for balanced PBR response
     sunLight.color.copy(biome.sunColor);
-    sunLight.intensity = 0.62 * (1.0 - effectiveStorm * 0.32);
+    sunLight.intensity = (0.64 + stratFactor * 0.16) * (1.0 - effectiveStorm * 0.30) * sunAltAtten;
 
     // Subtle grazing horizon rim light from opposite side for dramatic creature silhouettes
     _rimPos.set(-biome.sunDir.x, -biome.sunDir.y * 0.35 + 0.25, -biome.sunDir.z)
@@ -241,26 +251,27 @@ function init() {
     if (biome.accentColor) {
       rimLight.color.lerp(biome.accentColor, 0.22);
     }
-    rimLight.intensity = 0.38;
+    rimLight.intensity = 0.38 * ambAltAtten;
 
     hemiLight.color.copy(biome.ambientTop);
     const auroraGlow = ((biome.auroraStrength ?? 0) + auroraPulse * 0.65) * settings.fxMultiplier;
     if (biome.auroraColorA && auroraGlow > 0.02) {
-      hemiLight.color.lerp(biome.auroraColorA, Math.min(0.45, auroraGlow * 0.28));
+      hemiLight.color.lerp(biome.auroraColorA, Math.min(0.42, auroraGlow * 0.26));
     }
     hemiLight.groundColor.copy(biome.ambientBottom);
-    hemiLight.intensity = 0.92 + Math.min(0.28, auroraGlow * 0.16);
+    hemiLight.intensity = (0.90 + Math.min(0.26, auroraGlow * 0.14)) * ambAltAtten;
 
     ambientLight.color.copy(biome.fogColor);
-    ambientLight.intensity = 0.24;
+    ambientLight.intensity = 0.22 * ambAltAtten;
 
     // Sync top 2 active lightning bolts into dynamic HDR point lights illuminating glossy Medusas & Floaters
+    const boltBoost = 1.0 + abyssDepth * 0.75;
     for (let i = 0; i < stormLights.length; i++) {
       const bolt = activeBolts?.[i];
       if (bolt && bolt.intensity > 0.02) {
         stormLights[i].position.copy(bolt.pos);
         stormLights[i].color.copy(bolt.color);
-        stormLights[i].intensity = bolt.intensity * 18.0;
+        stormLights[i].intensity = bolt.intensity * 18.0 * boltBoost;
       } else {
         stormLights[i].intensity = 0;
       }
@@ -336,6 +347,9 @@ function init() {
     const instant = Boolean(opts.instant);
     const biomeIdx = BIOMES[vista.biomeIndex] ? vista.biomeIndex : Math.min(vista.biomeIndex, BIOMES.length - 1);
 
+    // Reset vertical floating-origin wrap so each curated vista lands in its exact atmospheric stratum
+    flight.worldOffset.y = 0;
+
     // Set vista biome (gradual atmospheric front on user V press; instant when QA passes { instant: true })
     biomeDirector.setOverride(biomeIdx, { instant });
     if (instant) {
@@ -345,7 +359,7 @@ function init() {
       }
       const snapped = biomeDirector.update(flight.worldPosition, elapsed, 0.016);
       const effStorm = computeEffectiveStorm(settings.stormSlider, snapped.stormChance);
-      syncSceneLights(snapped, effStorm, lastStormResult.activeBolts, lastStormResult.auroraPulse || 0);
+      syncSceneLights(snapped, effStorm, lastStormResult.activeBolts, lastStormResult.auroraPulse || 0, vista.pos[1]);
     }
     hud?.setActiveBiomeChip(biomeIdx, BIOMES[biomeIdx]?.name || '');
 
@@ -707,10 +721,39 @@ function init() {
     lookAt(x, y, z) {
       flight.lookAt(Number(x) || 0, Number(y) || 0, Number(z) || 0);
     },
+    goToStratum(stratumKey) {
+      const key = String(stratumKey || '').toLowerCase();
+      const presets = {
+        stratosphere: { y: 860, lookDy: -115, biome: 0 },
+        exosphere: { y: 920, lookDy: -140, biome: 0 },
+        ammonia: { y: 185, lookDy: -35, biome: 0 },
+        canyon: { y: 18, lookDy: -22, biome: 1 },
+        abyss: { y: -790, lookDy: 45, biome: 6 },
+      };
+      const cfg = presets[key] || presets.canyon;
+      flight.worldOffset.y = 0;
+      flight.teleport(camera.position.x, cfg.y, camera.position.z);
+      flight.lookAt(camera.position.x + 90, cfg.y + cfg.lookDy, camera.position.z - 460);
+      if (typeof cfg.biome === 'number') {
+        biomeDirector.setOverride(cfg.biome, { instant: true });
+        hud.setActiveBiomeChip(cfg.biome);
+      }
+      pipeline.resetHistory?.();
+      return { stratum: key, altitudeY: flight.worldPosition.y };
+    },
     getState() {
       const cur = biomeDirector.current;
       const dom = cur.dominant;
       const totalBio = (lastEcoResult.nearbyBioCount || 0) + (lastHuntResult.nearbyBioCount || 0);
+      const altY = flight.worldPosition.y;
+      const stratum =
+        altY >= 600
+          ? 'EXOSPHERE'
+          : altY >= 140
+            ? 'UPPER AMMONIA DECK'
+            : altY >= -420
+              ? 'HYDROSULFIDE CANYON'
+              : 'ABYSSAL WATER SUPERCELL';
       return {
         biomeCount: BIOMES.length,
         biomeIndex: dom?.id ?? 0,
@@ -721,6 +764,8 @@ function init() {
         fogBankDensity: cur.fogBankDensity ?? 1,
         weights: cur.weights ? Array.from(cur.weights) : null,
         quality: pipeline.quality,
+        dynamicVolScale: Number(pipeline.dynamicVolScale.toFixed(3)),
+        isAutoScaled: pipeline.isAutoScaled,
         autopilot: flight.autopilot,
         hudVisible: hud.hudVisible,
         audioEnabled: audio.isEnabled(),
@@ -728,6 +773,8 @@ function init() {
         cameraPos: [camera.position.x, camera.position.y, camera.position.z],
         forward: [flight.forward.x, flight.forward.y, flight.forward.z],
         worldOffset: [flight.worldOffset.x, flight.worldOffset.y, flight.worldOffset.z],
+        altitudeY: Number(altY.toFixed(1)),
+        stratum,
         effectiveStorm: computeEffectiveStorm(settings.stormSlider, cur.stormChance),
         activeBoltCount: lastStormResult.activeBolts?.length || 0,
         auroraPulse: lastStormResult.auroraPulse || 0,
@@ -781,6 +828,7 @@ function init() {
       });
 
       // 3. Update infinite 3D procedural biome blending & probe live local cloud density at camera
+      const altitudeY = flight.worldPosition.y;
       const biome = biomeDirector.update(flight.worldPosition, elapsed, dt);
       const effectiveStorm = computeEffectiveStorm(settings.stormSlider, biome.stormChance);
       const rawCloudDensity = sampleCloudAt(
@@ -805,7 +853,8 @@ function init() {
         flight.boostAmount,
         settings.fxMultiplier,
         settings.turbulenceMultiplier,
-        cameraCloudDensity
+        cameraCloudDensity,
+        altitudeY
       ) || lastStormResult;
 
       const auroraPulse = lastStormResult.auroraPulse || 0;
@@ -880,8 +929,8 @@ function init() {
         }
       }
 
-      // 6. Sync scene PBR lights + storm point lights + spatial biome-reactive audio modulation
-      syncSceneLights(biome, effectiveStorm, lastStormResult.activeBolts, auroraPulse);
+      // 6. Sync scene PBR lights + storm point lights + spatial altitude-reactive audio modulation
+      syncSceneLights(biome, effectiveStorm, lastStormResult.activeBolts, auroraPulse, altitudeY);
       audio.update(dt, {
         speed: flight.speed,
         boostAmount: flight.boostAmount,
@@ -894,14 +943,17 @@ function init() {
         nearestVortexDist: lastVortexResult.nearestVortexDist ?? 9999,
         vortexIntensity: lastVortexResult.vortexIntensity ?? 0,
         cameraCloudDensity,
+        altitudeY,
       });
 
-      // 7. Render Full-HDR Volumetric Cloud + Creature Scene + TAA + Kawase Bloom + AgX Tone Map
+      // 7. Silent 60 FPS dynamic cloud scale lock + Full-HDR Render Pipeline
+      pipeline.updateAdaptivePerformance(rawDt * 1000, dt);
       camera.updateMatrixWorld();
       pipeline.render(scene, camera, {
         time: elapsed,
         biome,
         worldOffset: flight.worldOffset,
+        altitudeY,
         densityMultiplier: settings.densityMultiplier,
         turbulenceMultiplier: settings.turbulenceMultiplier,
         fxMultiplier: settings.fxMultiplier,
@@ -917,7 +969,7 @@ function init() {
         lightningFlash: lastStormResult.lightningFlash || 0,
       });
 
-      // 8. Update HUD telemetry
+      // 8. Update HUD telemetry (altitude stratum, barometric pressure & AUTO HDR badge)
       hud.updateTelemetry(dt, nowMs, {
         biome,
         windMultiplier: settings.windMultiplier,
@@ -926,6 +978,8 @@ function init() {
         boostAmount: flight.boostAmount,
         effectiveStorm,
         lightningFlash: lastStormResult.lightningFlash || 0,
+        altitudeY,
+        autoScaled: pipeline.isAutoScaled,
       });
     } catch (err) {
       // Keep animation loop resilient if any transient frame exception occurs

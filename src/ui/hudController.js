@@ -57,6 +57,7 @@ export class HudController {
     this.el = {
       reticle: document.getElementById('reticle'),
       stormBeacon: document.getElementById('storm-beacon'),
+      telemetryKicker: document.getElementById('telemetry-kicker'),
       biomeName: document.getElementById('biome-name'),
       biomeSubtitle: document.getElementById('biome-subtitle'),
       biomeTransition: document.getElementById('biome-transition'),
@@ -485,7 +486,8 @@ export class HudController {
       this._fpsFrames = 0;
       this._fpsAccum = 0;
       if (this.el.fpsChip) {
-        this.el.fpsChip.textContent = `${this.currentFps} FPS · HDR`;
+        const tag = data.autoScaled ? 'AUTO HDR' : 'HDR';
+        this.el.fpsChip.textContent = `${this.currentFps} FPS · ${tag}`;
       }
     }
 
@@ -545,15 +547,35 @@ export class HudController {
     this._lastTelemetryUpdate = nowMs;
 
     if (data.biome) {
+      const altY = Number.isFinite(data.altitudeY) ? data.altitudeY : 0;
+      const stratumLabel =
+        altY >= 600
+          ? 'EXOSPHERE · CLOUD TOPS'
+          : altY >= 140
+            ? 'UPPER AMMONIA DECK'
+            : altY >= -420
+              ? 'HYDROSULFIDE CANYON'
+              : 'ABYSSAL WATER SUPERCELL';
+      if (this.el.telemetryKicker && stratumLabel !== this._lastStratumLabel) {
+        this._lastStratumLabel = stratumLabel;
+        this.el.telemetryKicker.textContent = `JOVIAN PROBE · ${stratumLabel}`;
+      }
+
+      // Exponential Jovian barometric scale height coupled seamlessly to continuous vertical altitude
+      const altPressureMult = Math.exp(-altY / 420.0);
+      const realPressure = Math.max(0.08, Math.min(180, data.biome.pressure * altPressureMult));
       if (this.el.metricPressure) {
-        this.el.metricPressure.innerHTML = `${Math.max(0.1, data.biome.pressure).toFixed(2)} <span>BAR</span>`;
+        const fmtP = realPressure < 10 ? realPressure.toFixed(2) : realPressure.toFixed(1);
+        this.el.metricPressure.innerHTML = `${fmtP} <span>BAR</span>`;
       }
       if (this.el.metricWind) {
-        const displayWind = Math.max(20, Math.round(data.biome.wind * data.windMultiplier));
+        const stratWindScale = altY > 420 ? Math.max(0.18, 1.0 - (altY - 420) / 700) : 1.0;
+        const displayWind = Math.max(12, Math.round(data.biome.wind * data.windMultiplier * stratWindScale));
         this.el.metricWind.innerHTML = `${displayWind} <span>KM/H</span>`;
       }
       if (this.el.metricTemp) {
-        this.el.metricTemp.innerHTML = `${Math.round(data.biome.temp)} <span>K</span>`;
+        const altTempDelta = Math.max(-78, Math.min(190, -altY * 0.14));
+        this.el.metricTemp.innerHTML = `${Math.max(92, Math.round(data.biome.temp + altTempDelta))} <span>K</span>`;
       }
     }
 

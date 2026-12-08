@@ -590,6 +590,7 @@ export class JovianAudioEngine {
       nearestVortexDist = 9999,
       vortexIntensity = 0,
       cameraCloudDensity = 0,
+      altitudeY = 0,
     } = {}
   ) {
     if (!this.ctx || !this.unlocked || !this.enabled) return;
@@ -602,16 +603,23 @@ export class JovianAudioEngine {
     const normSpeed = clamp(speed / 120, 0, 1.5);
     const fxScale = clamp(fxMultiplier, 0, 2.0);
 
-    // Modulate wind BiquadFilter frequency & gain smoothly from speed, boost & storm intensity
+    // True vertical altitude acoustic shaping:
+    // High Stratosphere (> +420m) thins into quiet airy stillness; Deep Abyss (< -360m) adds crushing sub-bass pressure!
+    const stratThin = clamp((altitudeY - 400) / 520, 0, 1);
+    const abyssPress = clamp((-altitudeY - 340) / 860, 0, 1);
+
+    // Modulate wind BiquadFilter frequency & gain smoothly from speed, boost, storm & vertical altitude
     if (this.windFilter && this.windGain) {
+      const baseFreq = 260 + normSpeed * 950 + boostAmount * 1450 + stormIntensity * 900 * windMultiplier;
       const targetFreq = clamp(
-        260 + normSpeed * 950 + boostAmount * 1450 + stormIntensity * 900 * windMultiplier,
-        220,
+        baseFreq * (1.0 - abyssPress * 0.42 + stratThin * 0.22),
+        180,
         4200
       );
+      const baseGain = 0.16 + normSpeed * 0.22 + boostAmount * 0.3 + stormIntensity * 0.26 * Math.min(1.5, windMultiplier);
       const targetGain = clamp(
-        0.16 + normSpeed * 0.22 + boostAmount * 0.3 + stormIntensity * 0.26 * Math.min(1.5, windMultiplier),
-        0.1,
+        baseGain * (1.0 - stratThin * 0.74) * (1.0 + abyssPress * 0.22),
+        0.03,
         0.92
       );
       this.windFilter.frequency.setTargetAtTime(targetFreq, now, 0.14);
@@ -621,14 +629,14 @@ export class JovianAudioEngine {
     // Proximity to colossal Jovian mesocyclone tornado funnels (< 340m)
     const vortexProx =
       nearestVortexDist < 340
-        ? clamp((340 - nearestVortexDist) / 260, 0, 1) * clamp(vortexIntensity || 0.75, 0.35, 1.4) * Math.min(1.5, fxScale)
+        ? clamp((340 - nearestVortexDist) / 260, 0, 1) * clamp(vortexIntensity || 0.75, 0.35, 1.4) * Math.min(1.5, fxScale) * (1.0 - stratThin * 0.9)
         : 0;
 
-    // Airplane-inside-thick-cloud acoustic immersion (muffled pressure whoosh that opens crisp on exit!)
+    // Airplane-inside-thick-cloud acoustic immersion + subtle abyssal pressure warmth
     const cloudImmersion = clamp((cameraCloudDensity - 0.16) / 0.78, 0, 1);
     if (this.cloudMuffleFilter) {
-      // Exponential sweep from 18kHz open crisp sky down to warm ~1.05kHz muffled cabin cocoon inside dense clouds
-      const muffleFreq = 18000 * Math.pow(0.058, cloudImmersion * cloudImmersion);
+      const acousticDepth = clamp(Math.max(cloudImmersion, abyssPress * 0.42), 0, 1);
+      const muffleFreq = 18000 * Math.pow(0.058, acousticDepth * acousticDepth);
       this.cloudMuffleFilter.frequency.setTargetAtTime(clamp(muffleFreq, 950, 18000), now, 0.24);
     }
     if (this.cloudWhooshGain && this.cloudWhooshFilter) {
@@ -641,16 +649,17 @@ export class JovianAudioEngine {
       this.cloudWhooshFilter.frequency.setTargetAtTime(whooshFreq, now, 0.2);
     }
 
-    // Subtle aerodynamic sub-bass rumble during boost, intense storms, dense clouds & close tornado funnels
+    // Aerodynamic sub-bass rumble (boost, intense storms, dense clouds, close tornadoes & crushing abyssal pressure!)
     if (this.rumbleOsc && this.rumbleGain) {
       const rumbleLevel = clamp(
-        boostAmount * 0.16 + Math.max(0, stormIntensity - 0.45) * 0.09 + vortexProx * 0.15 + cloudImmersion * 0.075,
+        (boostAmount * 0.16 + Math.max(0, stormIntensity - 0.45) * 0.09 + vortexProx * 0.15 + cloudImmersion * 0.075) * (1.0 - stratThin * 0.85) +
+          abyssPress * 0.14,
         0.0001,
-        0.3
+        0.34
       );
-      const rumbleFreq = 42 + boostAmount * 24 + stormIntensity * 10 - vortexProx * 7 + cloudImmersion * 5;
+      const rumbleFreq = 42 + boostAmount * 24 + stormIntensity * 10 - vortexProx * 7 + cloudImmersion * 5 - abyssPress * 10;
       this.rumbleGain.gain.setTargetAtTime(rumbleLevel, now, 0.12);
-      this.rumbleOsc.frequency.setTargetAtTime(Math.max(30, rumbleFreq), now, 0.14);
+      this.rumbleOsc.frequency.setTargetAtTime(Math.max(28, rumbleFreq), now, 0.14);
     }
 
     // Deep resonant storm roar + hollow mesocyclone funnel howl when near a vortex (< 340m)
@@ -663,17 +672,17 @@ export class JovianAudioEngine {
       this.vortexHowlFilter.frequency.setTargetAtTime(targetHowlFreq, now, 0.24);
     }
 
-    // Crystal / Aurora Harmonic Shimmer Bed (Sulfur Aurora, Turquoise Stratosphere, Crystal Diamond Rain)
-    const shimmerAmount = clamp((auroraStrength + diamondRain) * fxScale, 0, 1.8);
+    // Crystal / Aurora Harmonic Shimmer Bed (also gently blooms when soaring into High Stratosphere!)
+    const shimmerAmount = clamp((auroraStrength + diamondRain + stratThin * 0.42) * fxScale * (1.0 - abyssPress * 0.7), 0, 1.8);
     if (this.shimmerGain && this.shimmerFilter) {
-      const targetShimmer = shimmerAmount > 0.02 ? clamp(shimmerAmount * 0.042, 0.0001, 0.072) : 0.0001;
-      const targetShimmerFreq = clamp(980 + diamondRain * 520 + auroraStrength * 280, 820, 2200);
+      const targetShimmer = shimmerAmount > 0.02 ? clamp(shimmerAmount * 0.040, 0.0001, 0.068) : 0.0001;
+      const targetShimmerFreq = clamp(980 + diamondRain * 520 + auroraStrength * 280 + stratThin * 360, 820, 2400);
       this.shimmerGain.gain.setTargetAtTime(targetShimmer, now, 0.35);
       this.shimmerFilter.frequency.setTargetAtTime(targetShimmerFreq, now, 0.4);
     }
 
     // Occasional delicate crystalline sparkle pings in Diamond Rain / Aurora strata
-    const sparkleDriver = clamp((diamondRain * 1.15 + auroraStrength * 0.55) * fxScale, 0, 1.8);
+    const sparkleDriver = clamp((diamondRain * 1.15 + auroraStrength * 0.55) * fxScale * (1.0 - abyssPress * 0.8), 0, 1.8);
     if (sparkleDriver > 0.18) {
       this._sparkleCooldown -= Math.min(dt || 0.016, 0.1);
       if (this._sparkleCooldown <= 0) {
@@ -682,9 +691,9 @@ export class JovianAudioEngine {
       }
     }
 
-    // Ammonia Rain / Virga Hiss Texture (Obsidian Supercell, Crimson Squall, Stormy Biomes)
+    // Ammonia Rain / Virga Hiss Texture (fades out cleanly in High Stratosphere!)
     if (this.rainGain && this.rainFilter) {
-      const rainLevel = clamp(rainDensity * (0.45 + 0.55 * stormIntensity) * fxScale, 0, 1.6);
+      const rainLevel = clamp(rainDensity * (0.45 + 0.55 * stormIntensity) * fxScale * (1.0 - stratThin), 0, 1.6);
       const targetRainGain = rainLevel > 0.02 ? clamp(rainLevel * 0.135, 0.0001, 0.2) : 0.0001;
       const targetRainFreq = clamp(1450 + normSpeed * 850 + boostAmount * 950 + stormIntensity * 520, 1200, 3800);
       this.rainGain.gain.setTargetAtTime(targetRainGain, now, 0.25);

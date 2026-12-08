@@ -242,17 +242,19 @@ float evalSonarWave(vec3 worldPos) {
   return (shell * 1.15 + trail * 0.30) * uSonarStrength;
 }
 
-// Rich atmospheric aerial perspective + biome-transition smoke dissolution
+// Physical wavelength-tinted aerial perspective matching V7 volumetric clouds + biome smoke dissolution
 vec3 applyAerialIntegration(vec3 color, vec3 worldPos, vec3 viewDir, float strength) {
   float dist = length(worldPos - cameraPosition);
-  float fogScale = 0.00032 + uHazeAmount * 0.00034 + max(0.0, uFogBankDensity - 0.8) * 0.00018;
-  float fogT = 1.0 - exp(-dist * fogScale * strength);
+  float fogScale = (0.00028 + uHazeAmount * 0.00036 + max(0.0, uFogBankDensity - 0.8) * 0.00016) * strength;
+  vec3 aerialBeta = vec3(0.84, 0.98, 1.24) * fogScale;
+  vec3 aerialTrans = exp(-aerialBeta * dist);
   float wrapFade = 1.0 - smoothstep(0.10, 0.72, uScaleFade);
   float sunAlign = safePow(max(dot(-viewDir, uSunDir), 0.0), 5.0);
-  vec3 hazeCol = mix(uFogColor * 0.58, uSkyHorizon * 0.52, 0.40)
-               + uSunColor * sunAlign * 0.08
-               + uAuroraColorA * uAuroraStrength * 0.05;
-  return mix(color, hazeCol, clamp(max(fogT, wrapFade * 0.90), 0.0, 0.92));
+  vec3 hazeCol = mix(uFogColor * 0.60, uSkyHorizon * 0.56, 0.44)
+               + uSunColor * sunAlign * 0.07
+               + uAuroraColorA * uAuroraStrength * 0.035;
+  vec3 veiled = color * aerialTrans + hazeCol * (vec3(1.0) - aerialTrans);
+  return mix(veiled, hazeCol, clamp(wrapFade * 0.90, 0.0, 0.92));
 }
 
 // Animated 3D curling smoke/mist integration along lower descending creature tendrils & veils
@@ -469,11 +471,11 @@ void main() {
   float gillAlveoli = vPartMask.x * smoothstep(0.55, 0.96, gillCrease);
   float bioMask = clamp(gillAlveoli * 0.95 + veinPattern * (0.25 + waistShade * 0.55) + fresnel * 0.35, 0.0, 1.1);
 
-  vec3 idleTint = mix(vec3(1.12, 0.60, 0.18), uAccentColor * 1.35, clamp(uAuroraStrength * 0.75 + max(0.0, uBiolumMult - 1.15) * 0.55, 0.0, 0.85));
-  vec3 idleBioCol = idleTint * (0.045 + uBiolumMult * 0.11 + uAuroraStrength * 0.14) * (gillAlveoli * 0.90 + veinPattern * 0.25);
+  vec3 idleTint = mix(vec3(1.02, 0.64, 0.28), uAccentColor * 1.05, clamp(uAuroraStrength * 0.65 + max(0.0, uBiolumMult - 1.10) * 0.45, 0.0, 0.78));
+  vec3 idleBioCol = idleTint * (0.028 + uBiolumMult * 0.068 + uAuroraStrength * 0.09) * (gillAlveoli * 0.88 + veinPattern * 0.24);
   float chromaWave = 0.5 + 0.5 * sin(vLocalPos.y * 7.5 + angle * 3.0 - uTime * 2.1);
-  vec3 waveBioCol = mix(vec3(1.45, 0.78, 0.18), mix(vec3(0.18, 1.25, 1.65), uAccentColor * 1.55, 0.45), chromaWave);
-  vec3 bioEmission = idleBioCol + waveBioCol * bioMask * bioExcite * (0.95 + uBiolumMult * 0.38);
+  vec3 waveBioCol = mix(vec3(1.22, 0.74, 0.28), mix(vec3(0.24, 1.05, 1.38), uAccentColor * 1.25, 0.45), chromaWave);
+  vec3 bioEmission = idleBioCol + waveBioCol * bioMask * bioExcite * (0.68 + uBiolumMult * 0.26);
 
   vec3 color = albedo * (directSun + ambient * ao + boltDiff)
              + sunSpec
@@ -566,9 +568,9 @@ void main() {
   float sonarWave = evalSonarWave(vWorldPos);
   float excite = clamp(max(sonarWave * 1.35, max(uSonarExcite * 0.85, uCallPulse)), 0.0, 1.4);
 
-  vec3 baseBead = mix(vec3(1.25, 0.62, 0.18), uAccentColor * 1.4, clamp(uAuroraStrength * 0.7 + uDiamondRain * 0.6 + max(0.0, uBiolumMult - 1.2) * 0.5, 0.0, 0.85));
-  vec3 beadCol = mix(baseBead, vec3(0.22, 1.45, 1.85), clamp(excite, 0.0, 1.0));
-  vec3 bio = beadCol * bead * (0.22 + uBiolumMult * 0.38 + uAuroraStrength * 0.28 + excite * 1.35) * (1.0 - hang * 0.35);
+  vec3 baseBead = mix(vec3(1.08, 0.64, 0.28), uAccentColor * 1.08, clamp(uAuroraStrength * 0.65 + uDiamondRain * 0.5 + max(0.0, uBiolumMult - 1.15) * 0.45, 0.0, 0.78));
+  vec3 beadCol = mix(baseBead, vec3(0.26, 1.18, 1.52), clamp(excite, 0.0, 1.0));
+  vec3 bio = beadCol * bead * (0.14 + uBiolumMult * 0.22 + uAuroraStrength * 0.18 + excite * 0.95) * (1.0 - hang * 0.35);
   bio += mix(vec3(0.25, 1.05, 1.40), uAccentColor * 1.2, 0.45) * fresnel * (excite * 0.65 + uIridescence * 0.25);
 
   vec3 boltDiff, boltSpec;
@@ -1236,7 +1238,7 @@ void main() {
   vec3 nodeB = mix(vec3(2.15, 1.25, 0.32), uAccentColor * 2.2, 0.42);
   vec3 nodeBaseCol = mix(nodeA, nodeB, 0.35 + 0.45 * sin(spineT * 11.0 + uVariant * 6.28));
   vec3 nodeCore = mix(nodeBaseCol, vec3(2.45, 2.25, 1.85), pulseBeat * 0.55);
-  vec3 nodeEmission = nodeCore * nodeMask * (1.85 + pulseBeat * 2.65 + uBiolumMult * 0.85 + uAuroraStrength * 0.75 + excite * 2.2);
+  vec3 nodeEmission = nodeCore * nodeMask * (1.05 + pulseBeat * 1.55 + uBiolumMult * 0.48 + uAuroraStrength * 0.42 + excite * 1.45);
 
   vec3 sonarRibbon = mix(vec3(0.18, 1.75, 2.25), vec3(2.05, 1.35, 0.38), 0.5 + 0.5 * sin(spineT * 24.0 - uTime * 6.0))
                    * (edgeFilament * 0.95 + nodeMask * 1.2) * excite * 0.95;
@@ -1361,7 +1363,7 @@ void main() {
 
   if (partType > 0.5 && partType < 1.5) {
     // Inner spinning rings + radiant faceted octahedral nucleus
-    emission = coreHue * (0.85 + glowW * 2.35) * pulse * (0.85 + uBiolumMult * 0.35 + excite * 1.15);
+    emission = coreHue * (0.52 + glowW * 1.38) * pulse * (0.72 + uBiolumMult * 0.24 + excite * 0.88);
   } else if (partType < 0.5) {
     // Delicate iridescent energy conduits running along geodesic nodes & spine tips
     float nodeLight = smoothstep(0.45, 0.95, glowW);
@@ -1639,7 +1641,7 @@ void main() {
 
   // Biome-endemic luminescence: neon emerald/UV in Sulfur Aurora, jade-teal in Phosphine, champagne-rose in Rose-Gold!
   vec3 auroraGlow = mix(uAuroraColorA, uAuroraColorB, 0.5 + 0.5 * sin(ang * 2.0 + uTime * 0.35)) * 2.1;
-  vec3 defaultCrown = mix(vec3(1.65, 0.92, 0.42), uAccentColor * 2.0, clamp(0.45 + uBiolumMult * 0.25, 0.0, 0.9));
+  vec3 defaultCrown = mix(vec3(1.25, 0.84, 0.46), uAccentColor * 1.35, clamp(0.42 + uBiolumMult * 0.20, 0.0, 0.78));
   vec3 crownBioCol = mix(defaultCrown, auroraGlow, clamp(uAuroraStrength * 0.88, 0.0, 0.9));
 
   float sonarWave = evalSonarWave(vWorldPos);
@@ -1649,7 +1651,7 @@ void main() {
   float haloRim = fresnel * (0.65 + 0.65 * ringPulse) * (1.0 - hangT * 0.55);
   float curtainNode = hangT > 0.05 ? smoothstep(0.16, 0.0, abs(fract(hangT * 6.0 - uTime * 0.14 + vAlienData.z * 5.0) - 0.5)) * (1.0 - hangT * 0.3) : 0.0;
 
-  float bioScale = 0.78 + uBiolumMult * 0.45 + uAuroraStrength * 0.42;
+  float bioScale = 0.52 + uBiolumMult * 0.28 + uAuroraStrength * 0.26;
   vec3 emission = crownBioCol * (ciliaGlow + haloRim * 0.85 + curtainNode * 1.35) * bioScale;
   emission += mix(vec3(0.25, 2.0, 2.35), crownBioCol * 1.3, 0.45) * (cilia + fresnel + curtainNode) * excite * 1.15;
 

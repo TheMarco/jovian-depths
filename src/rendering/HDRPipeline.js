@@ -98,40 +98,47 @@ void main() {
     return;
   }
 
-  // 3x3 Neighborhood AABB + Variance Statistics in Reinhard-YCoCg space + transmittance bounds
-  vec3 m1 = vec3(0.0);
-  vec3 m2 = vec3(0.0);
-  vec3 minYcc = vec3(1e6);
-  vec3 maxYcc = vec3(-1e6);
-  float minA = 1.0;
-  float maxA = 0.0;
+  // 5-Tap Cross Neighborhood AABB + Variance Statistics in Reinhard-YCoCg space + transmittance bounds
+  // (~45% fewer texture reads than 3x3 while preserving razor-sharp variance clipping & depth-edge rejection!)
+  vec3 currYcc = hdrToCompYCoCg(curr.rgb);
+  vec3 m1 = currYcc;
+  vec3 m2 = currYcc * currYcc;
+  vec3 minYcc = currYcc;
+  vec3 maxYcc = currYcc;
+  float minA = curr.a;
+  float maxA = curr.a;
   float depthEdgeCount = 0.0;
 
-  for (int y = -1; y <= 1; y++) {
-    for (int x = -1; x <= 1; x++) {
-      vec2 tapUv = clamp(vUv + vec2(float(x), float(y)) * uCloudTexelSize, vec2(0.0005), vec2(0.9995));
-      vec4 s = texture(uCurrCloudTex, tapUv);
-      vec3 ycc = hdrToCompYCoCg(s.rgb);
-      m1 += ycc;
-      m2 += ycc * ycc;
-      minYcc = min(minYcc, ycc);
-      maxYcc = max(maxYcc, ycc);
-      minA = min(minA, s.a);
-      maxA = max(maxA, s.a);
+  const vec2 CROSS_OFFSETS[4] = vec2[4](
+    vec2(-1.0,  0.0),
+    vec2( 1.0,  0.0),
+    vec2( 0.0, -1.0),
+    vec2( 0.0,  1.0)
+  );
 
-      float nDepth = texture(uCurrMetaTex, tapUv).b;
-      if ((nDepth >= 0.99995) != currIsSky) {
-        depthEdgeCount += 1.0;
-      }
+  for (int i = 0; i < 4; i++) {
+    vec2 tapUv = clamp(vUv + CROSS_OFFSETS[i] * uCloudTexelSize, vec2(0.0005), vec2(0.9995));
+    vec4 s = texture(uCurrCloudTex, tapUv);
+    vec3 ycc = hdrToCompYCoCg(s.rgb);
+    m1 += ycc;
+    m2 += ycc * ycc;
+    minYcc = min(minYcc, ycc);
+    maxYcc = max(maxYcc, ycc);
+    minA = min(minA, s.a);
+    maxA = max(maxA, s.a);
+
+    float nDepth = texture(uCurrMetaTex, tapUv).b;
+    if ((nDepth >= 0.99995) != currIsSky) {
+      depthEdgeCount += 1.0;
     }
   }
 
-  vec3 mean = m1 / 9.0;
-  vec3 variance = max(vec3(0.0), (m2 / 9.0) - mean * mean);
+  vec3 mean = m1 * 0.2;
+  vec3 variance = max(vec3(0.0), (m2 * 0.2) - mean * mean);
   vec3 sigma = sqrt(variance);
 
-  // Tight variance box clipped to true 3x3 min/max prevents any ghosting or ringing
-  float gamma = depthEdgeCount > 0.5 ? 0.90 : 1.30;
+  // Tight variance box clipped to true cross min/max prevents any ghosting or ringing
+  float gamma = depthEdgeCount > 0.5 ? 0.88 : 1.28;
   vec3 boxMin = max(minYcc, mean - sigma * gamma);
   vec3 boxMax = min(maxYcc, mean + sigma * gamma);
 
@@ -144,12 +151,11 @@ void main() {
   // Adaptive blend alpha: smooth 0.16 accumulation when steady, brisk 0.36+ on fast turns/edges/flashes
   vec2 uvVelPx = (prevUv - vUv) / uCloudTexelSize;
   float velFactor = clamp(length(uvVelPx) * 0.032, 0.0, 1.0);
-  float edgeReject = clamp(depthEdgeCount * 0.14, 0.0, 0.45);
+  float edgeReject = clamp(depthEdgeCount * 0.18, 0.0, 0.48);
   float blendAlpha = histInvalid
     ? 1.0
     : clamp(mix(0.16, 0.36, velFactor) + edgeReject + uLightningDelta * 0.40, 0.15, 0.92);
 
-  vec3 currYcc = hdrToCompYCoCg(curr.rgb);
   vec3 resolvedYcc = mix(histYcc, currYcc, blendAlpha);
   float resolvedA = mix(histA, curr.a, blendAlpha);
 
@@ -466,25 +472,25 @@ void main() {
 
   vec3 bloom = texture(uBloomTex, vUv).rgb;
 
-  // Occluded Radial Crepuscular Sun Shafts (samples sunlit cloud breaks toward sun!)
+  // Occluded Radial Crepuscular Sun Shafts (7 blue-noise jittered taps -> crisp & lightweight!)
   vec3 sunShafts = vec3(0.0);
   if (uSunOnScreen > 0.01 && uFxMult > 0.01) {
     vec2 toSun = uSunScreenPos - vUv;
     float sunDist = length(toSun);
-    vec2 stepUv = toSun * (0.48 / 10.0);
+    vec2 stepUv = toSun * (0.46 / 7.0);
     float dither = hash12(gl_FragCoord.xy + fract(uTime * 11.7) * 50.0);
     vec2 sampleUv = vUv + stepUv * dither;
     float weight = 1.0;
     vec3 shaftSum = vec3(0.0);
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 7; i++) {
       sampleUv += stepUv;
       vec2 clampedUv = clamp(sampleUv, vec2(0.002), vec2(0.998));
       vec3 bTap = texture(uBloomTex, clampedUv).rgb;
       shaftSum += bTap * weight;
-      weight *= 0.84;
+      weight *= 0.80;
     }
     float radialAtten = exp(-sunDist * 1.42);
-    sunShafts = shaftSum * (0.034 * radialAtten * uSunOnScreen * clamp(uFxMult, 0.0, 1.8));
+    sunShafts = shaftSum * (0.040 * radialAtten * uSunOnScreen * clamp(uFxMult, 0.0, 1.8));
   }
 
   vec3 combined = hdr + bloom * (uBloomStrength * 0.42) + sunShafts;
@@ -509,22 +515,51 @@ void main() {
 `;
 
 export const QUALITY_PRESETS = {
-  medium: { volScale: 0.44, maxSteps: 44, lightSteps: 3, dprCap: 1.25, qualityLevel: 0 },
-  high: { volScale: 0.52, maxSteps: 52, lightSteps: 4, dprCap: 1.5, qualityLevel: 1 },
-  ultra: { volScale: 0.64, maxSteps: 64, lightSteps: 5, dprCap: 1.75, qualityLevel: 2 },
-  cinematic: { volScale: 0.80, maxSteps: 78, lightSteps: 6, dprCap: 2.0, qualityLevel: 3 },
+  medium: { volScale: 0.48, minVolScale: 0.36, maxSteps: 44, lightSteps: 3, dprCap: 1.25, qualityLevel: 0 },
+  high: { volScale: 0.56, minVolScale: 0.40, maxSteps: 52, lightSteps: 3, dprCap: 1.5, qualityLevel: 1 },
+  ultra: { volScale: 0.68, minVolScale: 0.46, maxSteps: 64, lightSteps: 4, dprCap: 1.75, qualityLevel: 2 },
+  cinematic: { volScale: 0.82, minVolScale: 0.56, maxSteps: 76, lightSteps: 5, dprCap: 2.0, qualityLevel: 3 },
 };
+
+const WEATHER_INV_SCALE = 1.0 / 7200.0;
+let _sharedWeatherData = null;
+let _sharedWeatherSize = 0;
 
 function _smoothstep(edge0, edge1, x) {
   const t = THREE.MathUtils.clamp((x - edge0) / Math.max(1e-6, edge1 - edge0), 0, 1);
   return t * t * (3.0 - 2.0 * t);
 }
 
+function _sampleWeatherCPU(x, z, y, vortexStrength = 0.6) {
+  if (!_sharedWeatherData || !_sharedWeatherSize) {
+    return { r: 0.45, g: 0.5, b: 0.5, a: 0.5 };
+  }
+  const swirlExcess = Math.max(0.0, vortexStrength - 0.85);
+  let u = x * WEATHER_INV_SCALE;
+  let v = z * WEATHER_INV_SCALE;
+  u += Math.sin(v * Math.PI * 2.0 + y * 0.0006) * (0.018 + swirlExcess * 0.024);
+  if (swirlExcess > 0.01) {
+    v += Math.cos(u * Math.PI * 2.0) * (0.022 * swirlExcess);
+  }
+  const size = _sharedWeatherSize;
+  const fx = (((u % 1.0) + 1.0) % 1.0) * size;
+  const fy = (((v % 1.0) + 1.0) % 1.0) * size;
+  const ix = Math.floor(fx) % size;
+  const iy = Math.floor(fy) % size;
+  const idx = (iy * size + ix) * 4;
+  return {
+    r: _sharedWeatherData[idx] / 255.0,
+    g: _sharedWeatherData[idx + 1] / 255.0,
+    b: _sharedWeatherData[idx + 2] / 255.0,
+    a: _sharedWeatherData[idx + 3] / 255.0,
+  };
+}
+
 /**
- * Deterministic CPU cloud density probe matching the EXACT mid-canyon cloud-bank pods &
- * vertical deck rhythm in `volumetricClouds.js` (zero GPU readbacks!).
+ * Deterministic CPU cloud density probe matching the V7 Macro Weather Atlas & vertical
+ * stratosphere ceiling in `volumetricClouds.js` (zero GPU readbacks!).
  * Accepts either `(worldPos, biome)` or `(worldPos, strataScale, cavernOpenness)`.
- * Returns `0..1` (0 = clear canyon vista, 0.65..1.0 = deep inside thick billowing cloud core!).
+ * Returns `0..1` (0 = clear canyon/stratosphere air, 0.65..1.0 = deep inside thick billowing cloud!).
  */
 export function sampleApproxCloudDensity(worldPos, biomeOrStrata = 1.0, cavernOpennessArg = 0.74) {
   const isBiomeObj = biomeOrStrata && typeof biomeOrStrata === 'object';
@@ -532,28 +567,42 @@ export function sampleApproxCloudDensity(worldPos, biomeOrStrata = 1.0, cavernOp
   const cavernOpenness = isBiomeObj ? (biomeOrStrata.cavernOpenness ?? 0.74) : (cavernOpennessArg ?? 0.74);
   const cirrusStreaks = isBiomeObj ? (biomeOrStrata.cirrusStreaks ?? 0.32) : 0.32;
   const densityScale = isBiomeObj ? (biomeOrStrata.densityScale ?? 1.0) : 1.0;
+  const vortexStrength = isBiomeObj ? (biomeOrStrata.vortexStrength ?? 0.6) : 0.6;
+  const canyonStrength = isBiomeObj ? (biomeOrStrata.canyonWallStrength ?? 1.0) : 1.0;
+  const castleStrength = isBiomeObj ? (biomeOrStrata.castleTowerStrength ?? 1.0) : 1.0;
+
+  const w = _sampleWeatherCPU(worldPos.x, worldPos.z, worldPos.y, vortexStrength);
+  const localTopAlt = 515.0 + w.a * 175.0 + w.r * 135.0;
+  const stratCloudFade = 1.0 - _smoothstep(localTopAlt - 125.0, localTopAlt + 75.0, worldPos.y);
+  if (stratCloudFade <= 0.01) return 0.0;
 
   const cirrusMode = _smoothstep(0.65, 1.38, cirrusStreaks);
+  const abyssZone = _smoothstep(-320.0, -780.0, worldPos.y);
 
-  // 1. Exact matching broad horizontal mid-canyon stratocumulus shelves (identical to volumetricClouds.js!)
-  const bankPx = (worldPos.x + 260.0) * 0.0040;
-  const bankPz = (worldPos.z + 390.0) * 0.0040;
-  const bankPy = worldPos.y * 0.0135;
-  const shelfVert = _smoothstep(0.20, 0.85, 0.5 + 0.5 * Math.cos(bankPy));
-  const bankWave = Math.cos(bankPx) * Math.cos(bankPz);
-  const midCanyonBank = _smoothstep(0.36, 0.90, bankWave) * shelfVert * (1.0 - cirrusMode * 0.58);
+  // 1. Mid-canyon organic shelves (exact match to TYPE E in volumetricClouds.js)
+  const shelfVert = _smoothstep(0.26, 0.86, 0.5 + 0.5 * Math.cos((worldPos.y + (w.a - 0.5) * 160.0) * 0.0125));
+  const shelfCell = _smoothstep(0.54, 0.88, w.r * 0.58 + w.b * 0.42);
+  const midCanyonBank = shelfCell * shelfVert * (1.0 - cirrusMode * 0.66) * (1.0 - abyssZone * 0.25);
 
-  // 2. Vertical repeating cloud decks & flanking canyon walls
-  const deckPhase = (worldPos.y + 62.0) * 0.0066 * strataScale;
-  const deckCos = Math.cos(deckPhase);
-  const deckHi = -0.40 + (-0.84 - -0.40) * cavernOpenness;
-  const deckLo = 0.46 + (-0.10 - 0.46) * cavernOpenness;
-  const deckEnv = (1.0 - _smoothstep(deckHi, deckLo, deckCos)) * (1.0 - cirrusMode * 0.72);
+  // 2. Rolling cloud-sea decks (TYPE A)
+  const topoY = (w.a - 0.5) * 180.0 + (w.g - 0.5) * 95.0;
+  const deckPhase = (worldPos.y + topoY + 52.0) * 0.0060 * strataScale;
+  const deckLo = 0.42 + (-0.06 - 0.42) * cavernOpenness - abyssZone * 0.12;
+  const deckHi = -0.42 + (-0.84 - -0.42) * cavernOpenness;
+  const deckEnv = (1.0 - _smoothstep(deckHi, deckLo, Math.cos(deckPhase))) * (1.0 - cirrusMode * 0.76);
+  const basinWindow = _smoothstep(0.18 + (0.44 - 0.18) * cavernOpenness, 0.56 + (0.80 - 0.56) * cavernOpenness, w.b);
+  const seaMask = deckEnv * (0.20 + 0.76 * basinWindow);
 
-  const flankWave = -Math.cos((worldPos.x + 120.0) * 0.004 + Math.sin(worldPos.z * 0.0019) * 1.1);
-  const canyonFlank = _smoothstep(0.05, 0.82, flankWave) * (1.0 - cirrusMode * 0.82);
+  // 3. Convective thunderheads (TYPE B) & curved Juno canyon walls (TYPE C)
+  const baseAlt = -215.0 + (w.a - 0.5) * 140.0 - abyssZone * 280.0;
+  const towerH = 380.0 + w.r * 340.0 + w.a * 110.0;
+  const hFrac = THREE.MathUtils.clamp((worldPos.y - baseAlt) / Math.max(180.0, towerH), -0.1, 1.15);
+  const towerProfile = _smoothstep(-0.02, 0.14, hFrac) * (1.0 - _smoothstep(0.68, 1.04, hFrac));
+  const castleMask = _smoothstep(0.46 + (0.62 - 0.46) * cavernOpenness, 0.88, w.r) * towerProfile * Math.min(1.25, castleStrength * 0.9);
+  const ridgeField = w.g * 0.62 + w.r * 0.38;
+  const cliffMask = _smoothstep(0.50 + (0.64 - 0.50) * cavernOpenness, 0.86, ridgeField) * Math.min(1.25, canyonStrength * 0.85);
 
-  const raw = Math.max(midCanyonBank * 0.96, deckEnv * 0.78 + canyonFlank * 0.30);
+  const raw = Math.min(1.0, Math.max(midCanyonBank * 0.92, seaMask * 0.86 + castleMask * 0.72 + cliffMask * 0.58)) * stratCloudFade;
   return THREE.MathUtils.clamp(raw * (0.65 + 0.35 * densityScale), 0.0, 1.0);
 }
 
@@ -563,6 +612,21 @@ export class HDRPipeline {
     this.quality = 'high';
     this.preset = QUALITY_PRESETS.high;
     this.frameCount = 0;
+
+    if (cloudTextures?.weatherData) {
+      _sharedWeatherData = cloudTextures.weatherData;
+      _sharedWeatherSize = cloudTextures.weatherSize || 256;
+    }
+
+    // Silent 60 FPS Dynamic Resolution Scaler state
+    this.autoScaleEnabled = true;
+    this.dynamicVolScale = this.preset.volScale;
+    this.isAutoScaled = false;
+    this._emaFrameMs = 16.0;
+    this._warmupFrames = 0;
+    this._scaleCooldown = 0;
+    this._lastResizeCssW = 1;
+    this._lastResizeCssH = 1;
 
     this.width = 1;
     this.height = 1;
@@ -649,6 +713,7 @@ export class HDRPipeline {
         uDetailTex: { value: cloudTextures.detailTex },
         uCurlTex: { value: cloudTextures.curlTex },
         uBlueNoiseTex: { value: cloudTextures.blueNoiseTex },
+        uWeatherTex: { value: cloudTextures.weatherTex },
         uSceneDepth: { value: this.depthTex },
 
         uResolution: { value: new THREE.Vector2(1, 1) },
@@ -660,6 +725,7 @@ export class HDRPipeline {
 
         uCameraPos: { value: new THREE.Vector3() },
         uWorldOffset: { value: new THREE.Vector3() },
+        uAltitudeY: { value: 0.0 },
         uInvProjection: { value: new THREE.Matrix4() },
         uInvView: { value: new THREE.Matrix4() },
         uNear: { value: 0.5 },
@@ -862,50 +928,114 @@ export class HDRPipeline {
   }
 
   /**
-   * Finds a guaranteed thick billowing mid-canyon cloud-bank core ahead/near `fromPos`
+   * Finds a guaranteed thick billowing cloud core ahead/near `fromPos` via the V7 Macro Weather Atlas
    * for Autopilot cloud-entry swoops or `window.__JOVIAN__.flyIntoCloud()`.
    */
   findNearestCloudCore(fromPos, forwardDir, biome) {
-    const stepPeriod = Math.PI / 0.0040; // ~785m between broad horizontal cloud-bank shelves
     const fwd = forwardDir ? forwardDir.clone().normalize() : new THREE.Vector3(0, 0, -1);
-    const searchOrigin = fromPos.clone().addScaledVector(fwd, 320);
+    const right = new THREE.Vector3(-fwd.z, 0, fwd.x);
+    if (right.lengthSq() < 1e-4) right.set(1, 0, 0);
+    right.normalize();
 
-    // Search nearby integer lattice peaks where cos(bankPx)*cos(bankPz) == +1 (i+j even!)
-    const baseI = Math.round((searchOrigin.x + 260.0) / stepPeriod);
-    const baseJ = Math.round((searchOrigin.z + 390.0) / stepPeriod);
-    let bestPos = new THREE.Vector3(-260, 0, -390);
+    let bestPos = fromPos.clone().addScaledVector(fwd, 420);
     let bestScore = -1e9;
     const cand = new THREE.Vector3();
 
-    for (let di = -2; di <= 2; di++) {
-      for (let dj = -2; dj <= 2; dj++) {
-        const i = baseI + di;
-        const j = baseJ + dj;
-        if (((i + j) & 1) !== 0) continue; // Only peaks where cos(i*PI)*cos(j*PI) === +1!
-        const cx = i * stepPeriod - 260.0;
-        const cz = j * stepPeriod - 390.0;
-        const yPeriod = (2.0 * Math.PI) / 0.0135;
-        const cy = Math.round(fromPos.y / yPeriod) * yPeriod;
-
-        cand.set(cx, cy, cz);
-        const density = sampleApproxCloudDensity(cand, biome);
-        const toCand = cand.clone().sub(fromPos);
-        const dist = toCand.length();
-        const align = dist > 1.0 ? toCand.dot(fwd) / dist : 1.0;
-        const score = density * 2.4 + align * 0.6 - dist * 0.0008;
-        if (score > bestScore) {
-          bestScore = score;
-          bestPos.copy(cand);
+    // Radial-grid probe across 240m..1050m ahead to pick an organic storm shelf or thunderhead core
+    const targetY = THREE.MathUtils.clamp(fromPos.y, -380, 260);
+    for (let r = 240; r <= 1040; r += 160) {
+      for (let a = -3; a <= 3; a++) {
+        const lateral = a * 185;
+        for (let dy = -90; dy <= 90; dy += 90) {
+          cand.copy(fromPos).addScaledVector(fwd, r).addScaledVector(right, lateral);
+          cand.y = targetY + dy;
+          const density = sampleApproxCloudDensity(cand, biome);
+          const dist = cand.distanceTo(fromPos);
+          const align = Math.max(0, (cand.x - fromPos.x) * fwd.x + (cand.z - fromPos.z) * fwd.z) / Math.max(1, dist);
+          const score = density * 2.6 + align * 0.55 - dist * 0.0007;
+          if (score > bestScore) {
+            bestScore = score;
+            bestPos.copy(cand);
+          }
         }
       }
     }
     return bestPos;
   }
 
+  /**
+   * Silent 60 FPS Dynamic Resolution Scaler:
+   * Tracks smoothed frame duration and nudges ONLY the volumetric cloud buffer scale
+   * within [preset.minVolScale, preset.volScale] with hysteresis to avoid resize flicker.
+   */
+  updateAdaptivePerformance(frameMs, dtSec) {
+    if (!this.autoScaleEnabled || frameMs <= 0 || frameMs > 120) return;
+    this._warmupFrames++;
+    if (this._warmupFrames < 28) {
+      this._emaFrameMs = this._emaFrameMs * 0.85 + frameMs * 0.15;
+      return;
+    }
+
+    this._emaFrameMs = this._emaFrameMs * 0.92 + frameMs * 0.08;
+    if (this._scaleCooldown > 0) {
+      this._scaleCooldown = Math.max(0, this._scaleCooldown - dtSec);
+      return;
+    }
+
+    const minS = this.preset.minVolScale ?? Math.max(0.34, this.preset.volScale - 0.16);
+    const maxS = this.preset.volScale;
+    let nextScale = this.dynamicVolScale;
+
+    if (this._emaFrameMs > 17.8 && this.dynamicVolScale > minS + 0.005) {
+      // Gently step down when below ~56 FPS sustained
+      const step = this._emaFrameMs > 24.0 ? 0.06 : 0.04;
+      nextScale = Math.max(minS, this.dynamicVolScale - step);
+    } else if (this._emaFrameMs < 14.2 && this.dynamicVolScale < maxS - 0.005) {
+      // Gently sharpen back up when comfortable 60 FPS headroom exists
+      nextScale = Math.min(maxS, this.dynamicVolScale + 0.03);
+    }
+
+    if (Math.abs(nextScale - this.dynamicVolScale) >= 0.015) {
+      this.dynamicVolScale = nextScale;
+      this.isAutoScaled = this.dynamicVolScale < maxS - 0.015;
+      this._scaleCooldown = 0.70;
+      this._applyCloudBufferScale();
+
+      // Subtle step-count relief ONLY if pinned at floor and still under 50 FPS
+      const stepRelief = this.dynamicVolScale <= minS + 0.01 && this._emaFrameMs > 20.0 ? 6 : 0;
+      this.cloudMaterial.uniforms.uMaxSteps.value = Math.max(38, this.preset.maxSteps - stepRelief);
+    }
+  }
+
+  _applyCloudBufferScale() {
+    const targetVolW = Math.max(2, Math.floor(this.width * this.dynamicVolScale));
+    const targetVolH = Math.max(2, Math.floor(this.height * this.dynamicVolScale));
+    if (Math.abs(targetVolW - this.volWidth) < 6 && Math.abs(targetVolH - this.volHeight) < 6) {
+      return;
+    }
+    this.volWidth = targetVolW;
+    this.volHeight = targetVolH;
+
+    this.cloudTarget.setSize(this.volWidth, this.volHeight);
+    this.cloudHistoryTargets[0].setSize(this.volWidth, this.volHeight);
+    this.cloudHistoryTargets[1].setSize(this.volWidth, this.volHeight);
+    this.historyValid = false;
+
+    const invVolW = 1.0 / this.volWidth;
+    const invVolH = 1.0 / this.volHeight;
+    this.cloudMaterial.uniforms.uResolution.value.set(this.volWidth, this.volHeight);
+    this.taaMaterial.uniforms.uCloudTexelSize.value.set(invVolW, invVolH);
+    this.compositeMaterial.uniforms.uCloudTexelSize.value.set(invVolW, invVolH);
+  }
+
   setQuality(qualityKey) {
     if (!QUALITY_PRESETS[qualityKey]) return;
     this.quality = qualityKey;
     this.preset = QUALITY_PRESETS[qualityKey];
+    this.dynamicVolScale = this.preset.volScale;
+    this.isAutoScaled = false;
+    this._warmupFrames = 0;
+    this._scaleCooldown = 0.8;
     this.cloudMaterial.uniforms.uMaxSteps.value = this.preset.maxSteps;
     this.cloudMaterial.uniforms.uLightSteps.value = this.preset.lightSteps;
     this.cloudMaterial.uniforms.uQualityLevel.value = this.preset.qualityLevel;
@@ -913,6 +1043,8 @@ export class HDRPipeline {
   }
 
   resize(cssWidth, cssHeight) {
+    this._lastResizeCssW = cssWidth;
+    this._lastResizeCssH = cssHeight;
     const dpr = Math.min(window.devicePixelRatio || 1, this.preset.dprCap);
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(cssWidth, cssHeight, false);
@@ -922,8 +1054,13 @@ export class HDRPipeline {
     this.width = w;
     this.height = h;
 
-    this.volWidth = Math.max(2, Math.floor(w * this.preset.volScale));
-    this.volHeight = Math.max(2, Math.floor(h * this.preset.volScale));
+    const effScale = THREE.MathUtils.clamp(
+      this.dynamicVolScale,
+      this.preset.minVolScale ?? 0.36,
+      this.preset.volScale
+    );
+    this.volWidth = Math.max(2, Math.floor(w * effScale));
+    this.volHeight = Math.max(2, Math.floor(h * effScale));
 
     this.sceneTarget.setSize(w, h);
     this.hdrTarget.setSize(w, h);
@@ -971,6 +1108,7 @@ export class HDRPipeline {
     cu.uFrame.value = this.frameCount;
     cu.uCameraPos.value.copy(camera.position);
     cu.uWorldOffset.value.copy(state.worldOffset);
+    cu.uAltitudeY.value = state.altitudeY ?? (camera.position.y + state.worldOffset.y);
     cu.uInvProjection.value.copy(camera.projectionMatrixInverse);
     this._invView.copy(camera.matrixWorld);
     cu.uInvView.value.copy(this._invView);
@@ -1148,7 +1286,9 @@ export class HDRPipeline {
     this._sunProj.copy(b.sunDir).multiplyScalar(1000).add(camera.position).project(camera);
     this._camForward.set(0, 0, -1).applyQuaternion(camera.quaternion);
     const sunDot = Math.max(0, this._camForward.dot(b.sunDir));
-    const sunVis = Math.pow(sunDot, 2.0) * (1.0 - state.effectiveStorm * 0.45);
+    const altYFinal = state.altitudeY ?? (camera.position.y + state.worldOffset.y);
+    const stratVacAtten = 1.0 - THREE.MathUtils.clamp((altYFinal - 420) / 420, 0, 0.88);
+    const sunVis = Math.pow(sunDot, 2.0) * (1.0 - state.effectiveStorm * 0.45) * stratVacAtten;
 
     const fu = this.finalMaterial.uniforms;
     fu.uBloomTex.value = this.bloomUpTargets[0].texture;

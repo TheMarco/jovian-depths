@@ -36,11 +36,11 @@ const DIAMOND_BOX_SIZE = 4096.0 / 24.0; // 170.6667m, exact divisor of 4096 (24x
 const VIRGA_COUNT = 48;
 const VIRGA_BOX_SIZE = 512.0; // Exact divisor of 4096 (8x)
 
-// 180 multi-scale layered rolling smoke plumes & huge translucent canyon fog banks (96 + 84)
-const WISP_COUNT = 96;
+// 108 multi-scale layered rolling smoke plumes & translucent canyon fog banks (60 + 48, behind-camera culled!)
+const WISP_COUNT = 60;
 const WISP_BOX_SIZE = 256.0; // Exact divisor of 4096 (16x) — fast 28m–82m cockpit/creature smoke wisps
 
-const FOGBANK_COUNT = 84;
+const FOGBANK_COUNT = 48;
 const FOGBANK_BOX_SIZE = 512.0; // Exact divisor of 4096 (8x) — colossal 115m–280m rolling canyon fog banks
 
 // 16 distant, delicate rising backlit mist wisps emerging below camera (Cosmos / Cyclone / Rose-Gold / Amber)
@@ -1423,6 +1423,13 @@ void main() {
   vPhase = phase;
   vSonarHit = sonarHit;
 
+  // Vertex-cull behind-camera or near-zero-alpha billboards before rasterization (huge Retina fill-rate win!)
+  float viewZ = (viewMatrix * vec4(worldPos, 1.0)).z;
+  if (viewZ > 22.0 || vAlpha < 0.008) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+
   gl_Position = projectionMatrix * viewMatrix * vec4(quadWorld, 1.0);
 }
 `;
@@ -1644,6 +1651,13 @@ void main() {
   vAlpha = edgeFade * radFade * nearFade * starVaultClear * aProps.w * uFogBankOpacity;
   vPhase = phase;
   vSonarHit = sonarHit;
+
+  // Vertex-cull behind-camera or invisible giant canyon fog cards before Retina HalfFloat fill!
+  float viewZ = (viewMatrix * vec4(worldPos, 1.0)).z;
+  if (viewZ > 48.0 || vAlpha < 0.008) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
 
   gl_Position = projectionMatrix * viewMatrix * vec4(quadWorld, 1.0);
 }
@@ -4816,7 +4830,8 @@ export class StormAndParticleSystem {
     boostAmount = 0.0,
     fxMultiplierOrOpts = 1.0,
     turbulenceMultiplierArg = 1.0,
-    cameraCloudDensityArg = 0.0
+    cameraCloudDensityArg = 0.0,
+    altitudeYArg = null
   ) {
     const safeDt = clamp(dt || 0.016, 0.0001, 0.1);
     const camPos = cameraPos || this._zeroVel;
@@ -4829,10 +4844,14 @@ export class StormAndParticleSystem {
     let fxMult = 1.0;
     let turbMult = 1.0;
     let camCloudDensity = 0.0;
+    let altitudeY = typeof altitudeYArg === 'number' && Number.isFinite(altitudeYArg) ? altitudeYArg : camPos.y;
     if (typeof fxMultiplierOrOpts === 'object' && fxMultiplierOrOpts !== null) {
       fxMult = clamp(fxMultiplierOrOpts.fxMultiplier ?? 1.0, 0.0, 2.5);
       turbMult = clamp(fxMultiplierOrOpts.turbulenceMultiplier ?? 1.0, 0.2, 2.5);
       camCloudDensity = clamp(fxMultiplierOrOpts.cameraCloudDensity ?? 0.0, 0.0, 1.5);
+      if (typeof fxMultiplierOrOpts.altitudeY === 'number' && Number.isFinite(fxMultiplierOrOpts.altitudeY)) {
+        altitudeY = fxMultiplierOrOpts.altitudeY;
+      }
     } else {
       fxMult = clamp(fxMultiplierOrOpts ?? 1.0, 0.0, 2.5);
       turbMult = clamp(turbulenceMultiplierArg ?? 1.0, 0.2, 2.5);
@@ -4917,9 +4936,11 @@ export class StormAndParticleSystem {
       this._auroraPulse = Math.max(0, this._auroraPulse - safeDt * 0.18);
     }
 
-    // 1. Automatic Procedural Storm Superbolt Spawning
+    // 1. Automatic Procedural Storm Superbolt Spawning (amplified in Abyssal Water-Cloud Supercell, hushed in Exosphere!)
     let newBoltEvent = null;
-    const stormActivity = storm * stormChance;
+    const stratLightningMute = 1.0 - clamp((altitudeY - 520.0) / 360.0, 0.0, 0.92);
+    const abyssLightningAdd = clamp((-altitudeY - 360.0) / 820.0, 0.0, 1.0) * 0.44;
+    const stormActivity = clamp((storm * stormChance + abyssLightningAdd) * stratLightningMute, 0.0, 1.35);
     if (stormActivity > 0.025) {
       const meanInterval = clamp(1.9 / Math.pow(stormActivity, 1.18), 0.95, 16.0);
       if (this._spawnTimer > meanInterval * 1.45) {
@@ -5110,42 +5131,52 @@ export class StormAndParticleSystem {
     this._camModFogBank.set(posMod(camPos.x, FOGBANK_BOX_SIZE), posMod(camPos.y, FOGBANK_BOX_SIZE), posMod(camPos.z, FOGBANK_BOX_SIZE));
     this._camModThermal.set(posMod(camPos.x, THERMAL_BOX_SIZE), posMod(camPos.y, THERMAL_Y_SPAN), posMod(camPos.z, THERMAL_BOX_SIZE));
 
-    // 7. Sync Bioluminescent Spore Uniforms
-    const su = this._sporeMat.uniforms;
-    su.uTime.value = elapsed;
-    su.uCameraPos.value.copy(camPos);
-    su.uCamMod.value.copy(this._camModSpore);
-    su.uWindMod.value.copy(this._windAccumSpore);
-    su.uBiolumBoost.value = biolumBoost;
-    su.uLightningFlash.value = this.lightningFlash;
-    su.uLightningColor.value.copy(lightCol);
-    su.uAccentColor.value.copy(accentCol);
-    su.uAccentMix.value = biome?.accentColor ? 1.0 : 0.0;
-    su.uSonarOrigin.value.copy(this.sonar.origin);
-    su.uSonarRadius.value = this.sonar.radius;
-    su.uSonarStrength.value = this.sonar.strength;
+    // Stratosphere breakout attenuation: thin out low-deck particles/wisps/virga smoothly above +400m..+700m!
+    const stratAirMask = 1.0 - clamp((altitudeY - 400.0) / 280.0, 0.0, 1.0);
+    const abyssStormBoost = 1.0 + clamp((-altitudeY - 340.0) / 850.0, 0.0, 1.0) * 0.75;
 
-    // 8. Sync Wind Dust / Ice Crystal / Storm Rain Streak Uniforms
-    const wu = this._streakMat.uniforms;
-    wu.uTime.value = elapsed;
-    wu.uCameraPos.value.copy(camPos);
-    wu.uCamMod.value.copy(this._camModStreak);
-    wu.uWindModA.value.copy(this._windAccumStreakA);
-    wu.uWindModB.value.copy(this._windAccumStreakB);
-    wu.uWindVel.value.copy(this._windVel);
-    wu.uCameraVel.value.copy(camVel);
-    wu.uStormIntensity.value = storm;
-    wu.uRainDensity.value = rainDensity * fxMult;
-    wu.uBoostAmount.value = boost;
-    wu.uGlintBoost.value = glintWeight * fxMult;
-    wu.uSunDir.value.copy(sunDir);
-    wu.uCloudLit.value.copy(cloudLit);
-    wu.uSunColor.value.copy(sunCol);
-    wu.uLightningColor.value.copy(lightCol);
-    wu.uLightningFlash.value = this.lightningFlash;
-    wu.uSonarOrigin.value.copy(this.sonar.origin);
-    wu.uSonarRadius.value = this.sonar.radius;
-    wu.uSonarStrength.value = this.sonar.strength;
+    // 7. Sync Bioluminescent Spore Uniforms (fade cleanly in high stratosphere vacuum!)
+    this._sporeMesh.visible = stratAirMask > 0.02;
+    if (this._sporeMesh.visible) {
+      const su = this._sporeMat.uniforms;
+      su.uTime.value = elapsed;
+      su.uCameraPos.value.copy(camPos);
+      su.uCamMod.value.copy(this._camModSpore);
+      su.uWindMod.value.copy(this._windAccumSpore);
+      su.uBiolumBoost.value = biolumBoost * stratAirMask;
+      su.uLightningFlash.value = this.lightningFlash;
+      su.uLightningColor.value.copy(lightCol);
+      su.uAccentColor.value.copy(accentCol);
+      su.uAccentMix.value = biome?.accentColor ? 1.0 : 0.0;
+      su.uSonarOrigin.value.copy(this.sonar.origin);
+      su.uSonarRadius.value = this.sonar.radius;
+      su.uSonarStrength.value = this.sonar.strength;
+    }
+
+    // 8. Sync Wind Dust / Ice Crystal / Storm Rain Streak Uniforms (vanish cleanly above cloud tops!)
+    this._streakMesh.visible = stratAirMask > 0.02;
+    if (this._streakMesh.visible) {
+      const wu = this._streakMat.uniforms;
+      wu.uTime.value = elapsed;
+      wu.uCameraPos.value.copy(camPos);
+      wu.uCamMod.value.copy(this._camModStreak);
+      wu.uWindModA.value.copy(this._windAccumStreakA);
+      wu.uWindModB.value.copy(this._windAccumStreakB);
+      wu.uWindVel.value.copy(this._windVel);
+      wu.uCameraVel.value.copy(camVel);
+      wu.uStormIntensity.value = storm * stratAirMask;
+      wu.uRainDensity.value = rainDensity * fxMult * stratAirMask;
+      wu.uBoostAmount.value = boost;
+      wu.uGlintBoost.value = glintWeight * fxMult * stratAirMask;
+      wu.uSunDir.value.copy(sunDir);
+      wu.uCloudLit.value.copy(cloudLit);
+      wu.uSunColor.value.copy(sunCol);
+      wu.uLightningColor.value.copy(lightCol);
+      wu.uLightningFlash.value = this.lightningFlash;
+      wu.uSonarOrigin.value.copy(this.sonar.origin);
+      wu.uSonarRadius.value = this.sonar.radius;
+      wu.uSonarStrength.value = this.sonar.strength;
+    }
 
     // 9. Sync Glittering Prismatic Diamond Rain Cascade Uniforms (auto-culled when inactive!)
     const effectiveDiamond = clamp(diamondRain * fxMult + this._diamondBurst, 0.0, 2.0);
@@ -5167,9 +5198,9 @@ export class StormAndParticleSystem {
       du.uSonarStrength.value = this.sonar.strength;
     }
 
-    // 10. Sync Diagonal Volumetric Ammonia Rain / Virga Curtains (auto-culled in clear biomes!)
+    // 10. Sync Diagonal Volumetric Ammonia Rain / Virga Curtains (auto-culled in clear biomes & stratosphere!)
     const stormRainFallback = storm > 0.62 ? (storm - 0.62) * 1.45 : 0.0;
-    const effectiveRain = clamp((rainDensity * 0.95 + stormRainFallback * (0.45 + rainDensity * 0.55)) * fxMult, 0.0, 1.6);
+    const effectiveRain = clamp((rainDensity * 0.95 + stormRainFallback * (0.45 + rainDensity * 0.55)) * fxMult * stratAirMask * abyssStormBoost, 0.0, 1.6);
     this._virgaMesh.visible = effectiveRain > 0.025;
     if (this._virgaMesh.visible) {
       const vu = this._virgaMat.uniforms;
@@ -5186,10 +5217,10 @@ export class StormAndParticleSystem {
       vu.uLightningFlash.value = this.lightningFlash;
     }
 
-    // 11. Sync Close/Mid-Range Rolling Curl-Smoke Plumes (96 wisps, boosted into whipping cloud-entry vapor when inside clouds!)
+    // 11. Sync Close/Mid-Range Rolling Curl-Smoke Plumes (60 wisps, stratosphere-culled & cloud-entry reactive!)
     const fogDriver = clamp(fogBankDensity * 0.62 + hazeAmount * 0.55, 0.15, 1.85);
     const effectiveWispOp = clamp(
-      fxMult * (0.48 + 0.44 * fogDriver) * (0.74 + 0.26 * clamp(turbMult, 0.4, 1.8)) * (1.0 + camCloudDensity * 1.35),
+      fxMult * stratAirMask * (0.44 + 0.42 * fogDriver) * (0.74 + 0.26 * clamp(turbMult, 0.4, 1.8)) * (1.0 + camCloudDensity * 1.35),
       0.0,
       2.2
     );
@@ -5226,9 +5257,9 @@ export class StormAndParticleSystem {
       sm.uSonarStrength.value = this.sonar.strength;
     }
 
-    // 12. Sync Colossal Drifting Canyon Fog Banks (84 plumes, 115m–280m, starry-zenith aware!)
+    // 12. Sync Colossal Drifting Canyon Fog Banks (48 plumes, 115m–280m, starry-zenith & stratosphere aware!)
     const effectiveFogBankOp = clamp(
-      fxMult * (0.28 + 0.72 * fogDriver) * (0.78 + 0.22 * clamp(turbMult, 0.4, 1.8)) * (1.0 - starClear * 0.55),
+      fxMult * stratAirMask * (0.26 + 0.68 * fogDriver) * (0.78 + 0.22 * clamp(turbMult, 0.4, 1.8)) * (1.0 - starClear * 0.55),
       0.0,
       1.8
     );
