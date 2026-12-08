@@ -11,6 +11,6 @@ npm run dev
 
 Open the local URL printed by Vite. Use `npm run build` to create a production build.
 
-## Biome tour
+## Explore
 
-The 3-minute, 53-second film visits all eleven biomes in 1920×1080 at 24 fps. It pairs the Jovian soundtrack with the simulation’s weather, sonar, and wildlife effects. [Download the film from the release](https://github.com/TheMarco/jovian-depths/releases/tag/v1.0.0).
+Press **V** to visit a scenic overlook or **P** to toggle autopilot. Open the director panel to choose one of the eleven biomes.
