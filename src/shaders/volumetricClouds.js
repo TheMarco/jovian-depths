@@ -176,24 +176,16 @@ vec4 sampleWeather(vec3 p) {
 // Projects a sweeping Io/Europa umbra + fiery burnt-copper/rose-gold penumbra
 // cone parallel to uSunDir across clouds & sky as uEclipseAmount sweeps 0..1.
 // ============================================================================
-void evalEclipseShadowCone(vec3 localPos, out float umbra, out float penumbra) {
-  float eAmt = clamp(uEclipseAmount, 0.0, 1.0);
-  if (eAmt <= 0.005) {
-    umbra = 0.0;
-    penumbra = 0.0;
-    return;
-  }
+// The signed sweep changes sides during the central hold. Preserve the
+// impact parameter of partial transits instead of flipping the offset there.
+vec2 eclipseOffset(vec3 sunRight) {
+  float along = 2.0 * smoothstep(-0.056, 0.056, dot(uEclipseDir, sunRight)) - 1.0;
+  float across = sqrt(max(0.0, 1.0 - along * along));
+  return mat2(0.96, -0.28, 0.28, 0.96) * vec2(along, across) * (1.0 - uEclipseAmount);
+}
 
-  float dirLen2 = dot(uEclipseDir, uEclipseDir);
-  vec3 eDir = dirLen2 > 0.0001 ? normalize(uEclipseDir) : uSunDir;
-  vec3 sunPerp = eDir - uSunDir * dot(eDir, uSunDir);
-  if (dot(sunPerp, sunPerp) < 0.0004) {
-    sunPerp = cross(vec3(0.0, 1.0, 0.0), uSunDir);
-  }
-  sunPerp = normalize(sunPerp);
-
-  // Moving umbra axis sweeps smoothly across the cloud canyon into centered totality at eAmt = 1.0
-  vec3 coneOrigin = sunPerp * ((1.0 - eAmt) * 2100.0);
+void evalEclipseShadowCone(vec3 localPos, vec3 coneOrigin, out float umbra, out float penumbra) {
+  float eAmt = uEclipseAmount;
   vec3 rel = localPos - coneOrigin;
   vec3 perp = rel - uSunDir * dot(rel, uSunDir);
   float distToAxis = length(perp);
@@ -1044,6 +1036,69 @@ vec3 sampleStarField(vec3 rd, float stratFactor, float horizonDip, float eclipse
   return stars * elevFade * starVis;
 }
 
+// Keep the corona in solar coordinates. Curving the angular noise with radius
+// lets fine polar filaments open into broader equatorial plumes.
+float coronaNoise(vec2 p) {
+  vec2 cell = floor(p);
+  vec2 w = fract(p);
+  w = w * w * (3.0 - 2.0 * w);
+  return mix(mix(hash21(cell), hash21(cell + vec2(1, 0)), w.x),
+             mix(hash21(cell + vec2(0, 1)), hash21(cell + vec2(1, 1)), w.x), w.y);
+}
+
+vec3 eclipsedSun(vec2 p, vec2 center, float pixel, out float occultation) {
+  // Angular distances in units of the solar radius. The moon is slightly
+  // larger than the photosphere, so the final crescent closes before midpass.
+  const float moonRadius = 1.125;
+  float r = length(p);
+  float limb = length(p - center) - moonRadius;
+  float visible = smoothstep(-pixel, pixel, limb);
+  occultation = 1.0 - visible;
+  if (r > 6.0) return vec3(0.0);
+
+  // Limb darkening and real overlap of the two discs form the crescent.
+  float photosphere = 1.0 - smoothstep(1.0 - pixel, 1.0 + pixel, r);
+  float mu = sqrt(max(0.0, 1.0 - r * r));
+  vec3 light = vec3(31.0, 22.0, 12.0) * photosphere * (0.40 + 0.60 * mu);
+  float height = max(0.0, r - 1.0);
+  vec2 radial = mat2(0.966, 0.259, -0.259, 0.966) * p / max(r, 0.001);
+  vec2 field = radial * vec2(1.0, 1.0 + 0.35 * height);
+  float body = coronaNoise(field * 4.5);
+  field += vec2(-radial.y, radial.x) * (body - 0.5) * height * 0.30;
+  float strands = coronaNoise(field * 28.0);
+  float fine = mix(coronaNoise(field * 112.0), 0.5, smoothstep(0.004, 0.026, pixel));
+  float plume = 0.33 + 0.85 * body + 0.62 * strands + 0.32 * fine;
+  float falloff = 4.1 - 1.57 * radial.x * radial.x - 1.15 * body;
+  light += vec3(0.51, 0.62, 0.78) * exp(-height * falloff) * plume * plume;
+  light += vec3(1.85, 1.62, 1.25) * exp(-height * 9.0) * plume;
+  // Small knots of ionised gas remain visible above the occulted photosphere.
+  float prominence = smoothstep(0.64, 0.94, strands) * smoothstep(0.26, 0.74, fine);
+  light += vec3(16.0, 0.50, 0.28) * prominence * exp(-height * 11.0);
+  light *= visible;
+
+  // At second and third contact the last exposed point sits on the lunar
+  // limb. Its optical glare spills over the silhouette as the lens stops down.
+  float separation = length(center);
+  float contact = separation - (moonRadius - 1.0);
+  float bead = smoothstep(-0.019, 0.0, contact) * (1.0 - smoothstep(0.021, 0.14, contact));
+  if (bead > 0.0) {
+    vec2 q = p - center + moonRadius * center / separation;
+    float d = length(q);
+    float ring = exp(-abs(limb) / max(0.018, pixel)) * (0.55 + 0.62 * strands);
+    light = light * (1.0 - 0.78 * bead) + vec3(2.6, 2.18, 1.68) * ring * bead;
+
+    // Compact white core, warm scattered light and diffraction from the iris.
+    float core = 42.0 * exp(-d * d * 58.0);
+    float halo = 10.0 * exp(-d * 6.4) + 0.72 * exp(-d * 2.4);
+    vec2 axis = mat2(0.985, 0.174, -0.174, 0.985) * q;
+    float width = 0.011 + 0.012 * d + pixel;
+    float flare = exp(-abs(axis.y) / width) + 0.72 * exp(-abs(axis.x) / width);
+    flare *= 6.0 * exp(-d * 3.3);
+    light += bead * (vec3(core) + vec3(1.0, 0.77, 0.47) * halo + vec3(1.0, 0.91, 0.78) * flare);
+  }
+  return light;
+}
+
 // ============================================================================
 // Infinite 3D Jovian Atmospheric Backdrop + Curved Stratospheric Planetary Limb
 // ============================================================================
@@ -1110,7 +1165,10 @@ vec3 sampleAtmosphericBackdrop(vec3 rd, float jitter, float frontAlign, float st
   }
 
   // Crisp multi-size starfield & Jovian gossamer ring arc (organically sharpens during eclipse totality!)
-  sky += sampleStarField(rd, stratFactor, horizonDip, eclipseTotality) * (1.0 - abyssDepth * 0.95);
+  float entering = smoothstep(0.02, 0.18, eAmt);
+  float glare = entering * smoothstep(0.80, 0.983, dot(rd, uSunDir));
+  sky += sampleStarField(rd, stratFactor, horizonDip, eclipseTotality)
+       * (1.0 - abyssDepth * 0.95) * (1.0 - 0.998 * glare);
 
   // Sweeping high-altitude diagonal sheared cirrus arcs (suppressed in space & deep abyss)
   float clearSpaceMask = (1.0 - max(smoothstep(0.45, 1.15, uAuroraStrength) * 0.72, twilightSharp * 0.96)) * (1.0 - abyssDepth * 0.85);
@@ -1194,64 +1252,25 @@ vec3 sampleAtmosphericBackdrop(vec3 rd, float jitter, float frontAlign, float st
   float sunAtten = mix(1.0, 0.05, abyssDepth);
   float sunCos = max(dot(rd, uSunDir), 1e-5);
   float vacClear = 1.0 - stratFactor * 0.92;
-  float sunEclipseHaze = mix(1.0, 0.12, eclipseTotality);
-  float sunPhotoEclipse = mix(1.0, 0.08, smoothstep(0.86, 0.995, eAmt));
-  float sunCorona = pow(sunCos, 8.0) * (0.12 * vacClear * sunEclipseHaze)
-                  + pow(sunCos, 36.0) * (0.40 * mix(1.0, 0.18, stratFactor) * sunEclipseHaze)
-                  + pow(sunCos, 240.0) * 1.85 * mix(1.0, 0.22, eclipseTotality)
-                  + pow(sunCos, 1800.0) * 8.6 * sunPhotoEclipse;
-  vec3 sunEmitCol = uSunColor * sunCorona * sunAtten * (1.0 - uStormIntensity * 0.46) * mix(1.0, 0.48, smoothstep(0.55, 1.2, uAuroraStrength));
-
-  if (eAmt > 0.005 && sunCos > 0.96) {
+  float glow = pow(sunCos, 8.0) * 0.12 * vacClear
+             + pow(sunCos, 36.0) * 0.40 * mix(1.0, 0.18, stratFactor)
+             + pow(sunCos, 240.0) * 1.85;
+  float direct = pow(sunCos, 1800.0) * 8.6;
+  float transmission = sunAtten * (1.0 - uStormIntensity * 0.46) * mix(1.0, 0.48, smoothstep(0.55, 1.2, uAuroraStrength));
+  float scatter = (1.0 - eclipseTotality) * (1.0 - 0.48 * entering);
+  vec3 sunlight = uSunColor * (glow * scatter + direct * (1.0 - entering));
+  if (entering > 0.0 && sunCos > 0.96) {
+    const float radius = 0.032;
     vec3 sunRight = normalize(cross(vec3(0.0, 1.0, 0.0), uSunDir));
     vec3 sunUp = cross(uSunDir, sunRight);
-    vec2 sunLocal = vec2(dot(rd - uSunDir, sunRight), dot(rd - uSunDir, sunUp));
-
-    // Project uEclipseDir into sun tangent plane for moon transit approach angle (fallback diagonal orbit)
-    vec2 transitRaw = vec2(dot(uEclipseDir, sunRight), dot(uEclipseDir, sunUp));
-    float trLen2 = dot(transitRaw, transitRaw);
-    vec2 transitAxis = trLen2 > 0.0004 ? normalize(transitRaw) : normalize(vec2(0.86, 0.51));
-
-    // Dark Io/Europa silhouette slides directly across the Jovian solar photosphere as eAmt -> 1.0!
-    float moonRad = 0.036;
-    float moonAngOffset = (1.0 - eAmt) * 0.095;
-    vec2 moonCenter = transitAxis * moonAngOffset;
-    vec2 toMoon = sunLocal - moonCenter;
-    float dMoon = length(toMoon);
-
-    float transitVis = smoothstep(0.02, 0.18, eAmt);
-    float darkMoonMask = (1.0 - smoothstep(moonRad * 0.90, moonRad * 1.04, dMoon)) * transitVis;
-
-    // Occlude blazing solar core cleanly behind the dark Galilean moon silhouette
-    sunEmitCol *= (1.0 - darkMoonMask * 0.992);
-    sky *= (1.0 - darkMoonMask * 0.94);
-    // Faint dark Jovian-shine silhouette on the moon's nightside so it reads as a crisp solid sphere
-    sky += vec3(0.012, 0.010, 0.016) * darkMoonMask;
-
-    // Solar Corona + Fiery Copper-Gold Chromosphere Rim + Diamond Ring Glint!
-    float outerLimb = max(0.0, dMoon - moonRad * 0.96);
-    vec2 limbDir = toMoon / max(0.0002, dMoon);
-    // Metal NaN-safe equatorial coronal streamers (ZERO atan!)
-    float streamer = 0.72 + 0.56 * (limbDir.x * limbDir.x) + 0.24 * abs(limbDir.x * limbDir.y);
-    float coronaGlow = exp(-outerLimb * 30.0) * streamer * smoothstep(moonRad * 0.88, moonRad * 1.04, dMoon);
-    float chromoRim = exp(-((dMoon - moonRad) / 0.0048) * ((dMoon - moonRad) / 0.0048));
-
-    // Blazing pearly-white + burnt-copper solar corona during near-totality & totality
-    vec3 coronaCol = mix(vec3(1.55, 0.62, 0.22), vec3(1.38, 1.32, 1.24), smoothstep(0.005, 0.042, outerLimb));
-    sky += (coronaCol * coronaGlow * 2.95 + vec3(2.45, 0.80, 0.26) * chromoRim * 1.72)
-         * smoothstep(0.40, 0.96, eAmt) * sunAtten * (1.0 - uStormIntensity * 0.35);
-
-    // Diamond Ring flash right before & after totality along the trailing exposed solar limb!
-    float diamondPhase = smoothstep(0.62, 0.86, eAmt) * (1.0 - smoothstep(0.91, 0.995, eAmt));
-    if (diamondPhase > 0.01) {
-      vec2 diamondPos = moonCenter - transitAxis * moonRad;
-      float dDia = length(sunLocal - diamondPos);
-      float diamondGlint = exp(-(dDia * dDia) * 22000.0) * 14.0 + exp(-dDia * 82.0) * 2.4;
-      sky += vec3(1.85, 1.36, 0.92) * diamondGlint * diamondPhase * sunAtten;
-    }
+    vec2 p = vec2(dot(rd, sunRight), dot(rd, sunUp)) / radius;
+    float pixel = 1.4 * uInvProjection[1][1] / (radius * float(textureSize(uSceneDepth, 0).y));
+    float blocked;
+    vec3 disc = eclipsedSun(p, eclipseOffset(sunRight) * 2.58, pixel, blocked);
+    sky = mix(sky, vec3(0.0007, 0.0010, 0.0023), entering * blocked);
+    sunlight = sunlight * (1.0 - entering * blocked) + entering * disc;
   }
-
-  sky += sunEmitCol;
+  sky += sunlight * transmission;
 
   // Physically dispersed 22° Ice-Crystal Solar Halo & Parhelia (dims during solar eclipse totality)
   sky += sampleIceHalo(rd, sunAtten * (1.0 - stratFactor * 0.72) * mix(1.0, 0.10, eclipseTotality));
@@ -1328,6 +1347,12 @@ void main() {
   float hazePhase = 0.24 + 0.76 * min(hgPhase(cosTheta, 0.62), 1.05);
 
   float eclipseTotalityMain = smoothstep(0.35, 0.96, clamp(uEclipseAmount, 0.0, 1.0));
+  vec3 coneOrigin = vec3(0.0);
+  if (uEclipseAmount > 0.005) {
+    vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), uSunDir));
+    vec2 offset = eclipseOffset(right);
+    coneOrigin = 2100.0 * (right * offset.x + cross(uSunDir, right) * offset.y);
+  }
   float effAurora = (uAuroraStrength + uAuroraPulse * 0.85 + stratFactor * 0.34 + eclipseTotalityMain * 0.48) * uFxMult * (1.0 - abyssDepth * 0.88);
   vec3 auroraBounceCol = mix(uAuroraColorA, uAuroraColorB, 0.34) * (0.30 * effAurora);
   float iridZone = smoothstep(0.72, 0.91, cosTheta) * (1.0 - smoothstep(0.986, 0.9995, cosTheta));
@@ -1462,7 +1487,7 @@ void main() {
       float eUmbra = 0.0;
       float ePenumbra = 0.0;
       if (uEclipseAmount > 0.005) {
-        evalEclipseShadowCone(localPos, eUmbra, ePenumbra);
+        evalEclipseShadowCone(localPos, coneOrigin, eUmbra, ePenumbra);
       }
 
       // Localized Glowing Storm-Lantern Illumination from Active HDR Lightning Superbolts
