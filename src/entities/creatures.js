@@ -1,3 +1,4 @@
+import { gasCells, twistChambers, windSpiral } from './alienForms.js';
 import * as THREE from 'three';
 import {
   FLOATER_DOME_VERT,
@@ -31,13 +32,13 @@ import {
  *
  *  HERDS / FORMATIONS / FLOCKS:
  *  - Colossal Jovian Floaters (3 silhouettes: Classic Sagan, Tall Cathedral Spire, Armored Ember-Bellows) in multi-scale pods
- *  - Cyclone Leviathan Kites (95m–155m swept triple-finned living ember-sail airfoils) in soaring V-trios & pairs
- *  - Bioluminescent Sky-Mantas & Void-Jellies in banking flocks with 540 laminar spore wake trails
+ *  - Cyclone spirals (95m–155m helical membranes) in trios and pairs
+ *  - Bioluminescent Vortex Seeds & Flux Cells in banking flocks with laminar spore wakes
  *
  *  SOLITARY ANCIENT GIANTS & MIXED COLONIES:
  *  - Obsidian Storm Medusas (Classic & Twin-Lobed Fulminators) as widely-spaced solitary storm monarchs
- *  - Abyssal Siphonophore Veil-Whales (230m–295m colonial ribbon leviathans) drifting solo through canyons
- *  - Solar Crown-Anemones (hollow undulating torus halo-cities with inward cilia & anchor curtains + tiny satellite polyps)
+ *  - Abyssal Pressure Colonies (230m–295m colonial ribbon leviathans) drifting solo through canyons
+ *  - Solar Crown-Anemones (hollow undulating torus halo-cities with inward cilia & radiant arches + tiny satellite polyps)
  *  - Aetheric Radiolarians (hollow geodesic crystal lattice cages + counter-rotating gyro-rings & prismatic nuclei) as elders & loose trios
  */
 
@@ -59,13 +60,13 @@ const SPECIES_AFFINITY = {
   // Solitary Obsidian / Pyroclastic / Diamond Storm Medusas (Supercell, Crimson Squall, Diamond Rain)
   medusa:         [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.92, 0.0],
 
-  // Sky-Mantas (Citadels, Rose-Gold, Turquoise Ice, Emerald Phosphine)
+  // Vortex Seeds (Citadels, Rose-Gold, Turquoise Ice, Emerald Phosphine)
   manta:          [1.0, 0.0, 0.92, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
 
-  // Void-Jellies (Rose-Gold, Sulfur Aurora, Amber Abyss, Obsidian Supercell, Emerald Phosphine)
+  // Flux Cells (Rose-Gold, Sulfur Aurora, Amber Abyss, Obsidian Supercell, Emerald Phosphine)
   jelly:          [0.0, 0.0, 0.65, 0.0, 0.90, 0.78, 0.82, 0.85, 0.0, 0.0, 0.0],
 
-  // Abyssal Siphonophore Veil-Whales (Aurora, Amber Abyss, Supercell, Phosphine, Diamond Rain, Cosmos Twilight!)
+  // Abyssal Pressure Colonies (Aurora, Amber Abyss, Supercell, Phosphine, Diamond Rain, Cosmos Twilight!)
   siphonophore:   [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.95, 0.95],
 
   // Aetheric Radiolarians (Turquoise Ice Stratosphere & Crystal Diamond Rain)
@@ -419,35 +420,21 @@ function createFloaterDomeGeometry(variantType = 'classic') {
 
 function createFloaterTendrilGeometry() {
   const b = new MeshBuilder('aTendrilData', 2);
-  const rng = mulberry32(8831);
-  const strandCount = 10;
-
-  for (let s = 0; s < strandCount; s++) {
-    const isPrimary = s < 2;
-    const ang = (s / strandCount) * TWO_PI + (rng() - 0.5) * 0.42;
-    const startR = isPrimary ? 0.04 + rng() * 0.08 : 0.12 + rng() * 0.19;
-    const startY = -0.64 - rng() * 0.12;
-    const length = isPrimary ? 2.85 + rng() * 0.95 : 1.35 + rng() * 1.45;
-    const baseThick = isPrimary ? 0.014 + rng() * 0.005 : 0.0075 + rng() * 0.004;
-    const seed = rng();
-
-    const segs = 18;
+  // Seven coiled conduits fold back into the chamber beneath its ridges.
+  for (let i = 0; i < 7; i++) {
+    const phase = i * TWO_PI / 7;
     const pts = [];
     const rads = [];
-    for (let j = 0; j <= segs; j++) {
-      const t = j / segs;
-      const spiral = t * (1.6 + seed * 1.8);
-      const driftR = startR * (1.0 - t * 0.42) + Math.sin(spiral) * 0.07 * t;
-      pts.push(
-        new THREE.Vector3(
-          Math.cos(ang + t * 0.55 * (seed - 0.5)) * driftR,
-          startY - t * length,
-          Math.sin(ang + t * 0.55 * (seed - 0.5)) * driftR
-        )
-      );
-      rads.push(Math.max(0.0016, baseThick * Math.pow(1.0 - t * 0.88, 1.2)));
+    for (let j = 0; j <= 32; j++) {
+      const t = j / 32;
+      const arc = Math.sin(Math.PI * t);
+      const phi = phase + t * 2.7;
+      const r = 0.22 + 0.43 * arc;
+      const y = -0.49 - arc * (0.76 + 0.21 * Math.cos(phase * 3 + t * 4));
+      pts.push(new THREE.Vector3(Math.cos(phi) * r, y, Math.sin(phi) * r));
+      rads.push(0.012 + 0.019 * (1 - arc) + 0.008 * Math.pow(arc, 14));
     }
-    b.addTube(pts, rads, 4, (t) => [t, seed]);
+    b.addTube(pts, rads, 5, t => [Math.sin(Math.PI * t), i / 7]);
   }
 
   return b.build(2.2);
@@ -524,18 +511,18 @@ function createMedusaGeometry(twinLobed = false) {
     const thick = isOuter ? 0.036 + rng() * 0.016 : 0.028 + rng() * 0.014;
     const seed = rng();
 
-    const segs = 16;
+    const segs = 32;
     const pts = [];
     const rads = [];
     for (let j = 0; j <= segs; j++) {
-      const t = j / segs;
+      const t = Math.sin(Math.PI * j / segs);
       const rCurve = rStart * (0.68 + 0.32 * Math.exp(-t * 2.4)) + Math.sin(t * 4.5 + seed * 6.28) * 0.055 * t;
-      const twistAng = ang + Math.sin(t * 2.6 + seed * 6.28) * 0.16 * t;
+      const twistAng = ang + 1.6 * j / segs + Math.sin(t * 2.6 + seed * 6.28) * 0.16 * t;
       const lobeSplit = twinLobed ? Math.sign(Math.cos(ang)) * 0.18 * (1.0 - t * 0.4) : 0.0;
       pts.push(new THREE.Vector3(Math.cos(twistAng) * rCurve + lobeSplit, yStart - t * len, Math.sin(twistAng) * rCurve));
       rads.push(Math.max(0.004, thick * Math.pow(1.0 - t * 0.85, 1.1)));
     }
-    b.addTube(pts, rads, 4, (t) => [1.0, t, seed]);
+    b.addTube(pts, rads, 4, (t) => [1.0, Math.sin(Math.PI * t), seed]);
   }
 
   return b.build(2.15);
@@ -855,245 +842,6 @@ function createCreatureMistGeometry(yTop, yBottom, rTop, rBottom) {
 }
 
 // ============================================================================
-// 3. SKY-MANTA & VOID-JELLY GEOMETRIES
-// ============================================================================
-
-function createMantaGeometry() {
-  const b = new MeshBuilder('aSwimData', 2);
-  const uSegs = 36;
-  const vSegs = 20;
-
-  const evalWingPos = (uNorm, vNorm, isTop) => {
-    const s = Math.abs(uNorm);
-    const x = uNorm * 1.55;
-    const horn = Math.exp(-Math.pow((s - 0.14) / 0.055, 2.0)) * 0.34;
-    const wingLead = -0.82 - horn + Math.pow(s, 1.28) * 1.24;
-    const pelvic = Math.exp(-Math.pow((s - 0.16) / 0.085, 2.0)) * 0.16;
-    const wingTrail = 0.64 + pelvic - Math.sin(s * Math.PI * 0.72) * 0.26 + Math.pow(s, 1.65) * 0.24;
-    const z = wingLead + (wingTrail - wingLead) * vNorm;
-
-    const chordEnv = Math.sin(vNorm * Math.PI);
-    const bodyCore = Math.exp(-s * s * 14.0) * 0.165;
-    const wingAirfoil = Math.pow(1.0 - s * 0.94, 1.45) * 0.052;
-    const dorsalRidge = Math.exp(-s * s * 65.0) * 0.035 * Math.sin(vNorm * Math.PI);
-    const halfThick = (bodyCore + wingAirfoil) * Math.pow(chordEnv, 0.72) + (isTop ? dorsalRidge : 0.0);
-
-    const camber = Math.sin(s * Math.PI) * 0.065 * (1.0 - vNorm * 0.5) - s * s * 0.04;
-    const y = camber + (isTop ? halfThick : -halfThick * 0.65);
-
-    const flexWeight = clamp(s, 0.0, 1.0);
-    const edgeGlow = clamp(
-      smoothstep(0.62, 1.0, s) * 0.95 +
-        (1.0 - smoothstep(0.0, 0.18, vNorm)) * 0.7 +
-        smoothstep(0.84, 1.0, vNorm) * 0.75 +
-        horn * 1.4,
-      0.0,
-      1.0
-    );
-    return { x, y, z, flexWeight, edgeGlow };
-  };
-
-  for (let side = 0; side < 2; side++) {
-    const isTop = side === 0;
-    const baseV = b.vertexCount;
-    for (let j = 0; j <= vSegs; j++) {
-      const vNorm = j / vSegs;
-      for (let i = 0; i <= uSegs; i++) {
-        const uNorm = (i / uSegs) * 2.0 - 1.0;
-        const p = evalWingPos(uNorm, vNorm, isTop);
-        b.addVertex(p.x, p.y, p.z, Math.abs(uNorm) * 0.92 + 0.04, vNorm * 0.92 + 0.04, p.flexWeight, p.edgeGlow);
-      }
-    }
-    const stride = uSegs + 1;
-    for (let j = 0; j < vSegs; j++) {
-      for (let i = 0; i < uSegs; i++) {
-        const a = baseV + j * stride + i;
-        if (isTop) {
-          b.addTri(a, a + stride, a + 1);
-          b.addTri(a + 1, a + stride, a + stride + 1);
-        } else {
-          b.addTri(a, a + 1, a + stride);
-          b.addTri(a + 1, a + stride + 1, a + stride);
-        }
-      }
-    }
-  }
-
-  const tailPts = [];
-  const tailRads = [];
-  for (let j = 0; j <= 14; j++) {
-    const t = j / 14;
-    tailPts.push(new THREE.Vector3(0, -0.015 * t, 0.56 + t * 2.15));
-    tailRads.push(Math.max(0.004, 0.046 * Math.pow(1.0 - t * 0.92, 1.35)));
-  }
-  b.addTube(tailPts, tailRads, 4, (t) => [t, 0.45 + 0.55 * t]);
-
-  return b.build(2.2);
-}
-
-function createVoidJellyGeometry() {
-  const b = new MeshBuilder('aSwimData', 2);
-  const radialSegs = 48;
-  const bellProfile = [
-    [0.002, -0.78], [0.18, -0.75], [0.38, -0.66], [0.56, -0.51],
-    [0.69, -0.32], [0.76, -0.11], [0.79, 0.09], [0.77, 0.24],
-    [0.64, 0.28], [0.42, 0.14], [0.18, -0.08],
-  ];
-
-  const bellBase = b.vertexCount;
-  for (let j = 0; j < bellProfile.length; j++) {
-    const [baseR, baseZ] = bellProfile[j];
-    const v = j / (bellProfile.length - 1);
-    const marginWeight = smoothstep(0.38, 0.78, v) * (1.0 - smoothstep(0.82, 1.0, v));
-
-    for (let i = 0; i <= radialSegs; i++) {
-      const u = i / radialSegs;
-      const theta = u * TWO_PI;
-      const scallop = 0.075 * Math.cos(theta * 12.0) * (0.25 + 0.75 * marginWeight);
-      const r = baseR * (1.0 + scallop);
-      const z = baseZ + 0.055 * Math.cos(theta * 12.0) * marginWeight;
-      b.addVertex(r * Math.cos(theta), r * Math.sin(theta), z, u * 2.0, v, 0.0, clamp(marginWeight * 0.95 + (1.0 - v) * 0.25, 0.0, 1.0));
-    }
-  }
-
-  const stride = radialSegs + 1;
-  for (let j = 0; j < bellProfile.length - 1; j++) {
-    for (let i = 0; i < radialSegs; i++) {
-      const a = bellBase + j * stride + i;
-      b.addQuad(a, a + stride, a + 1, a + stride + 1);
-    }
-  }
-
-  const rng = mulberry32(3177);
-  for (let k = 0; k < 8; k++) {
-    const ang = (k / 8) * TWO_PI + (rng() - 0.5) * 0.22;
-    const isInner = k % 2 === 0;
-    const r0 = isInner ? 0.16 : 0.44;
-    const len = isInner ? 2.45 + rng() * 0.45 : 1.95 + rng() * 0.55;
-    const baseThick = isInner ? 0.036 : 0.022;
-    const pts = [];
-    const rads = [];
-    for (let j = 0; j <= 16; j++) {
-      const t = j / 16;
-      const swirl = ang + Math.sin(t * 4.2 + k) * 0.24 * t;
-      const r = r0 * (1.0 - t * 0.48) + Math.cos(t * 5.0 + k) * 0.05 * t;
-      pts.push(new THREE.Vector3(Math.cos(swirl) * r, Math.sin(swirl) * r, 0.05 + t * len));
-      rads.push(Math.max(0.004, baseThick * (1.0 - t * 0.86)));
-    }
-    b.addTube(pts, rads, 4, (t) => [t, 0.4 + 0.6 * t]);
-  }
-
-  return b.build(2.1);
-}
-
-// ============================================================================
-// 4. ABYSSAL SIPHONOPHORE VEIL-WHALE GEOMETRY
-// ============================================================================
-
-function createSiphonophoreGeometry() {
-  const b = new MeshBuilder('aSpineData', 3);
-
-  const headRadial = 20;
-  const headProf = [
-    [0.001, -0.505], [0.018, -0.492], [0.034, -0.468],
-    [0.039, -0.440], [0.030, -0.415], [0.015, -0.398],
-  ];
-  const headBase = b.vertexCount;
-  for (let j = 0; j < headProf.length; j++) {
-    const [baseR, z] = headProf[j];
-    const spineT = z + 0.5;
-    for (let i = 0; i <= headRadial; i++) {
-      const u = i / headRadial;
-      const theta = u * TWO_PI;
-      const ridge = 1.0 + 0.14 * Math.cos(theta * 8.0) * Math.sin((j / (headProf.length - 1)) * Math.PI);
-      const r = baseR * ridge;
-      b.addVertex(r * Math.cos(theta), r * Math.sin(theta) * 0.78, z, u, spineT, clamp(spineT, 0, 1), 0.55, 0.35);
-    }
-  }
-  const hStride = headRadial + 1;
-  for (let j = 0; j < headProf.length - 1; j++) {
-    for (let i = 0; i < headRadial; i++) {
-      const a = headBase + j * hStride + i;
-      b.addQuad(a, a + hStride, a + 1, a + hStride + 1);
-    }
-  }
-
-  const lenSegs = 84;
-  const crossCols = 8;
-  const ribbonBase = b.vertexCount;
-  for (let j = 0; j <= lenSegs; j++) {
-    const t = j / lenSegs;
-    const z = -0.42 + t * 0.92;
-    const spineT = clamp(z + 0.5, 0.0, 1.0);
-    const widthEnv = Math.sin(Math.pow(t, 0.65) * Math.PI) * 0.095 + 0.008 * (1.0 - t);
-    const halfW = widthEnv * (1.0 + 0.16 * Math.sin(t * 42.0));
-
-    for (let i = 0; i <= crossCols; i++) {
-      const uNorm = (i / crossCols) * 2.0 - 1.0;
-      const absU = Math.abs(uNorm);
-      const x = uNorm * halfW;
-      const y = (1.0 - absU * absU) * 0.015 * (1.0 - t * 0.5) + Math.sin(t * 36.0 + absU * 2.2) * 0.005 * absU;
-      b.addVertex(x, y, z, i / crossCols, t, spineT, smoothstep(0.25, 1.0, absU), 0.0);
-    }
-  }
-  const rStride = crossCols + 1;
-  for (let j = 0; j < lenSegs; j++) {
-    for (let i = 0; i < crossCols; i++) {
-      const a = ribbonBase + j * rStride + i;
-      b.addTri(a, a + rStride, a + 1);
-      b.addTri(a + 1, a + rStride, a + rStride + 1);
-    }
-  }
-
-  const veilRows = 4;
-  const veilBase = b.vertexCount;
-  for (let j = 0; j <= lenSegs; j++) {
-    const t = j / lenSegs;
-    const z = -0.40 + t * 0.84;
-    const spineT = clamp(z + 0.5, 0.0, 1.0);
-    const depth = Math.sin(Math.pow(t, 0.7) * Math.PI) * 0.068 * (0.78 + 0.22 * Math.sin(t * 58.0));
-
-    for (let r = 0; r <= veilRows; r++) {
-      const vt = r / veilRows;
-      const x = Math.sin(t * 28.0 + vt * 1.8) * 0.009 * vt;
-      b.addVertex(x, -vt * depth, z, vt, t, spineT, smoothstep(0.15, 1.0, vt) * 0.9, 0.0);
-    }
-  }
-  const vStride = veilRows + 1;
-  for (let j = 0; j < lenSegs; j++) {
-    for (let r = 0; r < veilRows; r++) {
-      const a = veilBase + j * vStride + r;
-      b.addQuad(a, a + 1, a + vStride, a + vStride + 1);
-    }
-  }
-
-  const nodeCount = 26;
-  for (let n = 0; n < nodeCount; n++) {
-    const nt = (n + 0.5) / nodeCount;
-    const zCenter = -0.40 + nt * 0.82;
-    const spineT = clamp(zCenter + 0.5, 0.0, 1.0);
-    const nodeScale = (0.0082 * (1.0 - nt * 0.52) + 0.0028) * (n % 3 === 0 ? 1.35 : 0.85);
-    const yCenter = 0.016 * (1.0 - nt * 0.5);
-
-    const topIdx = b.addVertex(0, yCenter + nodeScale * 1.15, zCenter, 0.5, nt, spineT, 0.2, 1.0);
-    const botIdx = b.addVertex(0, yCenter - nodeScale * 0.85, zCenter, 0.5, nt, spineT, 0.2, 1.0);
-    const eqBase = b.vertexCount;
-    for (let k = 0; k < 6; k++) {
-      const ang = (k / 6) * TWO_PI;
-      b.addVertex(Math.cos(ang) * nodeScale * 0.95, yCenter, zCenter + Math.sin(ang) * nodeScale * 1.35, k / 6, nt, spineT, 0.2, 1.0);
-    }
-    for (let k = 0; k < 6; k++) {
-      const c0 = eqBase + k;
-      const c1 = eqBase + ((k + 1) % 6);
-      b.addTri(topIdx, c1, c0);
-      b.addTri(botIdx, c0, c1);
-    }
-  }
-
-  return b.build(2.2);
-}
-
-// ============================================================================
 // 5. NEW V3 ALIEN ARCHETYPE: AETHERIC RADIOLARIAN (Hollow Crystal Geodesic Cage + Gyro-Core)
 // ============================================================================
 
@@ -1180,27 +928,20 @@ function createRadiolarianShellGeometry() {
     b.addTube(pts, rads, 5, (t) => [0.0, 0.35 + 0.65 * t, 0.0]);
   }
 
-  // C. 10 Delicate Refractive Hanging Filaments descending from the lower lattice hemisphere
-  const rng = mulberry32(3091);
-  for (let k = 0; k < 10; k++) {
-    const ang = (k / 10) * TWO_PI + (rng() - 0.5) * 0.3;
-    const r0 = 0.25 + rng() * 0.42;
-    const y0 = -Math.sqrt(Math.max(0.1, 0.90 - r0 * r0));
-    const len = 1.45 + rng() * 1.15;
+  // Three intersecting crystal orbits around the shell. Each path
+  // dips through the lattice twice, carrying light around its perimeter.
+  for (let k = 0; k < 3; k++) {
     const pts = [];
     const rads = [];
-    for (let s = 0; s <= 14; s++) {
-      const t = s / 14;
-      pts.push(
-        new THREE.Vector3(
-          Math.cos(ang + t * 0.4) * r0 * (1.0 - t * 0.35),
-          y0 - t * len,
-          Math.sin(ang + t * 0.4) * r0 * (1.0 - t * 0.35)
-        )
-      );
-      rads.push(Math.max(0.0025, 0.011 * (1.0 - t * 0.85)));
+    const axis = new THREE.Vector3(Math.cos(k * TWO_PI / 3), 0, Math.sin(k * TWO_PI / 3));
+    for (let i = 0; i <= 64; i++) {
+      const phi = TWO_PI * i / 64;
+      const r = 1.17 + 0.25 * Math.cos(phi * 2 + k);
+      const point = new THREE.Vector3(r * Math.cos(phi), 0.09 * Math.cos(5 * phi), r * Math.sin(phi));
+      pts.push(point.applyAxisAngle(axis, 0.98));
+      rads.push(0.011 + 0.021 * Math.pow(0.5 + 0.5 * Math.cos(7 * phi), 8));
     }
-    b.addTube(pts, rads, 4, (t) => [2.0, 0.5 + 0.5 * (1.0 - t), t]);
+    b.addTube(pts, rads, 4, t => [2.0, 0.7, t]);
   }
 
   return b.build(2.2);
@@ -1275,144 +1016,6 @@ function createRadiolarianCoreGeometry() {
 }
 
 // ============================================================================
-// 6. NEW V3 ALIEN ARCHETYPE: CYCLONE LEVIATHAN KITE (Swept Triple-Finned Ember-Sail)
-// ============================================================================
-
-function createCycloneKiteGeometry() {
-  const b = new MeshBuilder('aAlienData', 3); // x: spanFrac, y: sailMask, z: ribbonT
-
-  // A. Swept Primary Living Airfoil Wings + Split Hammerhead Crest (facing -Z, span +/-1.12)
-  const uSegs = 40;
-  const vSegs = 16;
-
-  const evalKiteWing = (uNorm, vNorm, isTop) => {
-    const s = Math.abs(uNorm);
-    const x = uNorm * 1.12;
-
-    // Dramatic swept scythe-delta leading edge + split hammerhead cranial foil near nose!
-    const hammer = Math.exp(-Math.pow((s - 0.14) / 0.08, 2.0)) * 0.24;
-    const zLead = -0.42 - hammer + Math.pow(s, 1.15) * 0.56 - Math.sin(s * Math.PI) * 0.12;
-    // Deeply scalloped concave trailing ember-sail margin
-    const zTrail = 0.22 - Math.sin(s * Math.PI * 0.85) * 0.18 + Math.pow(s, 1.45) * 0.22;
-    const z = zLead + (zTrail - zLead) * vNorm;
-
-    // Armored spine core + prominent raised skeletal radial wing spars across the sail!
-    const chord = Math.sin(vNorm * Math.PI);
-    const spineCore = Math.exp(-s * s * 48.0) * 0.082;
-    const leadSpar = Math.exp(-vNorm * vNorm * 38.0) * 0.032 * (1.0 - s * 0.65);
-    const radialRib = Math.pow(Math.max(0, Math.cos(s * Math.PI * 7.0)), 6.0) * 0.018 * (1.0 - vNorm * 0.4);
-    const halfThick = (spineCore + leadSpar + radialRib + 0.008 * (1.0 - s * 0.7)) * Math.pow(chord, 0.65);
-
-    // Sleek gull-wing anhedral-dihedral sweep
-    const arch = Math.sin(s * Math.PI) * 0.065 - s * s * 0.055;
-    const y = arch + (isTop ? halfThick : -halfThick * 0.58);
-
-    // Armored spars have sailMask ~0; taut glowing translucent ember webbing has sailMask ~1!
-    const isSpar = clamp((spineCore * 14.0) + (leadSpar * 26.0) + (radialRib * 38.0), 0.0, 1.0);
-    const sailMask = 1.0 - isSpar;
-    return { x, y, z, span: s, sailMask };
-  };
-
-  for (let side = 0; side < 2; side++) {
-    const isTop = side === 0;
-    const baseV = b.vertexCount;
-    for (let j = 0; j <= vSegs; j++) {
-      const v = j / vSegs;
-      for (let i = 0; i <= uSegs; i++) {
-        const uNorm = (i / uSegs) * 2.0 - 1.0;
-        const p = evalKiteWing(uNorm, v, isTop);
-        b.addVertex(p.x, p.y, p.z, Math.abs(uNorm), v, p.span, p.sailMask, 0.0);
-      }
-    }
-    const stride = uSegs + 1;
-    for (let j = 0; j < vSegs; j++) {
-      for (let i = 0; i < uSegs; i++) {
-        const a = baseV + j * stride + i;
-        if (isTop) {
-          b.addTri(a, a + stride, a + 1);
-          b.addTri(a + 1, a + stride, a + stride + 1);
-        } else {
-          b.addTri(a, a + 1, a + stride);
-          b.addTri(a + 1, a + stride + 1, a + stride);
-        }
-      }
-    }
-  }
-
-  // B. Twin Swept Aft Ventral Stabilizer Fins (completing the unmistakable triple-finned silhouette!)
-  for (let side = -1; side <= 1; side += 2) {
-    const baseV = b.vertexCount;
-    const cols = 8;
-    const rows = 6;
-    for (let j = 0; j <= rows; j++) {
-      const vt = j / rows;
-      for (let i = 0; i <= cols; i++) {
-        const st = i / cols;
-        const x = side * (0.04 + st * 0.44);
-        const zL = 0.14 + st * 0.24;
-        const zT = 0.36 + st * 0.16;
-        const z = zL + (zT - zL) * vt;
-        const y = -0.02 - st * 0.14;
-        b.addVertex(x, y, z, st, vt, st * 0.5, 0.85 * (1.0 - Math.exp(-vt * 12.0)), 0.0);
-      }
-    }
-    const stride = cols + 1;
-    for (let j = 0; j < rows; j++) {
-      for (let i = 0; i < cols; i++) {
-        const a = baseV + j * stride + i;
-        b.addQuad(a, a + 1, a + stride, a + stride + 1);
-      }
-    }
-  }
-
-  // C. Tall Swept Dorsal Vertical Keel Sail along the armored spine
-  const keelBase = b.vertexCount;
-  const kCols = 14;
-  const kRows = 4;
-  for (let j = 0; j <= kRows; j++) {
-    const ht = j / kRows;
-    for (let i = 0; i <= kCols; i++) {
-      const lt = i / kCols;
-      const z = -0.34 + lt * 0.82;
-      const maxH = Math.sin(Math.pow(lt, 0.72) * Math.PI) * 0.22;
-      b.addVertex(0, 0.03 + ht * maxH, z + ht * 0.14, lt, ht, 0.15, 0.25 + 0.75 * ht, 0.0);
-    }
-  }
-  const kStride = kCols + 1;
-  for (let j = 0; j < kRows; j++) {
-    for (let i = 0; i < kCols; i++) {
-      const a = keelBase + j * kStride + i;
-      b.addQuad(a, a + 1, a + kStride, a + kStride + 1);
-    }
-  }
-
-  // D. Twin Long Trailing Wingtip Wind-Wake Ribbon Streamers + Central Tail Streamer
-  const ribbonAnchors = [
-    { x: -1.08, y: -0.04, z: 0.22, len: 0.92, w: 0.032 },
-    { x: 1.08, y: -0.04, z: 0.22, len: 0.92, w: 0.032 },
-    { x: 0.0, y: -0.01, z: 0.36, len: 0.88, w: 0.024 },
-  ];
-  for (let r = 0; r < ribbonAnchors.length; r++) {
-    const ra = ribbonAnchors[r];
-    const rBase = b.vertexCount;
-    const segs = 16;
-    for (let j = 0; j <= segs; j++) {
-      const t = j / segs;
-      const hw = ra.w * (1.0 - t * 0.88);
-      const z = ra.z + t * ra.len;
-      b.addVertex(ra.x - hw, ra.y, z, 0, t, Math.abs(ra.x), 0.9, t);
-      b.addVertex(ra.x + hw, ra.y, z, 1, t, Math.abs(ra.x), 0.9, t);
-    }
-    for (let j = 0; j < segs; j++) {
-      const a = rBase + j * 2;
-      b.addQuad(a, a + 1, a + 2, a + 3);
-    }
-  }
-
-  return b.build(2.2);
-}
-
-// ============================================================================
 // 7. NEW V3 ALIEN ARCHETYPE: SOLAR CROWN-ANEMONE (Hollow Undulating Torus Halo-Crown)
 // ============================================================================
 
@@ -1473,25 +1076,23 @@ function createCrownAnemoneGeometry() {
     b.addTube(pts, rads, 4, (t) => [0.35 + 0.65 * t, 0.0, u]);
   }
 
-  // C. 20 Long Swaying Anchor Curtain Filaments descending from the outer torus belly!
-  const rng = mulberry32(7213);
-  const curtainCount = 20;
-  for (let k = 0; k < curtainCount; k++) {
-    const u = k / curtainCount;
-    const phi = u * TWO_PI + (rng() - 0.5) * 0.14;
-    const r0 = majorR + (rng() - 0.5) * 0.08;
-    const y0 = 0.045 * Math.sin(phi * 4.0) - 0.09;
-    const len = 1.15 + rng() * 0.85;
+  // Bridges arch over and under the torus, rejoining it two sectors ahead.
+  // The second vertex channel is zero at both roots, one at the apex.
+  const sectors = 7;
+  for (let k = 0; k < sectors; k++) {
+    const direction = k % 2 ? -1 : 1;
     const pts = [];
     const rads = [];
-    for (let s = 0; s <= 14; s++) {
-      const t = s / 14;
-      const driftAng = phi + Math.sin(t * 3.2 + k) * 0.12 * t;
-      const r = r0 * (1.0 - t * 0.14) + Math.cos(t * 4.0 + k) * 0.04 * t;
-      pts.push(new THREE.Vector3(Math.cos(driftAng) * r, y0 - t * len, Math.sin(driftAng) * r));
-      rads.push(Math.max(0.003, 0.015 * (1.0 - t * 0.86)));
+    for (let i = 0; i <= 40; i++) {
+      const t = i / 40;
+      const arch = Math.sin(t * Math.PI);
+      const phi = TWO_PI * (k + 2 * t) / sectors;
+      const r = majorR + arch * (0.26 + 0.14 * Math.sin(2 * TWO_PI * t + k));
+      const y = 0.045 * Math.sin(phi * 4) + direction * arch * (0.58 + 0.18 * Math.cos(k * 3 + t * 4));
+      pts.push(new THREE.Vector3(r * Math.cos(phi), y, r * Math.sin(phi)));
+      rads.push(0.011 + 0.026 * (1 - arch) + 0.019 * Math.pow(arch, 40));
     }
-    b.addTube(pts, rads, 4, (t) => [0.15 * (1.0 - t), t, u]);
+    b.addTube(pts, rads, 5, t => [0, Math.sin(t * Math.PI), (k + 2 * t) / sectors]);
   }
 
   return b.build(2.15);
@@ -1578,22 +1179,22 @@ export class JovianEcosystem {
 
     // Build all shared sculptural procedural geometries once
     this.geometries = {
-      floaterClassic: createFloaterDomeGeometry('classic'),
-      floaterSpire: createFloaterDomeGeometry('spire'),
-      floaterBellows: createFloaterDomeGeometry('bellows'),
+      floaterClassic: twistChambers(createFloaterDomeGeometry('classic'), 5),
+      floaterSpire: twistChambers(createFloaterDomeGeometry('spire'), 7),
+      floaterBellows: twistChambers(createFloaterDomeGeometry('bellows'), 9),
       floaterTendrils: createFloaterTendrilGeometry(),
       floaterMist: createCreatureMistGeometry(-0.62, -3.15, 0.44, 0.62),
-      medusaClassic: createMedusaGeometry(false),
-      medusaTwinLobe: createMedusaGeometry(true),
-      medusaArcsClassic: createMedusaArcGeometry(false),
-      medusaArcsTwinLobe: createMedusaArcGeometry(true),
+      medusaClassic: twistChambers(createMedusaGeometry(false), 7, true),
+      medusaTwinLobe: twistChambers(createMedusaGeometry(true), 5, true),
+      medusaArcsClassic: twistChambers(createMedusaArcGeometry(false), 7, true),
+      medusaArcsTwinLobe: twistChambers(createMedusaArcGeometry(true), 5, true),
       medusaMist: createCreatureMistGeometry(-0.75, -3.45, 0.56, 0.72),
-      manta: createMantaGeometry(),
-      voidJelly: createVoidJellyGeometry(),
-      siphonophore: createSiphonophoreGeometry(),
+      manta: windSpiral('aSwimData', 2, 3, 1.05, 2.1, 0.84),
+      voidJelly: gasCells('aSwimData', 2, 2, 5, 0.64, 1.32),
+      siphonophore: gasCells('aSpineData', 3, 11, 7, 0.068, 1.0, 44),
       radiolarianShell: createRadiolarianShellGeometry(),
       radiolarianCore: createRadiolarianCoreGeometry(),
-      cycloneKite: createCycloneKiteGeometry(),
+      cycloneKite: windSpiral('aAlienData', 3, 5, 0.84, 1.8, 1.5, 80),
       crownAnemone: createCrownAnemoneGeometry(),
     };
 
@@ -1616,7 +1217,7 @@ export class JovianEcosystem {
     this._nearestPos = new THREE.Vector3();
     this._showcasePos = new THREE.Vector3();
     this._fallbackWeights = new Float32Array(11);
-    this._lastSonarWhaleTime = -10;
+    this._lastSonarSignalTime = -10;
     this._lastSonarActive = false;
 
     this._spawnFloaters();
@@ -1724,10 +1325,7 @@ export class JovianEcosystem {
         members: [
           { off: [-115, -6, 115], scale: 52, variant: 0.18, style: 'classic' }, // Left-third hero Matriarch (~390m)
           { off: [42, -36, -65], scale: 40, variant: 0.52, style: 'spire' },    // Deep lower-center Cathedral Spire (~524m)
-          { off: [-145, -52, 200], scale: 16.5, variant: 0.36, style: 'classic' }, // Lower-left foreground juvenile (~344m)
           { off: [-155, 66, -210], scale: 74, variant: 0.08, style: 'bellows' }, // Distant colossal cloud-cliff Elder (~705m)
-          { off: [310, -48, -110], scale: 34, variant: 0.82, style: 'spire' },  // Far lower-right canyon spire (~615m)
-          { off: [-210, -22, 25], scale: 46, variant: 0.62, style: 'bellows' }, // Armored Cyclone bellows (~517m)
         ],
       },
       {
@@ -1953,39 +1551,39 @@ export class JovianEcosystem {
   }
 
   // --------------------------------------------------------------------------
-  // SPAWN 3: BIOLUMINESCENT SKY-MANTAS & VOID-JELLIES (Banking Flocks!)
+  // SPAWN 3: BIOLUMINESCENT VORTEX SEEDS & VOID-JELLIES (Banking Flocks!)
   // --------------------------------------------------------------------------
   _spawnHunters() {
     const rng = mulberry32(2049);
 
     const flockConfigs = [
-      // Hero opening Sky-Manta flock gliding along lower-right mid-canyon (leaving upper sky/cliffs wide open!)
+      // Hero opening Vortex Seed flock gliding along lower-right mid-canyon (leaving upper sky/cliffs wide open!)
       {
-        anchor: new THREE.Vector3(122, -46, -295),
+        anchor: new THREE.Vector3(87, -117, -374),
         orbitRx: 54, orbitRy: 16, orbitRz: 44, orbitSpeed: 0.075,
         drift: new THREE.Vector3(-0.58, 0.10, -0.72),
-        count: 7, jellyRatio: 0.0, scaleMin: 4.8, scaleMax: 8.0, startAngle: 0.45,
+        count: 3, jellyRatio: 0.0, scaleMin: 4.8, scaleMax: 8.0, startAngle: 0.45,
       },
-      // Forward-mid Void-Jelly drift (serene slow pulsing in Aurora, Amber Abyss, Supercell, Phosphine)
+      // Forward-mid Flux-Celly drift (serene slow pulsing in Aurora, Amber Abyss, Supercell, Phosphine)
       {
-        anchor: new THREE.Vector3(145, 16, -340),
+        anchor: new THREE.Vector3(275, 95, -410),
         orbitRx: 58, orbitRy: 24, orbitRz: 52, orbitSpeed: 0.052,
         drift: new THREE.Vector3(0.72, 0.30, -0.48),
-        count: 7, jellyRatio: 1.0, scaleMin: 7.0, scaleMax: 12.5, startAngle: 1.6,
+        count: 3, jellyRatio: 1.0, scaleMin: 7.0, scaleMax: 12.5, startAngle: 1.6,
       },
-      // Deep canyon Sky-Manta squadron
+      // Deep canyon Vortex Seed squadron
       {
         anchor: new THREE.Vector3(-230, -250, 210),
         orbitRx: 96, orbitRy: 26, orbitRz: 84, orbitSpeed: 0.088,
         drift: new THREE.Vector3(1.35, -0.18, -1.15),
-        count: 8, jellyRatio: 0.0, scaleMin: 8.0, scaleMax: 14.5, startAngle: 3.4,
+        count: 4, jellyRatio: 0.0, scaleMin: 8.0, scaleMax: 14.5, startAngle: 3.4,
       },
-      // Upper Void-Jelly & Manta drift
+      // Upper Flux-Celly & Manta drift
       {
         anchor: new THREE.Vector3(-160, 320, -210),
         orbitRx: 76, orbitRy: 30, orbitRz: 70, orbitSpeed: 0.062,
         drift: new THREE.Vector3(-1.05, 0.26, -0.76),
-        count: 8, jellyRatio: 0.65, scaleMin: 8.0, scaleMax: 14.5, startAngle: 5.1,
+        count: 4, jellyRatio: 0.65, scaleMin: 8.0, scaleMax: 14.5, startAngle: 5.1,
       },
     ];
 
@@ -2109,7 +1707,7 @@ export class JovianEcosystem {
   }
 
   // --------------------------------------------------------------------------
-  // SPAWN 4: SOLITARY ABYSSAL SIPHONOPHORE VEIL-WHALES (4 vast lone 230m–295m colonies!)
+  // SPAWN 4: SOLITARY ABYSSAL SIPHONOPHORE PRESSURE COLONIES (4 vast lone 230m–295m colonies!)
   // --------------------------------------------------------------------------
   _spawnSiphonophores() {
     const rng = mulberry32(6061);
@@ -2238,7 +1836,7 @@ export class JovianEcosystem {
   _spawnCycloneKites() {
     const rng = mulberry32(5119);
     const formationConfigs = [
-      // Monumental 120m soaring wings sweeping majestically across wide canyon cliffs (~0.46x speed)
+      // Monumental 120m spirals sweeping majestically across wide canyon cliffs (~0.46x speed)
       {
         anchor: new THREE.Vector3(85, 18, -425),
         orbitRx: 195, orbitRy: 44, orbitRz: 155, orbitSpeed: 0.078,
@@ -2448,9 +2046,9 @@ export class JovianEcosystem {
 
   // --------------------------------------------------------------------------
   // FRAME UPDATE
-  // Returns { nearbyBioCount, nearestCreaturePos, sonarTriggeredWhale }
+  // Returns { nearbyBioCount, nearestCreaturePos, sonarResponse }
   // --------------------------------------------------------------------------
-  update(dt, elapsed, cameraPos, biome, sonar, stormIntensity, biolumMult, activeBolts) {
+  update(dt, elapsed, cameraPos, biome, sonar, stormIntensity, biolumMult, activeBolts, weather = null) {
     const safeDt = Math.min(Math.max(dt || 0.016, 0.0001), 0.1);
     const t = elapsed || 0;
     const camX = cameraPos ? cameraPos.x : 0;
@@ -2483,8 +2081,8 @@ export class JovianEcosystem {
       if (biome.auroraColorB) su.uAuroraColorB.value.copy(biome.auroraColorB);
       su.uAuroraStrength.value = typeof biome.auroraStrength === 'number' ? biome.auroraStrength : 0.0;
       su.uIridescence.value = typeof biome.iridescence === 'number' ? biome.iridescence : 0.0;
-      su.uDiamondRain.value = typeof biome.diamondRain === 'number' ? biome.diamondRain : 0.0;
-      su.uRainDensity.value = typeof biome.rainDensity === 'number' ? biome.rainDensity : 0.0;
+      su.uDiamondRain.value = weather?.diamond ?? biome.diamondRain ?? 0;
+      su.uRainDensity.value = weather?.density ?? biome.rainDensity ?? 0;
       su.uSpriteStorm.value = typeof biome.spriteStorm === 'number' ? biome.spriteStorm : 0.0;
       su.uWispCurl.value = typeof biome.wispCurl === 'number' ? biome.wispCurl : 0.5;
       su.uFogBankDensity.value = typeof biome.fogBankDensity === 'number' ? biome.fogBankDensity : 0.85;
@@ -2520,7 +2118,7 @@ export class JovianEcosystem {
     let nearbyBioCount = 0;
     let nearestDistSq = Infinity;
     let hasNearest = false;
-    let sonarTriggeredWhale = false;
+    let sonarResponse = false;
 
     const decayCall = Math.exp(-safeDt * 0.42);
     const decaySonar = Math.exp(-safeDt * 0.36);
@@ -2586,11 +2184,11 @@ export class JovianEcosystem {
         const dSonar = f.worldPos.distanceTo(sonarOrigin);
         if (Math.abs(dSonar - sonarRadius) < f.baseScale * 1.1 + 52) {
           f.sonarExcite = Math.max(f.sonarExcite, Math.min(1.0, sonarStrength * 1.25));
-          if (f.sonarHitId === 0 && t - this._lastSonarWhaleTime > 2.4 && f.baseScale >= 30) {
+          if (f.sonarHitId === 0 && t - this._lastSonarSignalTime > 2.4 && f.baseScale >= 30) {
             f.sonarHitId = 1;
             f.callPulse = 1.0;
-            this._lastSonarWhaleTime = t;
-            sonarTriggeredWhale = true;
+            this._lastSonarSignalTime = t;
+            sonarResponse = true;
           }
         }
       }
@@ -2643,20 +2241,20 @@ export class JovianEcosystem {
         const dSonar = m.worldPos.distanceTo(sonarOrigin);
         if (Math.abs(dSonar - sonarRadius) < m.baseScale * 1.25 + 56) {
           m.sonarExcite = Math.max(m.sonarExcite, Math.min(1.0, sonarStrength * 1.35));
-          if (m.sonarHitId === 0 && t - this._lastSonarWhaleTime > 2.4) {
+          if (m.sonarHitId === 0 && t - this._lastSonarSignalTime > 2.4) {
             m.sonarHitId = 1;
             m.callPulse = 1.0;
-            this._lastSonarWhaleTime = t;
-            sonarTriggeredWhale = true;
+            this._lastSonarSignalTime = t;
+            sonarResponse = true;
           }
         }
       }
 
       m.group.position.copy(m.worldPos);
       m.group.rotation.set(
-        Math.sin(t * 0.045 + m.phase) * 0.048,
-        m.yawBase + t * 0.0055,
-        Math.cos(t * 0.040 + m.phase) * 0.048
+        0.38 + Math.sin(t * 0.09 + m.phase) * 0.24,
+        m.yawBase + t * 0.043,
+        1.18 + Math.cos(t * 0.07 + m.phase) * 0.38
       );
       m.group.scale.setScalar(m.baseScale * (0.35 + 0.65 * smoothstep(0.0, 0.72, totalFade)));
 
@@ -2671,7 +2269,7 @@ export class JovianEcosystem {
       if (presence > 0.25) recordVisible(m.worldPos, rx, ry, rz);
     }
 
-    // 4. Update Bioluminescent Sky-Mantas & Void-Jellies + Laminar Spore Wake Trails
+    // 4. Update Bioluminescent Vortex Seeds & Flux Cells + Laminar Spore Wake Trails
     for (let f = 0; f < this.hunterFlocks.length; f++) {
       const flock = this.hunterFlocks[f];
       flock.anchor.addScaledVector(flock.drift, safeDt);
@@ -2756,7 +2354,7 @@ export class JovianEcosystem {
       trails.metaAttr.needsUpdate = true;
     }
 
-    // 5. Update Solitary Abyssal Siphonophore Veil-Whales
+    // 5. Update Solitary Abyssal Pressure Colonies
     for (let i = 0; i < this.siphonophores.length; i++) {
       const sw = this.siphonophores[i];
       const yaw = sw.heading + Math.sin(t * 0.014 + sw.phase) * 0.26;
@@ -2832,11 +2430,11 @@ export class JovianEcosystem {
         const dSonar = r.worldPos.distanceTo(sonarOrigin);
         if (Math.abs(dSonar - sonarRadius) < r.baseScale * 1.4 + 55) {
           r.sonarExcite = Math.max(r.sonarExcite, Math.min(1.0, sonarStrength * 1.45));
-          if (r.sonarHitId === 0 && t - this._lastSonarWhaleTime > 2.4 && r.baseScale >= 40) {
+          if (r.sonarHitId === 0 && t - this._lastSonarSignalTime > 2.4 && r.baseScale >= 40) {
             r.sonarHitId = 1;
             r.callPulse = 1.0;
-            this._lastSonarWhaleTime = t;
-            sonarTriggeredWhale = true;
+            this._lastSonarSignalTime = t;
+            sonarResponse = true;
           }
         }
       }
@@ -2967,11 +2565,11 @@ export class JovianEcosystem {
         const dSonar = ca.worldPos.distanceTo(sonarOrigin);
         if (Math.abs(dSonar - sonarRadius) < ca.baseScale * 1.2 + 56) {
           ca.sonarExcite = Math.max(ca.sonarExcite, Math.min(1.0, sonarStrength * 1.45));
-          if (!ca.isSatellite && ca.sonarHitId === 0 && t - this._lastSonarWhaleTime > 2.4) {
+          if (!ca.isSatellite && ca.sonarHitId === 0 && t - this._lastSonarSignalTime > 2.4) {
             ca.sonarHitId = 1;
             ca.callPulse = 1.0;
-            this._lastSonarWhaleTime = t;
-            sonarTriggeredWhale = true;
+            this._lastSonarSignalTime = t;
+            sonarResponse = true;
           }
         }
       }
@@ -2994,14 +2592,14 @@ export class JovianEcosystem {
     return {
       nearbyBioCount,
       nearestCreaturePos: hasNearest ? this._nearestPos : null,
-      sonarTriggeredWhale,
+      sonarResponse,
     };
   }
 
   // --------------------------------------------------------------------------
-  // TRIGGER WHALE CALL — Biome-aware! Calls nearest visible leviathan in active biome
+  // Resonate with the closest active colony.
   // --------------------------------------------------------------------------
-  triggerWhaleCall(cameraPos) {
+  signalColony(cameraPos) {
     const refX = cameraPos ? cameraPos.x : 0;
     const refY = cameraPos ? cameraPos.y : 0;
     const refZ = cameraPos ? cameraPos.z : 0;

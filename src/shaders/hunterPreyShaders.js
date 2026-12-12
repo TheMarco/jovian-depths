@@ -222,7 +222,16 @@ vec3 applyAerialDissolve(vec3 color, vec3 worldPos, vec3 viewDir, float strength
   float fogScale = (0.00028 + uHazeAmount * 0.00034 + (bankFactor - 0.7) * 0.00014) * strength;
   vec3 aerialBeta = vec3(0.84, 0.98, 1.24) * fogScale;
   vec3 aerialTrans = exp(-aerialBeta * dist);
-  float edgeDissolve = 1.0 - smoothstep(0.06, 0.52, min(uScaleFade, presenceFade));
+  // Large, moving pockets of mist hide the silhouette. Keep solid depth
+  // wherever the body remains visible so lightning stays behind it.
+  float visibility = min(uScaleFade, presenceFade);
+  if (visibility < 0.26) {
+    float mist = noise3D(worldPos * 0.038 + vec3(uTime * 0.16, -uTime * 0.08, uPhase));
+    float cover = smoothstep(0.0, 0.26, visibility);
+    if (mist > cover) discard;
+    visibility *= smoothstep(0.0, 0.24, cover - mist);
+  }
+  float edgeDissolve = 1.0 - smoothstep(0.06, 0.52, visibility);
   float sunAlign = safePow(max(dot(-viewDir, safeNorm(uSunDir)), 0.0), 4.5);
   vec3 hazeCol = mix(uFogColor * 0.60, uSkyHorizon * 0.56, 0.44)
                + uSunColor * sunAlign * 0.07
@@ -270,38 +279,11 @@ void main() {
   float alarm = aInstMeta.y;
   float speedNorm = aInstMeta.z;
 
-  // Graceful oceanic darting sinusoidal flutter & rippling translucent rear sail-streamers (~45% slower for big-scale weight!)
-  float swimFreq = 4.1 + speedNorm * 5.8 + alarm * 3.8;
-  float swimPhase = uTime * swimFreq + phase - axialT * 8.8;
-  float tailAmp = smoothstep(0.18, 1.0, axialT);
-  float streamerAmp = smoothstep(0.42, 1.0, axialT);
-
-  // Silky lateral undulation + gentle vertical sail-ribbon ripple
-  float lateralWave = sin(swimPhase) * (0.105 + 0.065 * speedNorm + 0.055 * alarm) * tailAmp;
-  float verticalRipple = cos(swimPhase * 1.25 + pos.x * 3.6) * (0.075 + 0.045 * alarm) * finMask * (0.35 + 0.65 * streamerAmp);
-
-  if (uShoalType < 0.5) {
-    // Crystal-Darts: poised crystalline hydro-glide + flowing rear streamers
-    pos.x += lateralWave * 0.86;
-    pos.y += verticalRipple * 0.80;
-    pos.z += sin(swimPhase * 0.5) * 0.022 * finMask;
-  } else if (uShoalType < 1.5) {
-    // Phosphine Neon-Polyps: languid aero-squid calyx pulse + undulating wing-membranes
-    float calyxPulse = sin(uTime * (2.8 + speedNorm * 3.2) + phase - axialT * 3.8);
-    float mantleMask = 1.0 - smoothstep(0.35, 0.65, axialT);
-    pos.xy *= 1.0 + calyxPulse * 0.11 * mantleMask;
-    pos.x += lateralWave * 1.12;
-    pos.y += verticalRipple * 1.18 + sin(swimPhase * 0.75 + phase) * 0.08 * streamerAmp;
-  } else {
-    // Ember-Glider Spindles: majestic swept aero-fin camber flex + trailing twin ember tails
-    float wingSnap = sin(uTime * (3.6 + speedNorm * 4.4) + phase - abs(pos.x) * 2.3) * 0.13 * finMask * (1.0 - streamerAmp * 0.5);
-    pos.y += wingSnap + verticalRipple * 0.90;
-    pos.x += lateralWave * 1.02;
-  }
-
-  // Approximate perturbed normal from tail wave
-  float slopeX = cos(swimPhase) * 0.28 * tailAmp;
-  norm = normalize(norm + vec3(slopeX, verticalRipple * 1.4, 0.0) + vec3(0.0, 1e-5, 0.0));
+  float theta = uTime * (1.4 + 0.7 * uShoalType) + phase + axialT * alarm;
+  mat2 turn = mat2(cos(theta), sin(theta), -sin(theta), cos(theta));
+  float pulse = sin(4.1 * uTime + phase - axialT * 8.8);
+  pos.xy = turn * pos.xy * (1.0 + pulse * 0.12 - 0.19 * speedNorm * finMask);
+  norm.xy = turn * norm.xy;
 
   vLocalPos = pos;
 
@@ -755,27 +737,12 @@ void main() {
   vec3 pos = position;
   vec3 norm = normal;
 
-  float span = aShrikeData.x;
-  float chordT = aShrikeData.y;
-
-  // High-G aerodynamic sweep-tuck when diving at 140 m/s (razor wings pull taut & sweep back!)
-  float spanPow = span * span;
-  pos.z += uLungeFactor * 0.34 * spanPow;
-  pos.x *= 1.0 - uLungeFactor * 0.14 * spanPow;
-
-  // Graceful weighty soaring wingstroke during cruise/stalk -> taut sweeping aero-hum during falcon stoop!
-  float strokeFreq = mix(2.6, 6.8, uLungeFactor) + uSpeedNorm * 1.2;
-  float strokeAmp = mix(0.22, 0.048, uLungeFactor);
-  float wingWave = sin(uTime * strokeFreq + uPhase - span * 2.4 - chordT * 1.1);
-  pos.y += wingWave * strokeAmp * spanPow;
-
-  // Subtle trailing edge aero-flutter & bank-roll asymmetric wing-twist (aileron deflection!)
-  float twist = uBankAngle * 0.11 * sign(pos.x) * span * (chordT - 0.35);
-  pos.y += twist;
-
-  // Perturb normal for dynamic wingbeat lighting glint
-  float dYdx = cos(uTime * strokeFreq + uPhase - span * 2.4) * strokeAmp * 1.6 * sign(pos.x) * span;
-  norm = normalize(vec3(norm.x - dYdx, norm.y, norm.z) + vec3(0.0, 1e-5, 0.0));
+  // The spiral tightens axially during pursuit, then opens as it brakes.
+  float theta = uTime * 1.7 + uPhase + uBankAngle + aShrikeData.x * uLungeFactor * 2.3;
+  mat2 turn = mat2(cos(theta), sin(theta), -sin(theta), cos(theta));
+  pos.xy = turn * pos.xy * (1.0 - uLungeFactor * 0.32);
+  pos.z *= 1.0 + uSpeedNorm * 0.16;
+  norm.xy = turn * norm.xy;
 
   vLocalPos = pos;
 

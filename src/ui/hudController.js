@@ -27,6 +27,8 @@ export class HudController {
     this.cb = callbacks;
     this.hudVisible = true;
     this.entryDismissed = false;
+    this.soundOnEntry = true;
+    this.specimenIndex = 0;
     this._sonarPulseTimer = null;
     this._fxPulseTimer = null;
     this._huntPulseTimer = null;
@@ -51,6 +53,12 @@ export class HudController {
     this.setAudioState(false);
     this.setAutopilotState(true);
     this.setHudVisible(true);
+    for (const chip of this.el.biomeChips) {
+      const biome = this.cb.biomes?.[chip.dataset.biome];
+      if (biome) chip.style.setProperty('--sample', '#' + biome.accentColor.getHexString());
+      chip.setAttribute('aria-pressed', String(chip.classList.contains('is-active')));
+    }
+    this.setActiveQualityChip('high');
   }
 
   _cacheElements() {
@@ -84,9 +92,11 @@ export class HudController {
       btnCloseDirector: document.getElementById('btn-close-director'),
       biomeModeHint: document.getElementById('biome-mode-hint'),
       biomeChips: Array.from(document.querySelectorAll('.biome-chip')),
-      qualityChips: Array.from(document.querySelectorAll('.quality-chip')),
+      qualityChips: Array.from(document.querySelectorAll('[data-quality]')),
+      scaleChips: Array.from(document.querySelectorAll('[data-scale]')),
+      dimensions: document.getElementById('render-dimensions'),
       btnTriggerLightning: document.getElementById('btn-trigger-lightning'),
-      btnTriggerWhale: document.getElementById('btn-trigger-whale'),
+      btnSignalColony: document.getElementById('btn-signal-colony'),
       btnTriggerFx: document.getElementById('btn-trigger-fx'),
       btnTriggerHunt: document.getElementById('btn-trigger-hunt'),
 
@@ -104,6 +114,12 @@ export class HudController {
       },
 
       entryOverlay: document.getElementById('entry-overlay'),
+      entrySound: document.getElementById('entry-sound'),
+      specimens: Array.from(document.querySelectorAll('[data-lifeform]')),
+      guide: document.getElementById('flight-controls'),
+      flightHud: document.getElementById('flight-hud'),
+      heading: document.getElementById('heading'),
+      ticks: document.getElementById('compass-ticks'),
       btnEnter: document.getElementById('btn-enter'),
       btnEnterCruise: document.getElementById('btn-enter-cruise'),
     };
@@ -123,6 +139,9 @@ export class HudController {
       pair.input.addEventListener('input', update);
     };
 
+    document.getElementById('precipitation').addEventListener('change', event => {
+      this.cb.onPrecipitationChange?.(event.target.value);
+    });
     wire(this.el.sliders.storm, (v) => `${Math.round(v)}%`, (v) => this.cb.onStormChange?.(v / 100));
     wire(this.el.sliders.density, (v) => `${Math.round(v)}%`, (v) => this.cb.onDensityChange?.(v / 100));
     wire(this.el.sliders.turbulence, (v) => `${Math.round(v)}%`, (v) => this.cb.onTurbulenceChange?.(v / 100));
@@ -190,16 +209,57 @@ export class HudController {
   }
 
   _bindControls() {
-    // Entry overlay buttons
-    this.el.btnEnter?.addEventListener('click', () => {
-      this.dismissEntry();
-      this.cb.onEnterManual?.();
+    this.el.entrySound.addEventListener('click', () => this._setEntrySound(!this.soundOnEntry));
+    document.getElementById('prev-specimen').addEventListener('click', () => this._cycleSpecimen(-1));
+    document.getElementById('next-specimen').addEventListener('click', () => this._cycleSpecimen(1));
+    document.getElementById('btn-vista').addEventListener('click', () => this.cb.onNextVista?.());
+    document.getElementById('btn-title').addEventListener('click', () => {
+      this._setEntrySound(this.el.btnAudio.getAttribute('aria-pressed') === 'true');
+      this.cb.onReturnToTitle?.();
+      this.el.flightHud.inert = true;
+      this.el.entryOverlay.inert = false;
+      this.el.entryOverlay.classList.remove('is-hidden');
+      this.entryDismissed = false;
+      this.setHudVisible(true);
     });
+    for (const button of document.querySelectorAll('[data-controls]')) {
+      button.addEventListener('click', () => this.el.guide.showModal());
+    }
+    this.el.guide.addEventListener('click', (event) => {
+      if (event.target === this.el.guide) this.el.guide.close();
+    });
+    const fullscreenButtons = document.querySelectorAll('[data-fullscreen]');
+    this._syncFullscreen = () => {
+      const active = Boolean(document.fullscreenElement);
+      for (const button of fullscreenButtons) {
+        button.hidden = !document.fullscreenEnabled;
+        button.title = active ? 'Exit fullscreen' : 'Enter fullscreen';
+        button.setAttribute('aria-label', button.title);
+        button.querySelector('path').setAttribute('d', active
+          ? 'M3 9H9V3M15 3V9H21M21 15H15V21M9 21V15H3'
+          : 'M3 9V3H9M15 3H21V9M21 15V21H15M9 21H3V15');
+      }
+    };
+    document.addEventListener('fullscreenchange', this._syncFullscreen);
+    this._syncFullscreen();
+    for (const button of fullscreenButtons) {
+      button.addEventListener('click', async () => {
+        try {
+          if (document.fullscreenElement) await document.exitFullscreen();
+          else await document.documentElement.requestFullscreen();
+        } catch {
+          button.title = 'Fullscreen unavailable in this window';
+        }
+      });
+    }
 
-    this.el.btnEnterCruise?.addEventListener('click', () => {
+    const startFlight = (enter) => {
+      this.cb.onFeature?.(this.el.specimens[this.specimenIndex].dataset.kind);
       this.dismissEntry();
-      this.cb.onEnterCruise?.();
-    });
+      enter?.(this.soundOnEntry);
+    };
+    this.el.btnEnter?.addEventListener('click', () => startFlight(this.cb.onEnterManual));
+    this.el.btnEnterCruise?.addEventListener('click', () => startFlight(this.cb.onEnterCruise));
 
     // Quick toolbar pills
     this.el.btnSonar?.addEventListener('click', () => {
@@ -238,13 +298,24 @@ export class HudController {
       });
     }
 
+    for (const chip of this.el.scaleChips) {
+      chip.addEventListener('click', () => {
+        const value = chip.dataset.scale;
+        this.cb.onRenderScale?.(value === 'auto' ? null : Number(value));
+        for (const button of this.el.scaleChips) {
+          button.classList.toggle('is-active', button === chip);
+          button.setAttribute('aria-pressed', String(button === chip));
+        }
+      });
+    }
+
     // Weather & Event buttons
     this.el.btnTriggerLightning?.addEventListener('click', () => {
       this.cb.onTriggerLightning?.();
     });
 
-    this.el.btnTriggerWhale?.addEventListener('click', () => {
-      this.cb.onTriggerWhale?.();
+    this.el.btnSignalColony?.addEventListener('click', () => {
+      this.cb.onSignalColony?.();
     });
 
     this.el.btnTriggerFx?.addEventListener('click', () => {
@@ -256,9 +327,40 @@ export class HudController {
     });
   }
 
+  get controlsOpen() {
+    return this.el.guide.open;
+  }
+
+  _setEntrySound(enabled) {
+    this.soundOnEntry = enabled;
+    this.el.entrySound.setAttribute('aria-pressed', String(enabled));
+    this.el.entrySound.querySelector('span').textContent = enabled ? 'Sound on' : 'Sound off';
+  }
+
+  _cycleSpecimen(direction) {
+    const slides = this.el.specimens;
+    slides[this.specimenIndex].classList.remove('is-current');
+    this.specimenIndex = (this.specimenIndex + direction + slides.length) % slides.length;
+    const current = slides[this.specimenIndex];
+    current.classList.add('is-current');
+    this.el.entryOverlay.querySelector('.specimen-name').textContent = current.dataset.lifeform;
+    this.el.entryOverlay.querySelector('.specimen-index b').textContent = String(this.specimenIndex + 1).padStart(2, '0');
+  }
+
   _bindKeyboardShortcuts() {
     this._onKeyDown = (e) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || this.controlsOpen) return;
+      if (e.key === '?') {
+        this.el.guide.showModal();
+        return;
+      }
+      if (!this.entryDismissed) {
+        if (e.code === 'ArrowRight') this._cycleSpecimen(1);
+        if (e.code === 'ArrowLeft') this._cycleSpecimen(-1);
+        if (e.code === 'KeyM') this._setEntrySound(!this.soundOnEntry);
+        if (e.code === 'Escape') this.el.btnEnterCruise?.click();
+        return;
+      }
 
       const target = e.target;
       if (target instanceof Element) {
@@ -267,14 +369,7 @@ export class HudController {
         if (tag === 'INPUT' && target.getAttribute('type') !== 'range') return;
       }
 
-      // Let focused buttons inside Director popover respond naturally to Space
-      if (
-        e.code === 'Space' &&
-        target instanceof HTMLButtonElement &&
-        this.el.directorPanel?.contains(target)
-      ) {
-        return;
-      }
+      if (e.code === 'Space' && target instanceof HTMLButtonElement) return;
 
       switch (e.code) {
         case 'Space':
@@ -336,12 +431,6 @@ export class HudController {
         case 'BracketRight':
           this.cb.onStepBiome?.(1);
           break;
-        case 'Escape':
-          if (!this.entryDismissed) {
-            this.dismissEntry();
-            this.cb.onEnterCruise?.();
-          }
-          break;
         default:
           break;
       }
@@ -353,6 +442,8 @@ export class HudController {
   dismissEntry() {
     if (this.entryDismissed) return;
     this.entryDismissed = true;
+    this.el.entryOverlay.inert = true;
+    this.el.flightHud.inert = false;
     this.el.entryOverlay?.classList.add('is-hidden');
   }
 
@@ -396,6 +487,7 @@ export class HudController {
     for (const chip of this.el.biomeChips) {
       const match = chip.dataset.biome === targetKey;
       chip.classList.toggle('is-active', match);
+      chip.setAttribute('aria-pressed', String(match));
       if (match) activeChip = chip;
     }
     if (this.el.biomeModeHint) {
@@ -459,6 +551,7 @@ export class HudController {
   setActiveQualityChip(quality) {
     for (const chip of this.el.qualityChips) {
       chip.classList.toggle('is-active', chip.dataset.quality === quality);
+      chip.setAttribute('aria-pressed', String(chip.dataset.quality === quality));
     }
   }
 
@@ -478,9 +571,15 @@ export class HudController {
   }
 
   updateTelemetry(dt, nowMs, data) {
-    // Smoothed FPS counter
+    const size = this.el.dimensions;
+    if (size && (this._renderWidth !== data.width || this._renderHeight !== data.height)) {
+      this._renderWidth = data.width;
+      this._renderHeight = data.height;
+      size.textContent = `${data.width} × ${data.height}`;
+    }
+    // Measure wall time even when simulation dt is clamped on a slow frame.
     this._fpsFrames++;
-    this._fpsAccum += dt;
+    this._fpsAccum += data.frameSeconds ?? dt;
     if (this._fpsAccum >= 0.45) {
       this.currentFps = Math.round(this._fpsFrames / this._fpsAccum);
       this._fpsFrames = 0;
@@ -548,6 +647,13 @@ export class HudController {
     if (nowMs - this._lastTelemetryUpdate < 120) return;
     this._lastTelemetryUpdate = nowMs;
 
+    if (Number.isFinite(data.heading)) {
+      const degrees = (360 + data.heading) % 360;
+      const cardinal = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round(degrees / 45) % 8];
+      this.el.heading.textContent = `${String(Math.round(degrees) % 360).padStart(3, '0')}° ${cardinal}`;
+      this.el.ticks.style.transform = `translateX(${-(degrees % 15) * 3}px)`;
+    }
+
     if (data.biome) {
       const altY = Number.isFinite(data.altitudeY) ? data.altitudeY : 0;
       const stratumLabel =
@@ -560,7 +666,7 @@ export class HudController {
               : 'ABYSSAL WATER SUPERCELL';
       if (this.el.telemetryKicker && stratumLabel !== this._lastStratumLabel) {
         this._lastStratumLabel = stratumLabel;
-        this.el.telemetryKicker.textContent = `JOVIAN PROBE · ${stratumLabel}`;
+        this.el.telemetryKicker.textContent = stratumLabel;
       }
 
       // Exponential Jovian barometric scale height coupled seamlessly to continuous vertical altitude
@@ -588,6 +694,7 @@ export class HudController {
 
   dispose() {
     window.removeEventListener('keydown', this._onKeyDown);
+    document.removeEventListener('fullscreenchange', this._syncFullscreen);
     if (this._sonarPulseTimer) clearTimeout(this._sonarPulseTimer);
     if (this._fxPulseTimer) clearTimeout(this._fxPulseTimer);
     if (this._huntPulseTimer) clearTimeout(this._huntPulseTimer);

@@ -44,6 +44,7 @@ export class FlightController {
     this.camera = camera;
     this.canvas = canvas;
     this.onModeChange = options.onModeChange || null;
+    this.canSteer = options.canSteer || (() => true);
 
     // Ensure starting camera is at origin looking along -Z so initial showcase herd is framed on frame 1
     this.camera.position.set(0, 0, 0);
@@ -102,7 +103,7 @@ export class FlightController {
 
   _bindEvents() {
     this._onKeyDown = (e) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || !this.canSteer()) return;
       if (this._isTextInputTarget(e.target)) return;
 
       const code = e.code;
@@ -420,6 +421,9 @@ export class FlightController {
       Math.cos(elapsed * 1.38 + this.camera.position.y * 0.009) * 2.1 * turbScale
     );
 
+    // Limit how far a rolling front can push the probe off its course.
+    if (env.gust) _windDrift.addScaledVector(env.gust, this.autopilot ? 0.28 : 0.46);
+
     // Keep first 3 seconds silky stable when scene first loads
     const introCalm = THREE.MathUtils.smoothstep(elapsed, 0.5, 4.0);
     const appliedWindScale = this.autopilot ? 0.25 * introCalm : 0.45 * introCalm;
@@ -442,7 +446,7 @@ export class FlightController {
     }
 
     // Subtle rotational storm, in-cloud airplane turbulence & cyclonic vortex buffet
-    const cloudChop = THREE.MathUtils.smoothstep(cameraCloudDensity, 0.22, 0.88);
+    const cloudChop = THREE.MathUtils.smoothstep(cameraCloudDensity, 0.22, 0.88) * Math.sqrt(env.turbulence ?? 1);
     if (introCalm > 0.05 && cloudChop > 0.01) {
       // Gentle physical airframe thermal lift/drop chop while punching through dense billowing clouds
       const speedFactor = 0.45 + Math.min(1.4, this.velocity.length() / 58.0);
@@ -535,7 +539,9 @@ export class FlightController {
     const actT = actCycle - actIdx;
 
     const actSpeedScale = actIdx === 1 ? 1.18 : actIdx === 3 ? 1.14 : 0.90;
-    const cruiseSpeed = this.cruiseThrottle * actSpeedScale * (1.0 + this.boostAmount * 1.65);
+    // Ease out of the opening encounter before accelerating into the cloud deck.
+    const departure = 0.24 + 0.76 * THREE.MathUtils.smoothstep(elapsed, 3.0, 9.0);
+    const cruiseSpeed = this.cruiseThrottle * actSpeedScale * (1.0 + this.boostAmount * 1.65) * departure;
 
     // Hold curated scenic vista framing serenely for ~5s after pressing V before resuming documentary sweeps
     if (!this.isDragging && this.userLookTimer <= 0.01 && this.vistaHoldTimer <= 0.01) {

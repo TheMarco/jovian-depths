@@ -3,7 +3,7 @@
  * - Seamless crossfaded looping for cosmic synth score & dynamic wind bed
  * - Real-time BiquadFilter & aerodynamic sub-rumble modulation driven by speed, boost & storm intensity
  * - Distance-delayed stereo-panned rolling thunder + close sub-bass shockwave boom
- * - Spatially panned, size-pitch-shifted Jovian leviathan whale calls
+ * - Spatially panned, size-pitch-shifted Jovian leviathan resonances
  * - Interactive Sonar pulse + ethereal procedural pentatonic bioluminescent harmonic chime echoes
  * - Fully resilient against browser autoplay policies and headless/no-audio environments
  */
@@ -12,7 +12,6 @@ const AUDIO_URLS = {
   score: '/assets/audio/cosmic-score.mp3',
   wind: '/assets/audio/wind-loop.mp3',
   thunder: '/assets/audio/thunder.mp3',
-  whale: '/assets/audio/whale-call.mp3',
   sonar: '/assets/audio/sonar-pulse.mp3',
   probeTelemetry: '/assets/audio/probe-telemetry.mp3',
   bolideCrack: '/assets/audio/bolide-crack.mp3',
@@ -151,7 +150,6 @@ export class JovianAudioEngine {
       score: null,
       wind: null,
       thunder: null,
-      whale: null,
       sonar: null,
       probeTelemetry: null,
       bolideCrack: null,
@@ -166,8 +164,8 @@ export class JovianAudioEngine {
     this.musicVolume = 0.65;
     this.sfxVolume = 0.8;
 
-    this._lastAutoWhaleTime = -10;
-    this._lastManualWhaleTime = -10;
+    this._lastAutoSignalTime = -10;
+    this._lastManualSignalTime = -10;
     this._lastHuntStrikeTime = -10;
     this._lastProbeTelemetryTime = -10;
     this._lastBolideBoomTime = -10;
@@ -214,7 +212,7 @@ export class JovianAudioEngine {
   _buildGraph() {
     const ctx = this.ctx;
 
-    // Gentle mastering compressor for huge dynamic thunder & whale headroom
+    // Gentle mastering compressor for huge dynamic thunder & resonance headroom
     const compressor = ctx.createDynamicsCompressor();
     compressor.threshold.value = -10;
     compressor.knee.value = 18;
@@ -254,7 +252,7 @@ export class JovianAudioEngine {
     this.windFilter.connect(this.windGain);
     this.windGain.connect(this.sfxGain);
 
-    // Subtle cavern stereo echo send for sonar chimes and distant whale calls
+    // Subtle cavern stereo echo send for sonar chimes and distant resonances
     this.echoSend = ctx.createGain();
     this.echoSend.gain.value = 0.34;
 
@@ -638,6 +636,7 @@ export class JovianAudioEngine {
       auroraStrength = 0,
       diamondRain = 0,
       rainDensity = 0,
+      rainProfile = null,
       fxMultiplier = 1.0,
       nearestVortexDist = 9999,
       vortexIntensity = 0,
@@ -757,7 +756,8 @@ export class JovianAudioEngine {
     if (this.rainGain && this.rainFilter) {
       const rainLevel = clamp(rainDensity * (0.45 + 0.55 * stormIntensity) * fxScale * (1.0 - stratThin), 0, 1.6);
       const targetRainGain = rainLevel > 0.02 ? clamp(rainLevel * 0.135, 0.0001, 0.2) : 0.0001;
-      const targetRainFreq = clamp(1450 + normSpeed * 850 + boostAmount * 950 + stormIntensity * 520, 1200, 3800);
+      const texture = rainProfile ? -460 * rainProfile.x + 780 * rainProfile.y + 1320 * rainProfile.z : 0;
+      const targetRainFreq = clamp(1450 + texture + normSpeed * 850 + boostAmount * 950 + stormIntensity * 520, 900, 4300);
       this.rainGain.gain.setTargetAtTime(targetRainGain, now, 0.25);
       this.rainFilter.frequency.setTargetAtTime(targetRainFreq, now, 0.18);
     }
@@ -865,53 +865,43 @@ export class JovianAudioEngine {
   }
 
   /**
-   * Plays a spatially panned, gently pitch-shifted Jovian leviathan whale call.
+   * Plays a spatially panned, gently pitch-shifted Jovian leviathan resonance.
    */
-  playWhaleCall({ pan = 0, distance = 260, sizeScale = 1.0, manual = false } = {}) {
+  playResonance({ pan = 0, distance = 260, sizeScale = 1.0, manual = false } = {}) {
     if (!this.ctx || !this.unlocked || !this.enabled) return;
 
     const now = this.ctx.currentTime;
     if (manual) {
-      if (now - this._lastManualWhaleTime < 0.75) return;
-      this._lastManualWhaleTime = now;
+      if (now - this._lastManualSignalTime < 0.75) return;
+      this._lastManualSignalTime = now;
     } else {
-      if (now - this._lastAutoWhaleTime < 5.0) return;
-      this._lastAutoWhaleTime = now;
+      if (now - this._lastAutoSignalTime < 5.0) return;
+      this._lastAutoSignalTime = now;
     }
 
     const d = Math.max(40, distance);
     const distAtten = clamp(1.12 - d / 1100, 0.2, 1.0);
-    // Larger leviathans sing lower and deeper
+    // Larger cells resonate at lower frequencies
     const pitch = clamp(1.16 - sizeScale * 0.24 + (Math.random() - 0.5) * 0.12, 0.64, 1.24);
 
-    if (this.buffers.whale) {
-      try {
-        const src = this.ctx.createBufferSource();
-        src.buffer = this.buffers.whale;
-        src.playbackRate.value = pitch;
-
-        const filter = this.ctx.createBiquadFilter();
-        filter.type = 'lowpass';
-        filter.frequency.value = clamp(3400 - d * 2.2, 650, 3400);
-
-        const gain = this.ctx.createGain();
-        gain.gain.value = distAtten * (manual ? 0.85 : 0.65);
-
-        const panner = this._createPanner(pan);
-
-        src.connect(filter);
-        filter.connect(gain);
-        gain.connect(panner);
-        panner.connect(this.sfxGain);
-        if (this.echoSend) {
-          gain.connect(this.echoSend);
-        }
-
-        src.start(now + 0.02);
-      } catch {
-        // Ignore
-      }
-    }
+    // Inharmonic, staggered resonances of a vibrating hollow pressure cell.
+    const panner = this._createPanner(pan);
+    panner.connect(this.sfxGain);
+    if (this.echoSend) panner.connect(this.echoSend);
+    const ratios = [1, 1.008, 2.38, 3.17, 5.63, 8.9];
+    ratios.forEach((ratio, i) => {
+      const osc = this.ctx.createOscillator();
+      const env = this.ctx.createGain();
+      const start = now + 0.028 * i * i;
+      const peak = distAtten * (manual ? 0.13 : 0.075) / (1 + i * 0.7);
+      osc.frequency.value = 96 * pitch * ratio;
+      env.gain.setValueAtTime(0, start);
+      env.gain.linearRampToValueAtTime(peak, start + 0.16);
+      env.gain.exponentialRampToValueAtTime(0.0001, start + 3.8);
+      osc.connect(env).connect(panner);
+      osc.start(start);
+      osc.stop(start + 3.85);
+    });
   }
 
   /**

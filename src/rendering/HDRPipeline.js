@@ -1,18 +1,18 @@
 import * as THREE from 'three';
-import { FULLSCREEN_VERT, VOLUMETRIC_CLOUDS_FRAG } from '../shaders/volumetricClouds.js';
+import { CLOUD_SHADOW_FRAG, FULLSCREEN_VERT, SHADOW_ATLAS_SIZE, VOLUMETRIC_CLOUDS_FRAG } from '../shaders/volumetricClouds.js';
 
 /**
  * Full-HDR WebGL2 Rendering Pipeline (HalfFloatType throughout):
  * 1. Main 3D Scene Render -> HalfFloat RGBA + DepthTexture (creatures, lightning, sprites, diamond rain, virga, wisps)
- * 2. Adaptive-Resolution Volumetric Cloud Raymarching (MRT count: 2) ->
+ * 2. Shared sun shadow volume and adaptive-resolution cloud raymarch (MRT count: 2) ->
  *      Attachment 0: premultiplied HDR radiance + transmittance
- *      Attachment 1: optical-weighted cloud distance + near-camera vapor density + scene raw depth
+ *      Attachment 1: optical-weighted cloud distance + near-camera vapor density + sky coverage
  * 2.5. Camera-Reprojected Temporal Accumulation (TAA) on ping-pong HalfFloat history buffers:
- *      Floating-origin-safe world-delta reprojection + 3x3 Reinhard-YCoCg variance clipping +
- *      depth-edge rejection -> eliminates blue-noise grain & resolves 2m wispy smoke razor-sharp at 60 FPS!
+ *      Floating-origin-safe world-delta reprojection + cross-neighborhood Reinhard-YCoCg variance clipping +
+ *      depth-edge rejection and spatial filtering for newly revealed pixels.
  * 3. Snapped-Texel Depth-Aware Bilateral Upsample & Scene Compositing + In-Cloud Vapor Immersion
- * 4. 5-Level Dual-Kawase True HDR Bloom (Karis luminance-weighted prefilter)
- * 5. Final True Rec2020 AgX Filmic HDR Tone Mapping + Occluded Radial God-Rays + Vignette + Film Grain
+ * 4. 5-Level Dual-Kawase HDR Bloom
+ * 5. Final True Rec2020 AgX Filmic HDR Tone Mapping + Vignette
  */
 
 const CLOUD_TAA_FRAG = /* glsl */ `
@@ -68,14 +68,8 @@ void main() {
   vec4 curr = vec4(sanitizeHdr(currRaw.rgb), clamp(currRaw.a, 0.0, 1.0));
   vec4 meta = texture(uCurrMetaTex, vUv);
 
-  if (uResetHistory > 0.5) {
-    fragColor = curr;
-    return;
-  }
-
   float cloudDist = max(meta.r, 1.5);
-  float currRawDepth = meta.b;
-  bool currIsSky = currRawDepth >= 0.99995;
+  bool currIsSky = meta.b > 0.5;
 
   // Reconstruct world-space ray direction and reproject through previous camera rotation + world delta
   // (immune to 4096m floating-origin shifts and zero precision drift at arbitrary distances!)
@@ -87,20 +81,16 @@ void main() {
   vec3 prevLocalPos = rd * cloudDist + uCamDeltaWorld;
   vec4 prevClip = uPrevRotProj * vec4(prevLocalPos, 1.0);
 
-  if (prevClip.w <= 0.001) {
-    fragColor = curr;
-    return;
-  }
-
-  vec2 prevUv = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
-  if (prevUv.x < 0.001 || prevUv.x > 0.999 || prevUv.y < 0.001 || prevUv.y > 0.999) {
-    fragColor = curr;
-    return;
-  }
+  vec2 prevUv = (prevClip.xy / max(prevClip.w, 0.001)) * 0.5 + 0.5;
+  bool reproject = uResetHistory < 0.5 && prevClip.w > 0.001 &&
+      all(greaterThanEqual(prevUv, vec2(0.001))) && all(lessThanEqual(prevUv, vec2(0.999)));
 
   // 5-Tap Cross Neighborhood AABB + Variance Statistics in Reinhard-YCoCg space + transmittance bounds
   // (~45% fewer texture reads than 3x3 while preserving razor-sharp variance clipping & depth-edge rejection!)
   vec3 currYcc = hdrToCompYCoCg(curr.rgb);
+  // A small spatial estimate also covers the first frame after a cut,
+  // newly exposed sky and sharp lightning changes. Never cross silhouettes.
+  vec4 spatial = curr * 2.0;
   vec3 m1 = currYcc;
   vec3 m2 = currYcc * currYcc;
   vec3 minYcc = currYcc;
@@ -119,6 +109,11 @@ void main() {
   for (int i = 0; i < 4; i++) {
     vec2 tapUv = clamp(vUv + CROSS_OFFSETS[i] * uCloudTexelSize, vec2(0.0005), vec2(0.9995));
     vec4 s = texture(uCurrCloudTex, tapUv);
+    if ((texture(uCurrMetaTex, tapUv).b > 0.5) != currIsSky) {
+      depthEdgeCount += 1.0;
+      s = curr;
+    }
+    spatial += s;
     vec3 ycc = hdrToCompYCoCg(s.rgb);
     m1 += ycc;
     m2 += ycc * ycc;
@@ -126,11 +121,11 @@ void main() {
     maxYcc = max(maxYcc, ycc);
     minA = min(minA, s.a);
     maxA = max(maxA, s.a);
-
-    float nDepth = texture(uCurrMetaTex, tapUv).b;
-    if ((nDepth >= 0.99995) != currIsSky) {
-      depthEdgeCount += 1.0;
-    }
+  }
+  spatial *= 1.0 / 6.0;
+  if (!reproject) {
+    fragColor = spatial;
+    return;
   }
 
   vec3 mean = m1 * 0.2;
@@ -144,7 +139,11 @@ void main() {
 
   vec4 histRaw = texture(uPrevCloudTex, prevUv);
   bool histInvalid = any(isnan(histRaw)) || any(isinf(histRaw));
-  vec4 hist = histInvalid ? curr : vec4(sanitizeHdr(histRaw.rgb), clamp(histRaw.a, 0.0, 1.0));
+  if (histInvalid) {
+    fragColor = spatial;
+    return;
+  }
+  vec4 hist = vec4(sanitizeHdr(histRaw.rgb), clamp(histRaw.a, 0.0, 1.0));
   vec3 histYcc = clamp(hdrToCompYCoCg(hist.rgb), boxMin, boxMax);
   float histA = clamp(hist.a, minA, maxA);
 
@@ -152,14 +151,18 @@ void main() {
   vec2 uvVelPx = (prevUv - vUv) / uCloudTexelSize;
   float velFactor = clamp(length(uvVelPx) * 0.032, 0.0, 1.0);
   float edgeReject = clamp(depthEdgeCount * 0.18, 0.0, 0.48);
-  float blendAlpha = histInvalid
-    ? 1.0
-    : clamp(mix(0.16, 0.36, velFactor) + edgeReject + uLightningDelta * 0.40, 0.15, 0.92);
+  float blendAlpha = clamp(mix(0.16, 0.36, velFactor) + edgeReject + uLightningDelta * 0.40, 0.15, 0.92);
 
-  vec3 resolvedYcc = mix(histYcc, currYcc, blendAlpha);
+  // Reduce variance along turbulent cloud rims using the neighborhood we
+  // already fetched. Retain the center sample on bright pinpoints.
+  float filterAmount = smoothstep(0.012, 0.070, sigma.x) * 0.68
+                     * (1.0 - smoothstep(0.55, 0.9, currYcc.x));
+  vec3 filtered = mix(currYcc, mean, filterAmount);
+  vec3 resolvedYcc = mix(histYcc, filtered, blendAlpha);
   float resolvedA = mix(histA, curr.a, blendAlpha);
 
-  fragColor = vec4(sanitizeHdr(compYCoCgToHdr(resolvedYcc)), clamp(resolvedA, 0.0, 1.0));
+  vec4 resolved = vec4(compYCoCgToHdr(resolvedYcc), clamp(resolvedA, 0.0, 1.0));
+  fragColor = mix(resolved, spatial, uLightningDelta * 0.55);
 }
 `;
 
@@ -195,48 +198,35 @@ void main() {
   bool isSkyPixel = centerRawDepth >= 0.99995;
   float centerZ = isSkyPixel ? 2400.0 : linDepth(centerRawDepth);
 
-  // Snap bilateral taps to exact low-res cloud texel centers so each uSceneDepth tap
-  // matches the exact depth sample marched by volumetricClouds.js (zero silhouette haloing!)
-  vec2 baseCenter = (floor(vUv / uCloudTexelSize) + 0.5) * uCloudTexelSize;
-
-  vec4 cloudSum = vec4(0.0);
-  float weightSum = 0.0;
-  bool nearDepthEdge = false;
-
-  for (int y = -1; y <= 1; y++) {
-    for (int x = -1; x <= 1; x++) {
-      vec2 uv = clamp(baseCenter + vec2(float(x), float(y)) * uCloudTexelSize, vec2(0.0005), vec2(0.9995));
-      float sRaw = texture(uSceneDepth, uv).r;
-      bool sIsSky = sRaw >= 0.99995;
-      if (isSkyPixel != sIsSky) {
-        nearDepthEdge = true;
-        continue;
-      }
-
-      vec4 c = texture(uCloudTex, uv);
-      float spatialW = (x == 0 && y == 0) ? 1.0 : ((x == 0 || y == 0) ? 0.55 : 0.25);
-      float depthW = 1.0;
-      if (!isSkyPixel) {
-        float sZ = linDepth(sRaw);
-        float depthDiff = abs(centerZ - sZ) / max(14.0, centerZ * 0.12);
-        depthW = exp(-depthDiff * depthDiff * 2.8);
-        if (depthW < 0.85) nearDepthEdge = true;
-      }
-
-      float w = spatialW * depthW;
-      cloudSum += c * w;
-      weightSum += w;
+  // One filtered metadata tap gives both near mist and the fraction of
+  // sky in this footprint. Only silhouettes and solids need depth taps.
+  vec2 mistSky = texture(uCloudMetaTex, vUv).gb;
+  vec4 cloud = texture(uCloudTex, vUv);
+  if (!isSkyPixel || mistSky.y < 0.9995) {
+    vec2 cell = vUv / uCloudTexelSize - 0.5;
+    vec2 origin = (floor(cell) + 0.5) * uCloudTexelSize;
+    vec2 dx = vec2(uCloudTexelSize.x, 0.0);
+    vec2 dy = vec2(0.0, uCloudTexelSize.y);
+    vec4 depths = vec4(texture(uSceneDepth, origin).r, texture(uSceneDepth, origin + dx).r,
+                       texture(uSceneDepth, origin + dy).r, texture(uSceneDepth, origin + dx + dy).r);
+    vec4 sky = step(vec4(0.99995), depths);
+    vec2 f = fract(cell);
+    vec4 weights = vec4(1.0 - f.x, f.x, 1.0 - f.x, f.x)
+                 * vec4(1.0 - f.y, 1.0 - f.y, f.y, f.y);
+    if (isSkyPixel) {
+      weights *= sky;
+    } else {
+      vec4 z = vec4(linDepth(depths.x), linDepth(depths.y), linDepth(depths.z), linDepth(depths.w));
+      vec4 diff = (z - centerZ) / max(14.0, centerZ * 0.12);
+      weights *= (1.0 - sky) * exp(-2.8 * diff * diff);
     }
-  }
-
-  vec4 cloud;
-  if (!nearDepthEdge) {
-    // Pure sky/cloud or interior creature pixels: sharp hardware bilinear upsample of TAA-crisp clouds
-    cloud = texture(uCloudTex, vUv);
-  } else if (weightSum > 0.0005) {
-    cloud = cloudSum / weightSum;
-  } else {
-    cloud = isSkyPixel ? texture(uCloudTex, vUv) : vec4(0.0, 0.0, 0.0, 1.0);
+    float total = dot(weights, vec4(1.0));
+    if (total > 0.0001 && total < 0.997) {
+      cloud = (texture(uCloudTex, origin) * weights.x + texture(uCloudTex, origin + dx) * weights.y
+             + texture(uCloudTex, origin + dy) * weights.z + texture(uCloudTex, origin + dx + dy) * weights.w) / total;
+    } else if (total <= 0.0001 && !isSkyPixel) {
+      cloud = vec4(0.0, 0.0, 0.0, 1.0);
+    }
   }
 
   vec3 finalHdr = isSkyPixel
@@ -249,7 +239,7 @@ void main() {
   // - Depth-aware backlit cloud-milk obscuration: distant sky & far creatures (>125m) dissolve
   //   85-95% seamlessly into luminous cloud mist (zero dark cutout ink stamps!), while close
   //   silhouettes at 15-55m loom organically out of the fog!
-  float nearVapor = texture(uCloudMetaTex, vUv).g;
+  float nearVapor = mistSky.x;
   float inCloud = max(nearVapor, uCamCloudDensity * 0.92);
   if (inCloud > 0.015 && uFxMult > 0.01) {
     // Singularity-free drifting Cartesian 2D billowing mist variation (zero center pinch!)
@@ -361,6 +351,8 @@ void main() {
   sum += texture(uInputTex, vUv + vec2(-d.x, -d.y)).rgb * 2.0;
   vec3 up = sum / 12.0;
   vec3 prev = texture(uPrevTex, vUv).rgb;
+  // Bloom includes lightning. Keep it symmetric around each source and
+  // leave directional sunlight to the volumetric cloud pass.
   fragColor = vec4(prev + up * 0.65, 1.0);
 }
 `;
@@ -372,16 +364,11 @@ layout(location = 0) out vec4 fragColor;
 
 uniform sampler2D uHdrTex;
 uniform sampler2D uBloomTex;
-uniform vec2 uResolution;
-uniform float uExposure;
 uniform float uBloomStrength;
-uniform float uTime;
+uniform float uExposure;
 uniform float uBoostAmount;
 uniform float uLightningFlash;
-uniform float uFxMult;
-uniform vec2 uSunScreenPos;
-uniform float uSunOnScreen;
-uniform vec3 uSunColor;
+uniform float uAmmoniaLight;
 
 // Exact Rec2020 AgX Filmic HDR Tone Mapping (Troy Sobotka / Blender 4 / Filament)
 const mat3 LINEAR_SRGB_TO_REC2020 = mat3(
@@ -431,9 +418,16 @@ vec3 agxToneMapLinear(vec3 val) {
 
   val = agxDefaultContrastApprox(val);
 
-  vec3 luma = vec3(dot(val, vec3(0.2126, 0.7152, 0.0722)));
-  val = pow(max(val, vec3(1e-6)), vec3(1.12));
-  val = mix(luma, val, 1.18);
+  // Add contrast around the sunlit decks while keeping the toe open for night flight.
+  // Apply the look in AgX space, before returning to linear Rec. 2020.
+  val = clamp(val, 0.0, 1.0);
+  float y = dot(val, vec3(0.2627, 0.6780, 0.0593));
+  float contrast = 1.0 + (y - 0.90) * (1.0 - y) * 2.5 * smoothstep(0.08, 0.60, y);
+  float saturation = 1.68 - smoothstep(0.12, 0.40, length(val - y)) * 0.46;
+  val = mix(vec3(y), val, saturation) * contrast;
+  // Keep a cool skylight component in the shaded portions of the clouds.
+  float shade = smoothstep(0.2, 0.5, y) * (1.0 - smoothstep(0.52, 0.77, y));
+  val += vec3(-0.028, 0.006, 0.058) * shade;
 
   val = AGX_OUTSET * val;
   val = pow(max(val, vec3(1e-6)), vec3(2.2));
@@ -448,18 +442,12 @@ vec3 linearToSrgb(vec3 c) {
   return mix(lo, hi, step(vec3(0.0031308), safe));
 }
 
-float hash12(vec2 p) {
-  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
-}
-
 void main() {
   vec2 centered = vUv - 0.5;
   float distSq = dot(centered, centered);
 
-  // Subtle dynamic chromatic aberration during boost or shockwave lightning flash
-  float chromaAmt = (0.0007 + uBoostAmount * 0.0040 + uLightningFlash * 0.0028) * distSq;
+  // Boost adds lens fringing. Bright flashes only affect exposure.
+  float chromaAmt = (0.0007 + uBoostAmount * 0.0040) * distSq;
   vec3 hdr;
   if (chromaAmt > 0.00014) {
     vec2 dir = centered * chromaAmt;
@@ -470,55 +458,36 @@ void main() {
     hdr = texture(uHdrTex, vUv).rgb;
   }
 
-  vec3 bloom = texture(uBloomTex, vUv).rgb;
-
-  // Occluded Radial Crepuscular Sun Shafts (7 blue-noise jittered taps -> crisp & lightweight!)
-  vec3 sunShafts = vec3(0.0);
-  if (uSunOnScreen > 0.01 && uFxMult > 0.01) {
-    vec2 toSun = uSunScreenPos - vUv;
-    float sunDist = length(toSun);
-    vec2 stepUv = toSun * (0.46 / 7.0);
-    float dither = hash12(gl_FragCoord.xy + fract(uTime * 11.7) * 50.0);
-    vec2 sampleUv = vUv + stepUv * dither;
-    float weight = 1.0;
-    vec3 shaftSum = vec3(0.0);
-    for (int i = 0; i < 7; i++) {
-      sampleUv += stepUv;
-      vec2 clampedUv = clamp(sampleUv, vec2(0.002), vec2(0.998));
-      vec3 bTap = texture(uBloomTex, clampedUv).rgb;
-      shaftSum += bTap * weight;
-      weight *= 0.80;
-    }
-    float radialAtten = exp(-sunDist * 1.42);
-    sunShafts = shaftSum * (0.040 * radialAtten * uSunOnScreen * clamp(uFxMult, 0.0, 1.8));
-  }
-
-  vec3 combined = hdr + bloom * (uBloomStrength * 0.42) + sunShafts;
+  vec3 combined = hdr + texture(uBloomTex, vUv).rgb * (uBloomStrength * 0.29);
 
   // Dynamic exposure adaptation (smooth iris compression during close superbolts)
   float adaptExposure = uExposure / (1.0 + uLightningFlash * 0.28);
   vec3 mappedLinear = agxToneMapLinear(combined * adaptExposure);
 
+  // Warm transmitted sunlight and cool scattered skylight in the upper deck.
+  // The weight follows the same spatial blend as the volumetric atmosphere.
+  float light = dot(mappedLinear, vec3(0.2126, 0.7152, 0.0722));
+  float sunlit = smoothstep(0.08, 0.48, light);
+  vec3 lightTint = mix(vec3(0.54, 0.76, 1.28), vec3(1.26, 0.80, 0.49), sunlit);
+  float dusk = uAmmoniaLight * (1.0 - smoothstep(0.60, 0.98, light));
+  mappedLinear *= mix(vec3(1.0), lightTint, dusk);
+
   // Delicate photographic vignette in linear light
-  float vig = 1.0 - smoothstep(0.30, 1.18, distSq * 1.45) * 0.28;
+  float vig = 1.0 - smoothstep(0.05, 0.56, distSq) * 0.44;
   mappedLinear *= vig;
 
   // SINGLE accurate Linear -> sRGB display encoding
   vec3 srgb = linearToSrgb(mappedLinear);
-
-  // Fine cinema film grain (eliminates 8-bit banding in deep twilight/aurora skies)
-  float grain = (hash12(gl_FragCoord.xy + fract(uTime * 17.3) * 100.0) - 0.5) * (1.6 / 255.0);
-  srgb = clamp(srgb + grain, 0.0, 1.0);
 
   fragColor = vec4(srgb, 1.0);
 }
 `;
 
 export const QUALITY_PRESETS = {
-  medium: { volScale: 0.48, minVolScale: 0.36, maxSteps: 44, lightSteps: 3, dprCap: 1.25, qualityLevel: 0 },
-  high: { volScale: 0.56, minVolScale: 0.40, maxSteps: 52, lightSteps: 3, dprCap: 1.5, qualityLevel: 1 },
-  ultra: { volScale: 0.68, minVolScale: 0.46, maxSteps: 64, lightSteps: 4, dprCap: 1.75, qualityLevel: 2 },
-  cinematic: { volScale: 0.82, minVolScale: 0.56, maxSteps: 76, lightSteps: 5, dprCap: 2.0, qualityLevel: 3 },
+  medium: { volScale: 0.48, minVolScale: 0.30, maxSteps: 44, lightSteps: 3, dprCap: 1.25, qualityLevel: 0 },
+  high: { volScale: 0.56, minVolScale: 0.32, maxSteps: 52, lightSteps: 3, dprCap: 1.5, qualityLevel: 1 },
+  ultra: { volScale: 0.68, minVolScale: 0.34, maxSteps: 64, lightSteps: 4, dprCap: 1.75, qualityLevel: 2 },
+  cinematic: { volScale: 0.82, minVolScale: 0.37, maxSteps: 76, lightSteps: 5, dprCap: 2.0, qualityLevel: 3 },
 };
 
 const WEATHER_INV_SCALE = 1.0 / 7200.0;
@@ -611,7 +580,6 @@ export class HDRPipeline {
     this.renderer = renderer;
     this.quality = 'high';
     this.preset = QUALITY_PRESETS.high;
-    this.frameCount = 0;
 
     if (cloudTextures?.weatherData) {
       _sharedWeatherData = cloudTextures.weatherData;
@@ -620,6 +588,13 @@ export class HDRPipeline {
 
     // Silent 60 FPS Dynamic Resolution Scaler state
     this.autoScaleEnabled = true;
+    // A manual choice pins scene resolution. Cloud TAA can still budget its
+    // separate buffer. Offline recording opts out of both controllers.
+    this.renderScale = null;
+    this._autoPixels = 2800000;
+    this._slowSeconds = 0;
+    this._fastSeconds = 0;
+    this._stableSeconds = 0;
     this.dynamicVolScale = this.preset.volScale;
     this.isAutoScaled = false;
     this._emaFrameMs = 16.0;
@@ -676,13 +651,11 @@ export class HDRPipeline {
       depthTexture: this.depthTex,
     });
 
-    // Pass 2: Volumetric Clouds MRT Buffer (0 = HDR radiance+transmittance, 1 = reprojection depth + vapor)
+    // Pass 2: Clouds (0 = HDR radiance + transmittance, 1 = distance, vapor, sky coverage)
     this.cloudTarget = new THREE.WebGLRenderTarget(1, 1, {
       ...rtOpts,
       count: 2,
     });
-    this.cloudTarget.textures[1].minFilter = THREE.NearestFilter;
-    this.cloudTarget.textures[1].magFilter = THREE.NearestFilter;
 
     // Pass 2.5: Ping-Pong Temporal Accumulation History Buffers
     this.cloudHistoryTargets = [
@@ -702,6 +675,8 @@ export class HDRPipeline {
       this.bloomUpTargets.push(new THREE.WebGLRenderTarget(1, 1, rtOpts));
     }
 
+    this.shadowAtlas = new THREE.WebGLRenderTarget(...SHADOW_ATLAS_SIZE, rtOpts);
+
     // Cloud Raymarch Material (MRT)
     this.cloudMaterial = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
@@ -710,19 +685,17 @@ export class HDRPipeline {
       depthWrite: false,
       depthTest: false,
       uniforms: {
+        uShadowAtlas: { value: this.shadowAtlas.texture },
         uShapeTex: { value: cloudTextures.shapeTex },
         uDetailTex: { value: cloudTextures.detailTex },
         uCurlTex: { value: cloudTextures.curlTex },
-        uBlueNoiseTex: { value: cloudTextures.blueNoiseTex },
         uWeatherTex: { value: cloudTextures.weatherTex },
         uSceneDepth: { value: this.depthTex },
 
-        uResolution: { value: new THREE.Vector2(1, 1) },
+        uSamplePhase: { value: 0 },
         uTime: { value: 0 },
-        uFrame: { value: 0 },
         uMaxSteps: { value: this.preset.maxSteps },
         uLightSteps: { value: this.preset.lightSteps },
-        uQualityLevel: { value: this.preset.qualityLevel },
 
         uCameraPos: { value: new THREE.Vector3() },
         uWorldOffset: { value: new THREE.Vector3() },
@@ -757,7 +730,9 @@ export class HDRPipeline {
         uVortexStrength: { value: 0.6 },
         uHazeAmount: { value: 0.3 },
         uFogBankDensity: { value: 0.9 },
-        uWindSpeed: { value: 1.0 },
+        uFlowTime: { value: 0.0 },
+        uFlow: { value: new THREE.Vector4(1, 1, 0, 0) },
+        uRainVeil: { value: 0 },
         uStormIntensity: { value: 0.45 },
         uMoonVisibility: { value: 1.0 },
 
@@ -806,6 +781,19 @@ export class HDRPipeline {
         uSonarRadius: { value: 0 },
         uSonarStrength: { value: 0 },
       },
+    });
+
+    // Share the current weather and solar uniforms. The shadow pass never
+    // samples the texture it writes.
+    const shadowUniforms = { ...this.cloudMaterial.uniforms };
+    delete shadowUniforms.uShadowAtlas;
+    this.shadowMaterial = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: FULLSCREEN_VERT,
+      fragmentShader: CLOUD_SHADOW_FRAG,
+      depthWrite: false,
+      depthTest: false,
+      uniforms: shadowUniforms,
     });
 
     // Temporal Accumulation (TAA) Resolve Material
@@ -906,22 +894,24 @@ export class HDRPipeline {
       uniforms: {
         uHdrTex: { value: this.hdrTarget.texture },
         uBloomTex: { value: this.bloomUpTargets[0].texture },
-        uResolution: { value: new THREE.Vector2(1, 1) },
-        uExposure: { value: 1.15 },
         uBloomStrength: { value: 0.68 },
-        uTime: { value: 0 },
+        uExposure: { value: 1.15 },
         uBoostAmount: { value: 0 },
         uLightningFlash: { value: 0 },
-        uFxMult: { value: 1.0 },
-        uSunScreenPos: { value: new THREE.Vector2(0.5, 0.5) },
-        uSunOnScreen: { value: 0 },
-        uSunColor: { value: new THREE.Color(1, 0.9, 0.7) },
+        uAmmoniaLight: { value: 0 },
       },
     });
 
-    this._sunProj = new THREE.Vector3();
     this._invView = new THREE.Matrix4();
-    this._camForward = new THREE.Vector3();
+  }
+
+  // Reprojection samples normalized UVs. Keep the last completed frame at
+  // its original size and only resize the other target before overwriting it.
+  // Both targets converge to the new dimensions in two frames without a copy.
+  _prepareHistoryTarget() {
+    const target = this.cloudHistoryTargets[1 - this.historyIndex];
+    target.setSize(this.volWidth, this.volHeight);
+    return target;
   }
 
   resetHistory() {
@@ -971,48 +961,65 @@ export class HDRPipeline {
     return bestPos;
   }
 
-  /**
-   * Silent 60 FPS Dynamic Resolution Scaler:
-   * Tracks smoothed frame duration and nudges ONLY the volumetric cloud buffer scale
-   * within [preset.minVolScale, preset.volScale] with hysteresis to avoid resize flicker.
-   */
+  // Respond to sustained pressure first in the expensive volumetric pass.
+  // Resize the whole scene much less frequently and only in Auto mode.
   updateAdaptivePerformance(frameMs, dtSec) {
-    if (!this.autoScaleEnabled || frameMs <= 0 || frameMs > 120) return;
-    this._warmupFrames++;
-    if (this._warmupFrames < 28) {
-      this._emaFrameMs = this._emaFrameMs * 0.85 + frameMs * 0.15;
-      return;
+    if (!this.autoScaleEnabled || frameMs <= 0 || frameMs > 450) return;
+    const ms = Math.min(frameMs, 95);
+    const k = 1 - Math.exp(-dtSec * 5.0);
+    this._emaFrameMs += (ms - this._emaFrameMs) * k;
+    this._scaleCooldown = Math.max(0, this._scaleCooldown - dtSec);
+    if (++this._warmupFrames < 10 || this._scaleCooldown > 0) return;
+
+    const { minVolScale: floor, volScale: ceiling } = this.preset;
+    const cost = this._emaFrameMs;
+    const slow = cost > 18.8;
+    const fast = cost < 14.2;
+    const atFloor = this.dynamicVolScale <= floor + 0.005;
+    this._slowSeconds = slow && atFloor ? this._slowSeconds + dtSec : 0;
+    this._fastSeconds = fast ? this._fastSeconds + dtSec : 0;
+    // A vsynced 60 Hz display never reports sub-14 ms frames. After a long
+    // stable stretch try one small increase, backing off if it misses budget.
+    this._stableSeconds = cost < 17.3 ? this._stableSeconds + dtSec : 0;
+    const stable = this._stableSeconds > 8;
+
+    if (this.renderScale === null) {
+      const area = this.width * this.height;
+      if (this._slowSeconds > 0.62 && area > 1460000) {
+        this._autoPixels = Math.max(1440000, area * Math.max(0.62, Math.min(0.84, 16.67 / cost)));
+        this.resize(this._lastResizeCssW, this._lastResizeCssH);
+        return;
+      }
+      if ((this._fastSeconds > 2.2 || stable) && this._sceneReduced) {
+        this._autoPixels = area * (fast ? 1.14 : 1.08);
+        // Keep the existing cloud pixel budget as the scene grows.
+        this.resize(this._lastResizeCssW, this._lastResizeCssH, this.volWidth * this.volHeight);
+        return;
+      }
     }
 
-    this._emaFrameMs = this._emaFrameMs * 0.92 + frameMs * 0.08;
-    if (this._scaleCooldown > 0) {
-      this._scaleCooldown = Math.max(0, this._scaleCooldown - dtSec);
-      return;
+    let next = this.dynamicVolScale;
+    if (slow && !atFloor) {
+      // Cost scales approximately with the number of pixels, not their width.
+      next = Math.max(floor, next * THREE.MathUtils.clamp(Math.sqrt(16.2 / cost), 0.66, 0.93));
+    } else if ((this._fastSeconds > 0.85 || stable) && next < ceiling) {
+      next = Math.min(ceiling, next + (fast ? 0.035 : 0.015));
     }
+    if (next === this.dynamicVolScale) return;
+    this.dynamicVolScale = next;
+    this.isAutoScaled = this._sceneReduced || next < ceiling - 0.005;
+    this._scaleCooldown = 0.45;
+    this._slowSeconds = this._fastSeconds = 0;
+    if (slow || stable) this._stableSeconds = 0;
+    this._applyCloudBufferScale();
+  }
 
-    const minS = this.preset.minVolScale ?? Math.max(0.34, this.preset.volScale - 0.16);
-    const maxS = this.preset.volScale;
-    let nextScale = this.dynamicVolScale;
-
-    if (this._emaFrameMs > 17.8 && this.dynamicVolScale > minS + 0.005) {
-      // Gently step down when below ~56 FPS sustained
-      const step = this._emaFrameMs > 24.0 ? 0.06 : 0.04;
-      nextScale = Math.max(minS, this.dynamicVolScale - step);
-    } else if (this._emaFrameMs < 14.2 && this.dynamicVolScale < maxS - 0.005) {
-      // Gently sharpen back up when comfortable 60 FPS headroom exists
-      nextScale = Math.min(maxS, this.dynamicVolScale + 0.03);
-    }
-
-    if (Math.abs(nextScale - this.dynamicVolScale) >= 0.015) {
-      this.dynamicVolScale = nextScale;
-      this.isAutoScaled = this.dynamicVolScale < maxS - 0.015;
-      this._scaleCooldown = 0.70;
-      this._applyCloudBufferScale();
-
-      // Subtle step-count relief ONLY if pinned at floor and still under 50 FPS
-      const stepRelief = this.dynamicVolScale <= minS + 0.01 && this._emaFrameMs > 20.0 ? 6 : 0;
-      this.cloudMaterial.uniforms.uMaxSteps.value = Math.max(38, this.preset.maxSteps - stepRelief);
-    }
+  setRenderScale(scale) {
+    if (scale !== null && (!Number.isFinite(scale) || scale < 0.5 || scale > 1)) return;
+    this.renderScale = scale;
+    this._autoPixels = 2800000;
+    this.dynamicVolScale = this.preset.volScale;
+    this.resize(this._lastResizeCssW, this._lastResizeCssH);
   }
 
   _applyCloudBufferScale() {
@@ -1025,13 +1032,9 @@ export class HDRPipeline {
     this.volHeight = targetVolH;
 
     this.cloudTarget.setSize(this.volWidth, this.volHeight);
-    this.cloudHistoryTargets[0].setSize(this.volWidth, this.volHeight);
-    this.cloudHistoryTargets[1].setSize(this.volWidth, this.volHeight);
-    this.historyValid = false;
 
     const invVolW = 1.0 / this.volWidth;
     const invVolH = 1.0 / this.volHeight;
-    this.cloudMaterial.uniforms.uResolution.value.set(this.volWidth, this.volHeight);
     this.taaMaterial.uniforms.uCloudTexelSize.value.set(invVolW, invVolH);
     this.compositeMaterial.uniforms.uCloudTexelSize.value.set(invVolW, invVolH);
   }
@@ -1042,47 +1045,49 @@ export class HDRPipeline {
     this.preset = QUALITY_PRESETS[qualityKey];
     this.dynamicVolScale = this.preset.volScale;
     this.isAutoScaled = false;
-    this._warmupFrames = 0;
-    this._scaleCooldown = 0.8;
+    this._autoPixels = 2800000;
     this.cloudMaterial.uniforms.uMaxSteps.value = this.preset.maxSteps;
     this.cloudMaterial.uniforms.uLightSteps.value = this.preset.lightSteps;
-    this.cloudMaterial.uniforms.uQualityLevel.value = this.preset.qualityLevel;
-    this.resize(window.innerWidth, window.innerHeight);
+    this.resize(this._lastResizeCssW, this._lastResizeCssH);
   }
 
-  resize(cssWidth, cssHeight) {
+  resize(cssWidth, cssHeight, cloudBudget = 560000 + this.preset.qualityLevel * 86000) {
     this._lastResizeCssW = cssWidth;
     this._lastResizeCssH = cssHeight;
-    const dpr = Math.min(window.devicePixelRatio || 1, this.preset.dprCap);
-    this.renderer.setPixelRatio(dpr);
-    this.renderer.setSize(cssWidth, cssHeight, false);
-
+    const presetDpr = Math.min(window.devicePixelRatio || 1, this.preset.dprCap);
+    const area = Math.max(1, cssWidth * cssHeight);
+    const autoDpr = Math.min(presetDpr, Math.sqrt(this._autoPixels / area));
+    const dpr = !this.autoScaleEnabled ? presetDpr :
+      this.renderScale === null ? autoDpr : this.renderScale * presetDpr;
+    this._sceneReduced = this.renderScale === null && dpr < presetDpr - 0.001;
+    // Set the backing store once. CSS dimensions and the DOM HUD never scale.
+    this.renderer.setDrawingBufferSize(cssWidth, cssHeight, dpr);
     const w = Math.max(2, Math.floor(cssWidth * dpr));
     const h = Math.max(2, Math.floor(cssHeight * dpr));
     this.width = w;
     this.height = h;
 
-    const effScale = THREE.MathUtils.clamp(
-      this.dynamicVolScale,
-      this.preset.minVolScale ?? 0.36,
-      this.preset.volScale
-    );
+    this._warmupFrames = 0;
+    this._emaFrameMs = 16.67;
+    this._scaleCooldown = 0.38;
+    this._slowSeconds = this._fastSeconds = this._stableSeconds = 0;
+    const effScale = this.autoScaleEnabled
+      ? THREE.MathUtils.clamp(Math.min(this.dynamicVolScale, Math.sqrt(cloudBudget / (w * h))),
+          this.preset.minVolScale, this.preset.volScale)
+      : this.preset.volScale;
+    this.dynamicVolScale = effScale;
+    this.isAutoScaled = this._sceneReduced || effScale < this.preset.volScale - 0.005;
     this.volWidth = Math.max(2, Math.floor(w * effScale));
     this.volHeight = Math.max(2, Math.floor(h * effScale));
 
     this.sceneTarget.setSize(w, h);
     this.hdrTarget.setSize(w, h);
     this.cloudTarget.setSize(this.volWidth, this.volHeight);
-    this.cloudHistoryTargets[0].setSize(this.volWidth, this.volHeight);
-    this.cloudHistoryTargets[1].setSize(this.volWidth, this.volHeight);
-    this.historyValid = false;
 
     const invVolW = 1.0 / this.volWidth;
     const invVolH = 1.0 / this.volHeight;
-    this.cloudMaterial.uniforms.uResolution.value.set(this.volWidth, this.volHeight);
     this.taaMaterial.uniforms.uCloudTexelSize.value.set(invVolW, invVolH);
     this.compositeMaterial.uniforms.uCloudTexelSize.value.set(invVolW, invVolH);
-    this.finalMaterial.uniforms.uResolution.value.set(w, h);
 
     // Resize 5-level Kawase bloom pyramid
     let bw = Math.max(2, Math.floor(w * 0.5));
@@ -1096,7 +1101,6 @@ export class HDRPipeline {
   }
 
   render(scene, camera, state) {
-    this.frameCount++;
     const r = this.renderer;
 
     // 1. Render Main 3D Scene (creatures, lightning, sprites, diamond rain, virga, vapor cards)
@@ -1113,7 +1117,7 @@ export class HDRPipeline {
     const auroraPulse = state.auroraPulse ?? 0.0;
 
     cu.uTime.value = state.time;
-    cu.uFrame.value = this.frameCount;
+    cu.uSamplePhase.value = (cu.uSamplePhase.value + 0.61803398875) % 1;
     cu.uCameraPos.value.copy(camera.position);
     cu.uWorldOffset.value.copy(state.worldOffset);
     cu.uAltitudeY.value = state.altitudeY ?? (camera.position.y + state.worldOffset.y);
@@ -1148,7 +1152,9 @@ export class HDRPipeline {
     cu.uVortexStrength.value = b.vortexStrength;
     cu.uHazeAmount.value = b.hazeAmount;
     cu.uFogBankDensity.value = b.fogBankDensity ?? 0.9;
-    cu.uWindSpeed.value = state.windMultiplier;
+    cu.uFlowTime.value = state.weather?.phase ?? state.time * state.windMultiplier;
+    if (state.weather) cu.uFlow.value.copy(state.weather.flow);
+    cu.uRainVeil.value = (state.weather?.density ?? b.rainDensity) * fxMult;
     cu.uStormIntensity.value = state.effectiveStorm;
     cu.uMoonVisibility.value = b.moonVisibility;
 
@@ -1211,6 +1217,10 @@ export class HDRPipeline {
     cu.uSonarRadius.value = state.sonar.radius;
     cu.uSonarStrength.value = state.sonar.strength;
 
+    this.fsMesh.material = this.shadowMaterial;
+    r.setRenderTarget(this.shadowAtlas);
+    r.render(this.fsScene, this.fsCamera);
+
     this.fsMesh.material = this.cloudMaterial;
     r.setRenderTarget(this.cloudTarget);
     r.render(this.fsScene, this.fsCamera);
@@ -1219,7 +1229,7 @@ export class HDRPipeline {
     this._currAbsPos.copy(camera.position).add(state.worldOffset);
     this._camDeltaWorld.copy(this._currAbsPos).sub(this._prevAbsPos);
 
-    // Reset history automatically on frame 1, resize, teleport (>200m jump), instant biome snap, or instant eclipse snap
+    // Reset history automatically on frame 1, teleport (>200m jump), instant biome snap, or instant eclipse snap
     const skyLuma = b.skyZenith.r * 0.2126 + b.skyZenith.g * 0.7152 + b.skyZenith.b * 0.0722;
     const abruptBiomeJump = this.historyValid && Math.abs(skyLuma - this._prevSkyLuma) > 0.35;
     const abruptEclipseJump = this.historyValid && Math.abs(eclipseAmount - this._prevEclipseAmount) > 0.25;
@@ -1229,7 +1239,7 @@ export class HDRPipeline {
     const readHistIdx = this.historyIndex;
     const writeHistIdx = 1 - this.historyIndex;
     const readTarget = this.cloudHistoryTargets[readHistIdx];
-    const writeTarget = this.cloudHistoryTargets[writeHistIdx];
+    const writeTarget = this._prepareHistoryTarget();
 
     const tu = this.taaMaterial.uniforms;
     tu.uCurrCloudTex.value = this.cloudTarget.textures[0];
@@ -1297,15 +1307,16 @@ export class HDRPipeline {
     }
 
     // Upsample & accumulate bloom pyramid
+    const bloomU = this.bloomUpMat.uniforms;
     this.fsMesh.material = this.bloomUpMat;
     let srcTex = this.bloomDownTargets[this.bloomLevels - 1].texture;
     let srcW = this.bloomDownTargets[this.bloomLevels - 1].width;
     let srcH = this.bloomDownTargets[this.bloomLevels - 1].height;
     for (let i = this.bloomLevels - 2; i >= 0; i--) {
       const dst = this.bloomUpTargets[i];
-      this.bloomUpMat.uniforms.uInputTex.value = srcTex;
-      this.bloomUpMat.uniforms.uPrevTex.value = this.bloomDownTargets[i].texture;
-      this.bloomUpMat.uniforms.uTexelSize.value.set(1.0 / srcW, 1.0 / srcH);
+      bloomU.uInputTex.value = srcTex;
+      bloomU.uPrevTex.value = this.bloomDownTargets[i].texture;
+      bloomU.uTexelSize.value.set(1.0 / srcW, 1.0 / srcH);
       r.setRenderTarget(dst);
       r.render(this.fsScene, this.fsCamera);
       srcTex = dst.texture;
@@ -1314,31 +1325,13 @@ export class HDRPipeline {
     }
 
     // 5. Final True AgX Filmic HDR Output Pass to Screen
-    this._sunProj.copy(b.sunDir).multiplyScalar(1000).add(camera.position).project(camera);
-    this._camForward.set(0, 0, -1).applyQuaternion(camera.quaternion);
-    const sunDot = Math.max(0, this._camForward.dot(b.sunDir));
-    const altYFinal = state.altitudeY ?? (camera.position.y + state.worldOffset.y);
-    const stratVacAtten = 1.0 - THREE.MathUtils.clamp((altYFinal - 420) / 420, 0, 0.88);
-    const eclipseGlareAtten = 1.0 - Math.pow(eclipseAmount, 1.4) * 0.86;
-    const sunVis = Math.pow(sunDot, 2.0) * (1.0 - state.effectiveStorm * 0.45) * stratVacAtten * eclipseGlareAtten;
-
     const fu = this.finalMaterial.uniforms;
     fu.uBloomTex.value = this.bloomUpTargets[0].texture;
-    fu.uExposure.value = state.exposure;
     fu.uBloomStrength.value = state.bloomStrength;
-    fu.uTime.value = state.time;
+    fu.uExposure.value = state.exposure;
     fu.uBoostAmount.value = state.boostAmount;
     fu.uLightningFlash.value = state.lightningFlash;
-    fu.uFxMult.value = fxMult;
-    fu.uSunScreenPos.value.set(this._sunProj.x * 0.5 + 0.5, this._sunProj.y * 0.5 + 0.5);
-    fu.uSunOnScreen.value = sunVis;
-    fu.uSunColor.value.copy(b.sunColor);
-    if (eclipseAmount > 0.01) {
-      const penWarm = Math.sin(eclipseAmount * Math.PI) * 0.48;
-      fu.uSunColor.value.r *= 1.0 + penWarm * 0.42;
-      fu.uSunColor.value.g *= 1.0 - penWarm * 0.36;
-      fu.uSunColor.value.b *= 1.0 - penWarm * 0.62;
-    }
+    fu.uAmmoniaLight.value = (b.weights?.[0] ?? 0) * (1 - eclipseAmount);
 
     this.fsMesh.material = this.finalMaterial;
     r.setRenderTarget(null);

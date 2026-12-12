@@ -5,11 +5,11 @@
  * Archetypes (11 shader programs — 22 GLSL3 stages, Apple Metal NaN-safe pow() & clamped HDR outputs):
  *  1. Colossal Jovian Floaters (Classic, Cathedral Spire & Armored Ember-Bellows) + Swaying Tendrils
  *  2. Obsidian Storm Medusas (Classic & Twin-Lobed) + Fractal 3D Bio-Lightning Arcs
- *  3. Bioluminescent Sky-Mantas & Void-Jellies + Laminar Spore Wake Trails
- *  4. Abyssal Siphonophore Veil-Whales (220m+ undulating colonial ribbons)
+ *  3. Bioluminescent Vortex Seeds & Flux Cells + Laminar Spore Wake Trails
+ *  4. Abyssal Pressure Colonies (220m+ undulating colonial ribbons)
  *  5. Aetheric Radiolarians (hollow geodesic crystal lattice cages + counter-rotating prismatic rings & nucleus)
- *  6. Cyclone Leviathan Kites (swept triple-finned living ember-sail airfoils with wingtip wake ribbons)
- *  7. Solar Crown-Anemones (hollow undulating torus halo-crowns with inward-beating cilia & anchor curtains)
+ *  6. Cyclone spirals (helical membranes)
+ *  7. Solar Crown-Anemones (hollow undulating torus halo-crowns with inward-beating cilia & radiant arches)
  *  8. Curling Tendril Mist Wrap (grazing-faded premultiplied translucent mist collars)
  */
 
@@ -753,7 +753,13 @@ void main() {
   vec3 biomeArcBase = mix(vec3(0.56, 0.36, 1.85), uAccentColor * 1.75, clamp(0.28 + uSpriteStorm * 0.52 + uAuroraStrength * 0.42 + uDiamondRain * 0.4, 0.0, 0.82));
   vec3 arcCol = mix(biomeArcBase, vec3(1.85, 1.82, 2.35), smoothstep(0.35, 0.92, hairline));
   arcCol = mix(arcCol, vec3(0.35, 1.55, 2.20), clamp(sonarWave * 0.8, 0.0, 1.0));
-  vec3 electricGlow = arcCol * localArc;
+  // Charged folds carry slow, colored pulses distinct from the white
+  // atmospheric discharges. The material responds to the passing front.
+  float path = angle * 6.0 + vLocalPos.y * 12.0 + chitinRelief * 1.6;
+  float pulseBand = safePow(0.5 + 0.5 * cos(path - uTime * 1.7 + uPhase), 12.0);
+  vec3 chargeTint = mix(vec3(0.12, 0.76, 1.58), vec3(1.65, 0.22, 0.065), clamp(uSpriteStorm, 0.0, 1.0));
+  vec3 electricGlow = arcCol * localArc + chargeTint * pulseBand * (rimSubtle + 0.07)
+                    * (0.4 + uBiolumMult * 0.32) * stormCharge;
 
   vec3 biomeAurora = evalAuroraBounce(vWorldPos, Ncoat, V, 0.85);
   vec3 biomeCrystal = evalCrystalIridescence(vLocalPos, Ncoat, V, L, 1.15);
@@ -989,12 +995,12 @@ void main() {
   vec3 activeTint = mix(biomeTint, forkSilverViolet, isSub * 0.68);
   activeTint = mix(activeTint, vec3(0.38, 1.75, 2.35), clamp(sonarWave * 0.82, 0.0, 1.0));
 
-  vec3 hotCoreCol = mix(activeTint, vec3(0.96, 0.98, 1.0), mix(mix(0.86, 0.62, isSub), 0.38, coolingPhase));
+  vec3 hotCoreCol = mix(vec3(0.08, 0.58, 1.4), activeTint, 0.34 + 0.28 * coolingPhase);
   vec3 sheathCol = mix(activeTint, vec3(0.84, 0.88, 1.0), 0.18 * (1.0 - coolingPhase));
   vec3 coronaCol = mix(activeTint * vec3(0.62, 0.42, 1.25), vec3(0.34, 0.22, 0.96), 0.45);
 
   float peakEnergy = (2.6 + uStormIntensity * 4.4 + uSpriteStorm * 2.0 + uBiolumMult * 0.55 + uCallPulse * 3.2 + sonarWave * 3.6);
-  float energy = activeEnv * leaderMask * endFade * tierPower * beadMod * peakEnergy * uScaleFade;
+  float energy = activeEnv * leaderMask * endFade * tierPower * beadMod * peakEnergy * uScaleFade * 0.5;
 
   vec3 hdrPlasma =
     hotCoreCol * core * energy * mix(1.18, 1.02, isSub) +
@@ -1035,39 +1041,12 @@ void main() {
   float t = uTime;
   float speedBoost = 1.0 + uSonarExcite * 0.5;
 
-  if (uIsJelly < 0.5) {
-    float span = abs(pos.x);
-    float wingFlex = pow(max(1e-5, clamp(span, 0.0, 1.6)), 1.35);
-    float flapPhase = t * 1.18 * speedBoost + uPhase - pos.z * 1.75 - span * 0.85;
-    float flap = sin(flapPhase);
-    float secondary = sin(flapPhase * 2.0 + 0.7) * 0.04;
-
-    pos.y += (flap * 0.32 + secondary) * wingFlex;
-    pos.x *= 1.0 - abs(flap) * 0.042 * clamp(span, 0.0, 1.0);
-
-    float tailMask = smoothstep(0.55, 2.4, pos.z);
-    if (tailMask > 0.001) {
-      float tailWave = sin(t * 1.65 * speedBoost + uPhase - pos.z * 2.5);
-      pos.y += tailWave * 0.20 * tailMask;
-      pos.x += cos(t * 1.05 + uPhase - pos.z * 2.0) * 0.13 * tailMask;
-    }
-
-    float dYdx = cos(flapPhase) * 0.40 * sign(pos.x) * clamp(span, 0.0, 1.0);
-    norm = normalize(vec3(norm.x - dYdx, norm.y, norm.z));
-  } else {
-    float bellMask = 1.0 - aSwimData.x;
-    float pulse = sin(t * 0.92 * speedBoost + uPhase - pos.z * 1.8);
-    float expand = 1.0 + pulse * 0.17 * (0.3 + 0.7 * smoothstep(-0.6, 0.4, pos.z));
-    pos.xy *= mix(1.0, expand, bellMask);
-    pos.z += pulse * 0.075 * bellMask;
-
-    if (aSwimData.x > 0.01) {
-      float trail = aSwimData.x * aSwimData.x;
-      float angle = atan(pos.y, pos.x);
-      pos.x += sin(t * 1.18 + uPhase + angle * 2.0 - pos.z * 2.4) * 0.22 * trail;
-      pos.y += cos(t * 1.00 + uPhase * 1.3 + angle * 2.0 - pos.z * 2.1) * 0.22 * trail;
-    }
-  }
+  // Rotate around the drift axis. Compression travels across the gas cells.
+  float spin = t * mix(0.79, -0.43, uIsJelly) + uPhase;
+  mat2 turn = mat2(cos(spin), sin(spin), -sin(spin), cos(spin));
+  float pulse = sin(t * 2.1 + uPhase - pos.z * 4.2);
+  pos.xy = turn * pos.xy * (1.0 + 0.12 * pulse * speedBoost);
+  norm.xy = turn * norm.xy;
 
   vLocalPos = pos;
 
@@ -1157,7 +1136,7 @@ void main() {
 `;
 
 // ============================================================================
-// 6. ABYSSAL SIPHONOPHORE VEIL-WHALES
+// 6. ABYSSAL PRESSURE COLONIES
 // ============================================================================
 
 export const SIPHONOPHORE_VERT = /* glsl */ `
@@ -1326,11 +1305,9 @@ void main() {
     float beat = sin(t * 0.92 + uPhase) * 0.065 + uCallPulse * 0.14;
     pos *= 1.0 + beat * aAlienData.y;
   } else {
-    // Refractive hanging crystal anchor filaments sway languidly in stratospheric jet stream
-    float sway = hangT * hangT;
-    float shear = 0.28 + uStormIntensity * 0.42;
-    pos.x += (sin(t * 0.38 + uPhase + pos.z * 4.0 - hangT * 4.5) * 0.16 + shear * 0.25) * sway;
-    pos.z += (cos(t * 0.32 + uPhase + pos.x * 4.0 - hangT * 4.0) * 0.15 + shear * 0.12) * sway;
+    // Integer frequencies keep both sides of each closed orbit coincident.
+    float phase = t * 0.38 + uPhase + hangT * 18.849556;
+    pos *= 1.0 + sin(phase) * (0.024 + uStormIntensity * 0.015);
   }
 
   vLocalPos = pos;
@@ -1419,7 +1396,7 @@ void main() {
     float nodeLight = smoothstep(0.45, 0.95, glowW);
     emission = mix(vec3(0.28, 1.45, 2.05), prism * 1.85, 0.55) * nodeLight * (0.45 + 0.45 * pulse + excite * 1.6);
   } else {
-    // Refractive hanging crystal filaments with falling star-beads
+    // Traveling light along crystal orbits
     float bead = smoothstep(0.15, 0.0, abs(fract(hangT * 7.0 - uTime * 0.16 + uVariant * 4.0) - 0.5));
     emission = mix(vec3(0.32, 1.55, 2.15), prism * 1.9, 0.5) * (bead * 1.4 + fresnel * 0.5) * (0.65 + excite);
   }
@@ -1467,28 +1444,10 @@ void main() {
   vec3 norm = normal;
 
   float t = uTime;
-  float span = aAlienData.x;
-  float sail = aAlienData.y;
-  float ribbonT = aAlienData.z;
-
-  // Powerful, monumental slow soaring flex of colossal 120m swept cyclone wings
-  float wingWave = sin(t * 0.60 + uPhase - pos.z * 2.2 - span * 1.4);
-  float wingFlex = pow(max(1e-5, clamp(span, 0.0, 1.2)), 1.45);
-  pos.y += wingWave * 0.14 * wingFlex;
-
-  // Taut aerodynamic sail vibration in deep cyclonic shear
-  if (sail > 0.1 && ribbonT < 0.05) {
-    float flutter = sin(t * 3.6 + uPhase * 2.0 - pos.z * 16.0 + abs(pos.x) * 10.0);
-    pos.y += flutter * 0.011 * sail * (0.6 + uStormIntensity * 0.8);
-  }
-
-  // Long trailing wingtip wind-wake streamers ripple gracefully behind the swept blades
-  if (ribbonT > 0.01) {
-    float whip = ribbonT * ribbonT;
-    float speed = 2.2 + uStormIntensity * 1.1 + uSonarExcite * 0.9;
-    pos.y += sin(t * speed + uPhase - ribbonT * 8.5 + sign(pos.x) * 1.2) * 0.11 * whip;
-    pos.x += cos(t * (speed * 0.72) + uPhase - ribbonT * 6.4) * 0.075 * whip;
-  }
+  float spin = t * 0.39 + uPhase + sin(t + uPhase - pos.z * 4.0) * 0.17;
+  mat2 turn = mat2(cos(spin), sin(spin), -sin(spin), cos(spin));
+  pos.xy = turn * pos.xy * (1.0 + 0.1 * sin(t * 0.72 - pos.z * 3.0));
+  norm.xy = turn * norm.xy;
 
   vLocalPos = pos;
   vec4 worldPos = modelMatrix * vec4(pos, 1.0);
@@ -1587,7 +1546,7 @@ void main() {
 export const CROWN_ANEMONE_VERT = /* glsl */ `
 precision highp float;
 
-in vec3 aAlienData; // x: ciliaMask (0 torus body -> 1 inward cilia), y: anchorHangT (0..1 hanging curtain), z: ringAngleNorm (0..1)
+in vec3 aAlienData; // x: ciliaMask (0 torus body -> 1 inward cilia), y: arch height (0..1), z: ringAngleNorm (0..1)
 
 uniform float uTime;
 uniform float uPhase;
@@ -1615,10 +1574,8 @@ void main() {
   float ringWave = sin(t * 0.46 + uPhase + ang * 3.0);
   float swell = 1.0 + ringWave * 0.048 + sin(uCallPulse * 3.14159265) * 0.06;
 
-  if (hangT < 0.01) {
-    pos.xz *= swell;
-    pos.y += cos(t * 0.38 + uPhase + ang * 2.0) * 0.045;
-  }
+  pos.xz *= swell;
+  pos.y += cos(t * 0.38 + uPhase + ang * 2.0) * 0.045;
 
   // Inward-pointing bioluminescent cilia wave languidly like giant deep-sea anemone fronds
   if (cilia > 0.01) {
@@ -1628,7 +1585,7 @@ void main() {
     pos.xz *= 1.0 - beat * 0.06 * flex;
   }
 
-  // Long swaying anchor curtains drift slowly in wind shear
+  // The arches flex in the jet stream while staying anchored at both ends
   if (hangT > 0.01) {
     float sway = hangT * hangT;
     float gust = 0.28 + uStormIntensity * 0.45;
@@ -1713,11 +1670,11 @@ void main() {
 
   float ciliaGlow = safePow(clamp(cilia, 0.0, 1.0), 1.4) * (1.25 + 1.65 * ringPulse + 1.2 * fastSpark);
   float haloRim = fresnel * (0.65 + 0.65 * ringPulse) * (1.0 - hangT * 0.55);
-  float curtainNode = hangT > 0.05 ? smoothstep(0.16, 0.0, abs(fract(hangT * 6.0 - uTime * 0.14 + vAlienData.z * 5.0) - 0.5)) * (1.0 - hangT * 0.3) : 0.0;
+  float archNode = hangT > 0.05 ? (1.0 - smoothstep(0.0, 0.26, abs(fract(vAlienData.z * 7.0 - uTime * 0.48) - 0.5))) + 0.52 * hangT : 0.0;
 
   float bioScale = 0.52 + uBiolumMult * 0.28 + uAuroraStrength * 0.26;
-  vec3 emission = crownBioCol * (ciliaGlow + haloRim * 0.85 + curtainNode * 1.35) * bioScale;
-  emission += mix(vec3(0.25, 2.0, 2.35), crownBioCol * 1.3, 0.45) * (cilia + fresnel + curtainNode) * excite * 1.15;
+  vec3 emission = crownBioCol * (ciliaGlow + haloRim * 0.85 + archNode * 1.35) * bioScale;
+  emission += mix(vec3(0.25, 2.0, 2.35), crownBioCol * 1.3, 0.45) * (cilia + fresnel + archNode) * excite * 1.15;
 
   vec3 boltDiff, boltSpec;
   evalLightning(vWorldPos, N, V, 36.0, 0.35, boltDiff, boltSpec);

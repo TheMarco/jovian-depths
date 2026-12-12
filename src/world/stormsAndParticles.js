@@ -88,6 +88,14 @@ function randRange(lo, hi) {
 // GLSL3 Shaders — 1. Photoreal Dielectric-Breakdown Lichtenberg Lightning
 // ---------------------------------------------------------------------------
 
+// Treat atmospheric discharges as background light sources. World positions
+// still drive perspective, lighting, timing and distance falloff. With LEQUAL
+// and no depth writes, only pixels untouched by opaque geometry can glow.
+const SKY_DISCHARGE_POSITION = /* glsl */ `
+  gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+  gl_Position.z = gl_Position.w;
+`;
+
 const LIGHTNING_VERT = /* glsl */ `
 in vec3 aOther;
 in vec4 aRibbon; // x: sideSign (-1/+1), y: endSign (0/1), z: halfWidth, w: branchTier (0..1)
@@ -148,7 +156,7 @@ void main() {
   vSeed = aMeta.w;
   vDist = length(cameraPosition - worldPos);
 
-  gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+  ${SKY_DISCHARGE_POSITION}
 }
 `;
 
@@ -284,7 +292,7 @@ void main() {
     + rightAxis * (position.x * uSize.x)
     + orthoUp * (position.y * uSize.y);
   vDist = dist;
-  gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+  ${SKY_DISCHARGE_POSITION}
 }
 `;
 
@@ -413,7 +421,7 @@ void main() {
   vSeed = aMeta.w;
   vDist = length(cameraPosition - worldPos);
 
-  gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+  ${SKY_DISCHARGE_POSITION}
 }
 `;
 
@@ -534,7 +542,7 @@ void main() {
     + rightAxis * (position.x * uSize.x)
     + upAxis * (position.y * uSize.y);
   vDist = dist;
-  gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+  ${SKY_DISCHARGE_POSITION}
 }
 `;
 
@@ -951,6 +959,10 @@ uniform float uBoxSize;
 uniform float uStormIntensity;
 uniform float uBoostAmount;
 uniform float uRainDensity;
+uniform vec3 uRainProfile;
+uniform float uEddyPower;
+uniform float uFallSpeed;
+uniform float uAirVisibility;
 uniform float uGlintBoost;
 uniform vec3 uSunDir;
 
@@ -978,7 +990,8 @@ void main() {
     sin(uTime * 0.55 + phase * 9.424) * (2.2 + uStormIntensity * 4.0)
   );
 
-  vec3 rel = mod(aBasePos + windMod + shearDrift - uCamMod + halfBox, uBoxSize) - halfBox;
+  float eddy = 0.55 + uEddyPower * (0.65 + 0.65 * uRainProfile.x);
+  vec3 rel = mod(aBasePos + windMod + shearDrift * eddy - uCamMod + halfBox, uBoxSize) - halfBox;
   vec3 worldPos = uCameraPos + rel;
 
   float maxAxis = max(abs(rel.x), max(abs(rel.y), abs(rel.z)));
@@ -996,9 +1009,22 @@ void main() {
     return;
   }
 
+  // Differentiate the same drift that moves the particles. The two bands
+  // share a gust front, with eddies knocking the fine mist farther off axis.
   vec3 particleVel = uWindVel * speedScale;
-  float rainPull = max(uStormIntensity, uRainDensity * 1.15);
-  particleVel.y -= rainPull * (18.0 + aProps.z * 28.0);
+  float rainPull = min(uRainDensity, 1.3);
+  float wet = smoothstep(0.02, 0.64, rainPull);
+  vec3 mixRain = uRainProfile * wet;
+  particleVel.y -= uFallSpeed * mix(1.0, 1.35, isFastBand);
+  vec3 driftVel = vec3(
+    0.65 * cos(uTime * 0.65 + phase * 12.566) * (2.2 + uStormIntensity * 4.0),
+    -0.85 * sin(uTime * 0.85 + phase * 18.849) * (1.6 + uStormIntensity * 3.5),
+    0.55 * cos(uTime * 0.55 + phase * 9.424) * (2.2 + uStormIntensity * 4.0)
+  );
+  particleVel += driftVel * eddy;
+  float curtain = sin(dot(worldPos.xz, vec2(0.053, 0.084)) - uTime * 1.4 + worldPos.y * 0.026);
+  alpha *= uAirVisibility * mix(0.55, 0.83 + 0.37 * curtain, wet);
+
   vec3 relVel = particleVel - uCameraVel;
 
   float speed = length(relVel);
@@ -1038,6 +1064,11 @@ void main() {
 
   float halfWidth = max(baseSize * (0.28 + 0.16 * (1.0 - clamp(rainPull, 0.0, 1.0)) + calmMoteMix * 0.25), camDist * 0.0019);
 
+  // Hail is short and faceted. Charged and liquid drops trail narrow tails.
+  float needle = wet * (1.0 - uRainProfile.x - uRainProfile.y);
+  finalHalfLen *= 1.0 + 0.86 * needle - 0.62 * mixRain.x;
+  finalHalfLen = mix(finalHalfLen, halfWidth * 1.62, mixRain.y);
+  halfWidth *= 1.0 + 0.45 * mixRain.y - 0.38 * needle;
   vec3 quadWorld = worldPos
     + streakDir * (position.x * 2.0 * finalHalfLen)
     + sideDir * (position.y * 2.0 * halfWidth);
@@ -1074,6 +1105,7 @@ uniform vec3 uSunColor;
 uniform vec3 uLightningColor;
 uniform float uStormIntensity;
 uniform float uRainDensity;
+uniform vec3 uRainProfile;
 uniform float uBoostAmount;
 uniform float uLightningFlash;
 uniform vec4 uParticleProfile; // x: sunlitDust, y: volcanicAsh, z: iceFlurry, w: abyssMarineSnow
@@ -1095,7 +1127,7 @@ void main() {
   vec3 iceTint = mix(uCloudLit, vec3(0.92, 0.97, 1.15), 0.68);
   vec3 rainTint = mix(vec3(0.62, 0.78, 1.08), uLightningColor, 0.45);
 
-  float rainMix = clamp(max(uStormIntensity, uRainDensity) * (0.35 + 0.55 * vKind), 0.0, 0.88);
+  float rainMix = clamp(uRainDensity * (0.56 + 0.48 * vKind), 0.0, 1.0);
   vec3 col = mix(dustTint, iceTint, smoothstep(0.25, 0.75, vKind));
   col = mix(col, rainTint, rainMix);
 
@@ -1108,6 +1140,15 @@ void main() {
   col = mix(col, flurryTint, clamp(uParticleProfile.z * 0.58 * (0.40 + 0.60 * vKind), 0.0, 0.64));
   col = mix(col, marineTint, clamp(uParticleProfile.w * 0.45 * (1.0 - rainMix * 0.5), 0.0, 0.50));
 
+  vec3 rain = uRainProfile * smoothstep(0.02, 0.68, uRainDensity);
+  float facets = 1.0 - smoothstep(0.74, 0.95, abs(vUv.x) + 0.72 * abs(vUv.y));
+  float split = step(0.14, vUv.x - vUv.y * 0.57);
+  shape = mix(shape, facets * (0.23 + 0.68 * split), rain.y);
+  shape = mix(shape, 0.39 * exp(-4.8 * r2), rain.x);
+  float head = exp(-18.0 * (vUv.x - 0.36) * (vUv.x - 0.36) - 6.0 * vUv.y * vUv.y);
+  shape += head * (rain.z * 1.75 + rainMix * 0.19);
+  col = mix(col, vec3(0.78, 1.48, 1.98) + split * vec3(0.92, 0.58, 0.36), rain.y);
+  col = mix(col, mix(vec3(2.3, 0.21, 0.08), vec3(1.45, 0.48, 2.3), vKind), rain.z);
   col += uLightningColor * (uLightningFlash * (1.2 + vKind * 1.1));
   col += vec3(0.32, 1.55, 2.05) * vSonarHit * 0.95;
 
@@ -1328,6 +1369,7 @@ void main() {
 
 const VIRGA_FRAG = /* glsl */ `
 precision highp float;
+uniform vec3 uRainProfile;
 
 in vec2 vUv;
 in float vAlpha;
@@ -1381,6 +1423,9 @@ void main() {
 
   // Subtle top-to-bottom lighting gradient + dramatic storm lightning illumination across rain sheets
   vec3 mistCol = mix(uCloudShadow * 1.25, mix(uFogColor, uCloudLit, 0.45), 0.35 + 0.65 * vUv.y);
+  mistCol = mix(mistCol, vec3(0.54, 0.75, 1.13), uRainProfile.y * 0.31);
+  mistCol += vec3(0.88, 0.13, 0.38) * uRainProfile.z * (0.36 + streaks);
+  streaks = mix(streaks, rainVeil * 0.80, uRainProfile.x);
   mistCol += uLightningColor * uLightningFlash * (1.15 + 0.75 * streaks);
 
   float alpha = clamp(sheetMask * (0.28 * rainVeil + 0.72 * streaks) * 0.24 * vAlpha, 0.0, 0.38);
@@ -5369,6 +5414,10 @@ export class StormAndParticleSystem {
         uBoxSize: { value: STREAK_BOX_SIZE },
         uStormIntensity: { value: 0.45 },
         uRainDensity: { value: 0.0 },
+        uFallSpeed: { value: 0 },
+        uRainProfile: { value: new THREE.Vector3() },
+        uEddyPower: { value: 0 },
+        uAirVisibility: { value: 1 },
         uBoostAmount: { value: 0 },
         uGlintBoost: { value: 0.55 },
         uSunDir: { value: new THREE.Vector3(0.46, 0.56, -0.68) },
@@ -5494,6 +5543,7 @@ export class StormAndParticleSystem {
         uWindVel: { value: new THREE.Vector3(20, -4, 8) },
         uBoxSize: { value: VIRGA_BOX_SIZE },
         uRainAmount: { value: 0.0 },
+        uRainProfile: { value: new THREE.Vector3() },
         uCloudLit: { value: new THREE.Color(0xf6dfc0) },
         uCloudShadow: { value: new THREE.Color(0x2b1b15) },
         uFogColor: { value: new THREE.Color(0x8a6d52) },
@@ -5755,7 +5805,8 @@ export class StormAndParticleSystem {
     fxMultiplierOrOpts = 1.0,
     turbulenceMultiplierArg = 1.0,
     cameraCloudDensityArg = 0.0,
-    altitudeYArg = null
+    altitudeYArg = null,
+    weather = null
   ) {
     const safeDt = clamp(dt || 0.016, 0.0001, 0.1);
     const camPos = cameraPos || this._zeroVel;
@@ -5789,8 +5840,8 @@ export class StormAndParticleSystem {
     const hazeAmount = biome?.hazeAmount ?? 0.35;
     const fogBankDensity = biome?.fogBankDensity ?? (0.55 + hazeAmount * 1.15);
     const spriteStorm = biome?.spriteStorm ?? 0.0;
-    const diamondRain = biome?.diamondRain ?? 0.0;
-    const rainDensity = biome?.rainDensity ?? 0.0;
+    const diamondRain = weather?.diamond ?? biome?.diamondRain ?? 0.0;
+    const rainDensity = weather?.density ?? biome?.rainDensity ?? 0.0;
     const wispCurl = biome?.wispCurl ?? 0.6;
     const iridescence = biome?.iridescence ?? 0.0;
     const auroraStrength = biome?.auroraStrength ?? 0.0;
@@ -6053,7 +6104,8 @@ export class StormAndParticleSystem {
       (9.0 - 7.0 * jetCos) * windSpeedScale
     );
 
-    const rainPullY = Math.max(storm, rainDensity * 1.15) * 14.0;
+    if (weather) this._windVel.add(weather.gust);
+    const rainPullY = weather?.fallSpeed ?? rainDensity * 32;
 
     this._windAccumSpore.x = posMod(this._windAccumSpore.x + this._windVel.x * safeDt * 0.28, SPORE_BOX_SIZE);
     this._windAccumSpore.y = posMod(this._windAccumSpore.y + (this._windVel.y * 0.18 + 1.2) * safeDt, SPORE_BOX_SIZE);
@@ -6163,7 +6215,11 @@ export class StormAndParticleSystem {
       wu.uWindVel.value.copy(this._windVel);
       wu.uCameraVel.value.copy(camVel);
       wu.uStormIntensity.value = storm * stratAirMask;
-      wu.uRainDensity.value = rainDensity * fxMult * stratAirMask;
+      wu.uRainDensity.value = rainDensity * stratAirMask;
+      wu.uAirVisibility.value = stratAirMask * fxMult;
+      wu.uFallSpeed.value = rainPullY;
+      wu.uEddyPower.value = weather?.flow.w ?? storm;
+      if (weather) wu.uRainProfile.value.copy(weather.rain);
       wu.uBoostAmount.value = boost;
       wu.uGlintBoost.value = glintWeight * fxMult * stratAirMask;
       wu.uSunDir.value.copy(sunDir);
@@ -6178,7 +6234,8 @@ export class StormAndParticleSystem {
     }
 
     // 9. Sync Glittering Prismatic Diamond Rain Cascade Uniforms (auto-culled when inactive!)
-    const effectiveDiamond = clamp(diamondRain * fxMult + this._diamondBurst, 0.0, 2.0);
+    const burst = weather && weather.mode !== 'auto' ? 0 : this._diamondBurst;
+    const effectiveDiamond = clamp((diamondRain + burst) * fxMult * stratAirMask, 0.0, 2.0);
     this._diamondMesh.visible = effectiveDiamond > 0.015;
     if (this._diamondMesh.visible) {
       const du = this._diamondMat.uniforms;
@@ -6198,8 +6255,7 @@ export class StormAndParticleSystem {
     }
 
     // 10. Sync Diagonal Volumetric Ammonia Rain / Virga Curtains (auto-culled in clear biomes & stratosphere!)
-    const stormRainFallback = storm > 0.62 ? (storm - 0.62) * 1.45 : 0.0;
-    const effectiveRain = clamp((rainDensity * 0.95 + stormRainFallback * (0.45 + rainDensity * 0.55)) * fxMult * stratAirMask * abyssStormBoost, 0.0, 1.6);
+    const effectiveRain = clamp(rainDensity * fxMult * stratAirMask * abyssStormBoost, 0.0, 1.6);
     this._virgaMesh.visible = effectiveRain > 0.025;
     if (this._virgaMesh.visible) {
       const vu = this._virgaMat.uniforms;
@@ -6209,6 +6265,7 @@ export class StormAndParticleSystem {
       vu.uWindMod.value.copy(this._windAccumVirga);
       vu.uWindVel.value.copy(this._windVel);
       vu.uRainAmount.value = effectiveRain;
+      if (weather) vu.uRainProfile.value.copy(weather.rain);
       vu.uCloudLit.value.copy(cloudLit);
       vu.uCloudShadow.value.copy(cloudShadow);
       vu.uFogColor.value.copy(fogColor);

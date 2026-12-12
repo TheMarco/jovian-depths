@@ -8,7 +8,6 @@ import * as THREE from 'three';
  *   ultra-fine fibrous wispy smoke filaments (B), ridged turbulent smoke creases/veins (A).
  * - curlTex (48^3 RGBA): Analytical finite-difference divergence-free 3D Curl vector field (RGB, 0.5 = 0)
  *   computed from 3 independent seamless 3D vector potentials + vorticity magnitude (A).
- * - blueNoiseTex (64x64 RGBA): Decorrelated quasi-blue-noise spatiotemporal dithering texture.
  *
  * Pre-baked power-of-2 gradient lattices & hoisted loop invariants keep startup well under 450ms.
  */
@@ -505,33 +504,7 @@ export function createCloudVolumeTextures() {
   curlTex.needsUpdate = true;
 
   // =========================================================================
-  // 4. 64x64 Quasi-Blue-Noise Spatiotemporal Dither Texture
-  //    R: Raymarch jitter, G: Aurora/God-ray decorrelated jitter, B: Halton offset
-  // =========================================================================
-  const bSize = 64;
-  const bData = new Uint8Array(bSize * bSize * 4);
-  for (let y = 0; y < bSize; y++) {
-    for (let x = 0; x < bSize; x++) {
-      const ig = (52.9829189 * ((0.06711056 * x + 0.00583715 * y) % 1.0)) % 1.0;
-      const ig2 = (52.9829189 * ((0.06711056 * (x + 19) + 0.00583715 * (y + 37)) % 1.0)) % 1.0;
-      const ig3 = (52.9829189 * ((0.06711056 * (x + 43) + 0.00583715 * (y + 11)) % 1.0)) % 1.0;
-      const idx = (y * bSize + x) * 4;
-      bData[idx] = toByte(ig);
-      bData[idx + 1] = toByte(ig2);
-      bData[idx + 2] = toByte(ig3);
-      bData[idx + 3] = 255;
-    }
-  }
-
-  const blueNoiseTex = new THREE.DataTexture(bData, bSize, bSize, THREE.RGBAFormat);
-  blueNoiseTex.minFilter = THREE.NearestFilter;
-  blueNoiseTex.magFilter = THREE.NearestFilter;
-  blueNoiseTex.wrapS = THREE.RepeatWrapping;
-  blueNoiseTex.wrapT = THREE.RepeatWrapping;
-  blueNoiseTex.needsUpdate = true;
-
-  // =========================================================================
-  // 5. 256x256 Seamless 2D Macro Weather Atlas (weatherTex — 7.2km x 7.2km tile!)
+  // 4. 256x256 Seamless 2D Macro Weather Atlas (weatherTex — 7.2km x 7.2km tile!)
   //    Eliminates periodic cos(x)*cos(z) cloud grids & replaces 7 redundant 3D lookups
   //    with a single blazing-fast 2D texture read:
   //      R: Non-repeating convective supercell / thunderhead tower & cliff massifs
@@ -699,5 +672,5 @@ export function createCloudVolumeTextures() {
   weatherTex.wrapT = THREE.RepeatWrapping;
   weatherTex.needsUpdate = true;
 
-  return { shapeTex, detailTex, curlTex, blueNoiseTex, weatherTex, weatherData: wData, weatherSize: wSize };
+  return { shapeTex, detailTex, curlTex, weatherTex, weatherData: wData, weatherSize: wSize };
 }

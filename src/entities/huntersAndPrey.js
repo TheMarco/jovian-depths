@@ -1,3 +1,4 @@
+import { gasCells, windSpiral } from './alienForms.js';
 import * as THREE from 'three';
 import {
   PREY_SHOAL_VERT,
@@ -16,16 +17,16 @@ import {
  * Fast Alien Predators & Flocking Prey Ecosystem ("Jovian Depths" V3)
  * Infinite 3D toroidal streaming space (1400m across X, Y, Z — NO ceiling, NO floor):
  *
- * 1. THE HUNTED — 3 Biome-Endemic 3D Boids Aero-Shoals (32 boids each = 96 instanced alien prey):
- *    - Shoal A: Glacial/Prismatic Crystal-Darts (tri-fin crystal-arrows) — Turquoise (3), Diamond Rain (9), Ammonia (0), Rose-Gold (2)
- *    - Shoal B: Phosphine Neon-Polyp Darts (winged aero-squids) — Sulfur Aurora (4), Emerald Phosphine (7), Obsidian Supercell (6)
- *    - Shoal C: Ember-Glider Spindles (four-wing ember sails) — Great Red Cyclone (1), Amber Abyss (5), Crimson Squall (8)
+ * 1. THE HUNTED — 3 Biome-Endemic 3D Boids Aero-Shoals (11 individuals per shoal):
+ *    - Shoal A: Glacial/Prismatic Crystal-Darts (twisted vanes) — Turquoise (3), Diamond Rain (9), Ammonia (0), Rose-Gold (2)
+ *    - Shoal B: Phosphine Neon-Polyp Darts (paired gas cells) — Sulfur Aurora (4), Emerald Phosphine (7), Obsidian Supercell (6)
+ *    - Shoal C: Ember-Glider Spindles (five fluted vanes) — Great Red Cyclone (1), Amber Abyss (5), Crimson Squall (8)
  *    Real 3D Boids AI (cohesion, alignment, separation, curved 3D canyon patrol, explosive starburst evasion < 95m, sonar spiral).
  *
  * 2. THE HUNTERS — 2 Distinct Fast Alien Apex Predator Species:
  *    - Abyssal Comb-Dragons (4 solitary territorial segmented apex predators, 46–68m long, 48 m/s cruise / 125 m/s lunge!)
  *      Obsidian Supercell (6), Crimson Squall (8), Emerald Phosphine (7), Sulfur Aurora (4), Amber Abyss (5), Great Red Cyclone (1)
- *    - Razor Storm-Shrikes (6 ultra-agile twin-crescent-wing dart predators in 2 coordinated packs of 3, 55 m/s cruise / 140 m/s dive!)
+ *    - Razor Storm-Shrikes (6 ultra-agile spiral predators in 2 coordinated packs of 3, 55 m/s cruise / 140 m/s dive!)
  *      Great Red Cyclone (1), Turquoise Stratosphere (3), Rose-Gold Alpenglow (2), Crystal Diamond Rain (9), Ammonia Citadels (0)
  *
  * Real State Machine: PATROL -> STALK -> LUNGE_PURSUIT -> STRIKE_FLASH -> BANK_RECOVERY
@@ -35,7 +36,7 @@ import {
 const WRAP_SIZE = 1400;
 const HALF_WRAP = WRAP_SIZE * 0.5;
 const TWO_PI = Math.PI * 2;
-const BOIDS_PER_SHOAL = 32;
+const BOIDS_PER_SHOAL = 11;
 const SHOAL_COUNT = 3;
 
 const STATE_PATROL = 0;
@@ -156,62 +157,6 @@ class MeshBuilder {
     this.indices.push(a, b, c, b, d, c);
   }
 
-  addTube(points, radii, radialSegs, extraFn) {
-    const numPts = points.length;
-    const baseVertex = this.vertexCount;
-    const tangent = new THREE.Vector3();
-    const uVec = new THREE.Vector3();
-    const vVec = new THREE.Vector3();
-    const fallbackUp = new THREE.Vector3(1, 0, 0);
-
-    for (let j = 0; j < numPts; j++) {
-      const p = points[j];
-      if (j === 0) tangent.subVectors(points[1], points[0]);
-      else if (j === numPts - 1) tangent.subVectors(points[j], points[j - 1]);
-      else tangent.subVectors(points[j + 1], points[j - 1]);
-      safeNormalizeVec(tangent, 0, 0, 1);
-
-      if (Math.abs(tangent.x) > 0.88) fallbackUp.set(0, 0, 1);
-      else fallbackUp.set(1, 0, 0);
-
-      uVec.crossVectors(fallbackUp, tangent);
-      safeNormalizeVec(uVec, 0, 1, 0);
-      vVec.crossVectors(tangent, uVec);
-      safeNormalizeVec(vVec, 1, 0, 0);
-
-      const r = radii[j];
-      const vCoord = j / Math.max(1, numPts - 1);
-      const ex = extraFn(vCoord, j);
-
-      for (let i = 0; i <= radialSegs; i++) {
-        const uCoord = i / radialSegs;
-        const angle = uCoord * TWO_PI;
-        const cs = Math.cos(angle);
-        const sn = Math.sin(angle);
-        this.addVertex(
-          p.x + (uVec.x * cs + vVec.x * sn) * r,
-          p.y + (uVec.y * cs + vVec.y * sn) * r,
-          p.z + (uVec.z * cs + vVec.z * sn) * r,
-          uCoord,
-          vCoord,
-          ex[0] || 0,
-          ex[1] || 0,
-          ex[2] || 0,
-          ex[3] || 0
-        );
-      }
-    }
-
-    const stride = radialSegs + 1;
-    for (let j = 0; j < numPts - 1; j++) {
-      for (let i = 0; i < radialSegs; i++) {
-        const a = baseVertex + j * stride + i;
-        this.addQuad(a, a + 1, a + stride, a + stride + 1);
-      }
-    }
-  }
-
-  // Add a sculpted double-sided ribbon strip from two edge point arrays
   addStrip(edgeA, edgeB, extraAFn, extraBFn) {
     const n = edgeA.length;
     const baseV = this.vertexCount;
@@ -248,584 +193,6 @@ class MeshBuilder {
     }
     return geo;
   }
-}
-
-// ============================================================================
-// 1. PREY GEOMETRIES — 3 DISTINCT ALIEN AERO-SHOAL MORPHOLOGIES (facing -Z)
-//    aPreyData: x = axialT (0 nose -> 1 tail tip), y = finMask, z = organMask
-// ============================================================================
-
-// Shoal A: Glacial / Prismatic Crystal-Darts (Tri-finned 120° radial crystal-arrow + sail streamers)
-function createCrystalDartGeometry() {
-  const b = new MeshBuilder('aPreyData', 3);
-
-  // A. Faceted tri-keeled crystalline fuselage (6 radial sides with 3 sharp prism keels)
-  const radialSegs = 6;
-  const profile = [
-    [0.002, -0.72, 0.0, 0.0],
-    [0.065, -0.52, 0.12, 0.35],
-    [0.145, -0.26, 0.24, 0.95],
-    [0.165, -0.02, 0.34, 0.85],
-    [0.122, 0.22, 0.45, 0.30],
-    [0.056, 0.44, 0.56, 0.05],
-    [0.004, 0.62, 0.65, 0.0],
-  ];
-
-  const bodyBase = b.vertexCount;
-  for (let j = 0; j < profile.length; j++) {
-    const [baseR, z, axialT, organM] = profile[j];
-    const v = j / (profile.length - 1);
-    for (let i = 0; i <= radialSegs; i++) {
-      const u = i / radialSegs;
-      const theta = u * TWO_PI + Math.PI * 0.5;
-      // Tri-radial prism cresting (sharp ridges at 90°, 210°, 330°)
-      const triKeel = 1.0 + 0.34 * Math.cos((theta - Math.PI * 0.5) * 3.0);
-      const r = baseR * triKeel;
-      b.addVertex(r * Math.cos(theta), r * Math.sin(theta), z, u, v, axialT, 0.08, organM);
-    }
-  }
-  const stride = radialSegs + 1;
-  for (let j = 0; j < profile.length - 1; j++) {
-    for (let i = 0; i < radialSegs; i++) {
-      const a = bodyBase + j * stride + i;
-      b.addQuad(a, a + stride, a + 1, a + stride + 1);
-    }
-  }
-
-  // B. 3 Swept Translucent Delta Crystal-Fins + 3 Rippling Rear Sail-Streamers at 120° radial symmetry
-  for (let k = 0; k < 3; k++) {
-    const ang = Math.PI * 0.5 + (k * TWO_PI) / 3.0;
-    const dx = Math.cos(ang);
-    const dy = Math.sin(ang);
-    const px = -dy;
-    const py = dx;
-
-    // Swept delta crystal wingblade
-    const finSegs = 8;
-    const innerEdge = [];
-    const outerEdge = [];
-    for (let s = 0; s <= finSegs; s++) {
-      const t = s / finSegs;
-      const zIn = -0.34 + t * 0.78;
-      const zOut = -0.10 + t * 0.92;
-      const spanEnv = Math.sin(Math.pow(t, 0.62) * Math.PI);
-      const rOut = 0.14 + spanEnv * (k === 0 ? 0.62 : 0.78);
-      innerEdge.push(new THREE.Vector3(dx * 0.10, dy * 0.10, zIn));
-      outerEdge.push(new THREE.Vector3(dx * rOut, dy * rOut, zOut));
-    }
-    b.addStrip(
-      innerEdge,
-      outerEdge,
-      (t) => [0.18 + t * 0.42, 0.18, t < 0.4 ? 0.55 : 0.12],
-      (t) => [0.28 + t * 0.48, 1.0, t > 0.72 ? 0.75 : 0.25]
-    );
-
-    // Rippling rear crystal sail-streamer trailing from z = +0.26 to +1.52
-    const streamSegs = 10;
-    const sEdgeA = [];
-    const sEdgeB = [];
-    for (let s = 0; s <= streamSegs; s++) {
-      const t = s / streamSegs;
-      const z = 0.28 + t * 1.24;
-      const radial = 0.16 * (1.0 - t * 0.55) + Math.sin(t * 4.2 + k) * 0.04 * t;
-      const halfW = 0.068 * Math.sin((1.0 - t * 0.85) * Math.PI * 0.75) + 0.008;
-      sEdgeA.push(new THREE.Vector3(dx * radial - px * halfW, dy * radial - py * halfW, z));
-      sEdgeB.push(new THREE.Vector3(dx * radial + px * halfW, dy * radial + py * halfW, z));
-    }
-    b.addStrip(
-      sEdgeA,
-      sEdgeB,
-      (t) => [0.46 + t * 0.54, 0.75 + 0.25 * t, t > 0.78 ? 0.85 : 0.2],
-      (t) => [0.46 + t * 0.54, 0.95, t > 0.78 ? 0.85 : 0.2]
-    );
-  }
-
-  return b.build(2.2);
-}
-
-// Shoal B: Phosphine Neon-Polyp Darts (Winged translucent aero-squid + 5 glowing polyp streamers)
-function createNeonPolypGeometry() {
-  const b = new MeshBuilder('aPreyData', 3);
-
-  // A. Fluted translucent 6-lobed aero-squid mantle bell + luminous internal alarm sac
-  const radialSegs = 12;
-  const profile = [
-    [0.003, -0.66, 0.0, 0.25],
-    [0.12, -0.52, 0.10, 0.90],
-    [0.21, -0.30, 0.22, 1.00],
-    [0.23, -0.05, 0.34, 0.85],
-    [0.19, 0.18, 0.44, 0.45],
-    [0.11, 0.30, 0.50, 0.20],
-    [0.04, 0.22, 0.48, 0.50],
-  ];
-  const baseV = b.vertexCount;
-  for (let j = 0; j < profile.length; j++) {
-    const [baseR, z, axialT, organM] = profile[j];
-    const v = j / (profile.length - 1);
-    for (let i = 0; i <= radialSegs; i++) {
-      const u = i / radialSegs;
-      const theta = u * TWO_PI;
-      const flute = 1.0 + 0.14 * Math.cos(theta * 6.0) * Math.sin(v * Math.PI);
-      const r = baseR * flute;
-      b.addVertex(r * Math.cos(theta), r * Math.sin(theta) * 0.84, z, u, v, axialT, 0.22, organM);
-    }
-  }
-  const stride = radialSegs + 1;
-  for (let j = 0; j < profile.length - 1; j++) {
-    for (let i = 0; i < radialSegs; i++) {
-      const a = baseV + j * stride + i;
-      b.addQuad(a, a + stride, a + 1, a + stride + 1);
-    }
-  }
-
-  // B. Twin wide undulating aero-squid wing membranes curving out laterally + dorsal crest
-  for (let side = -1; side <= 1; side += 2) {
-    const segs = 10;
-    const inner = [];
-    const outer = [];
-    for (let s = 0; s <= segs; s++) {
-      const t = s / segs;
-      const zIn = -0.44 + t * 0.68;
-      const zOut = -0.32 + t * 0.86;
-      const wingSpan = Math.sin(Math.pow(t, 0.58) * Math.PI) * 0.82;
-      const archY = Math.sin(t * Math.PI) * 0.12;
-      inner.push(new THREE.Vector3(side * 0.16, 0.0, zIn));
-      outer.push(new THREE.Vector3(side * (0.18 + wingSpan), archY, zOut));
-    }
-    b.addStrip(
-      inner,
-      outer,
-      (t) => [0.12 + t * 0.36, 0.35, 0.45 * (1.0 - t)],
-      (t) => [0.18 + t * 0.42, 1.0, 0.65 * Math.sin(t * Math.PI)]
-    );
-  }
-
-  // C. 5 Trailing rippling polyp ribbon streamers with glowing terminal photophores
-  for (let k = 0; k < 5; k++) {
-    const ang = (k / 5) * TWO_PI + 0.3;
-    const r0 = k === 0 ? 0.03 : 0.13;
-    const len = k === 0 ? 1.38 : 1.05 + (k % 2) * 0.24;
-    const pts = [];
-    const rads = [];
-    const segs = 10;
-    for (let s = 0; s <= segs; s++) {
-      const t = s / segs;
-      const swirl = ang + Math.sin(t * 3.8 + k * 1.4) * 0.35 * t;
-      const r = r0 * (1.0 - t * 0.4) + Math.sin(t * 4.5 + k) * 0.04 * t;
-      pts.push(new THREE.Vector3(Math.cos(swirl) * r, Math.sin(swirl) * r, 0.16 + t * len));
-      // Swell slightly right at the terminal photophore bulb!
-      const bulb = t > 0.84 ? 1.85 : 1.0;
-      rads.push(Math.max(0.008, 0.034 * (1.0 - t * 0.68) * bulb));
-    }
-    b.addTube(pts, rads, 4, (t) => [0.44 + t * 0.56, 0.72 + 0.28 * t, t > 0.80 ? 1.0 : 0.22]);
-  }
-
-  return b.build(2.2);
-}
-
-// Shoal C: Ember-Glider Spindles (Split-beak obsidian spindle + 4 swept X-crescent ember sails + twin tails)
-function createEmberSpindleGeometry() {
-  const b = new MeshBuilder('aPreyData', 3);
-
-  // A. Sleek armored diamond-spindle torso
-  const radialSegs = 8;
-  const profile = [
-    [0.003, -0.74, 0.0, 0.3],
-    [0.085, -0.46, 0.14, 0.85],
-    [0.155, -0.16, 0.28, 1.0],
-    [0.145, 0.10, 0.40, 0.85],
-    [0.088, 0.34, 0.52, 0.35],
-    [0.012, 0.54, 0.62, 0.1],
-  ];
-  const baseV = b.vertexCount;
-  for (let j = 0; j < profile.length; j++) {
-    const [baseR, z, axialT, organM] = profile[j];
-    const v = j / (profile.length - 1);
-    for (let i = 0; i <= radialSegs; i++) {
-      const u = i / radialSegs;
-      const theta = u * TWO_PI;
-      const flatX = 1.24;
-      const flatY = 0.68;
-      // Glowing lateral core slits around theta = 0, PI
-      const slitOrgan = organM * (0.4 + 0.6 * Math.abs(Math.cos(theta)));
-      b.addVertex(baseR * flatX * Math.cos(theta), baseR * flatY * Math.sin(theta), z, u, v, axialT, 0.12, slitOrgan);
-    }
-  }
-  const stride = radialSegs + 1;
-  for (let j = 0; j < profile.length - 1; j++) {
-    for (let i = 0; i < radialSegs; i++) {
-      const a = baseV + j * stride + i;
-      b.addQuad(a, a + stride, a + 1, a + stride + 1);
-    }
-  }
-
-  // B. Four-wing X-configuration swept crescent aero-sails (forward broad upper + rear ventral scythes)
-  const wingSets = [
-    { z0: -0.40, zSpan: 0.72, maxSpan: 0.94, tiltY: 0.24, sweepBack: 0.38 },
-    { z0: 0.02, zSpan: 0.54, maxSpan: 0.62, tiltY: -0.26, sweepBack: 0.46 },
-  ];
-  for (let w = 0; w < wingSets.length; w++) {
-    const ws = wingSets[w];
-    for (let side = -1; side <= 1; side += 2) {
-      const segs = 8;
-      const inner = [];
-      const outer = [];
-      for (let s = 0; s <= segs; s++) {
-        const t = s / segs;
-        const env = Math.sin(Math.pow(t, 0.55) * Math.PI);
-        const span = env * ws.maxSpan;
-        inner.push(new THREE.Vector3(side * 0.12, ws.tiltY * 0.15, ws.z0 + t * ws.zSpan));
-        outer.push(new THREE.Vector3(side * (0.14 + span), ws.tiltY * (0.25 + env), ws.z0 + t * ws.zSpan + ws.sweepBack * env));
-      }
-      b.addStrip(
-        inner,
-        outer,
-        (t) => [0.16 + t * 0.38, 0.25, 0.65 * (1.0 - t * 0.6)],
-        (t) => [0.24 + t * 0.44, 1.0, 0.35 + 0.55 * t]
-      );
-    }
-  }
-
-  // C. Twin bifurcated ember-veined ribbon tails trailing behind
-  for (let side = -1; side <= 1; side += 2) {
-    const segs = 10;
-    const edgeA = [];
-    const edgeB = [];
-    for (let s = 0; s <= segs; s++) {
-      const t = s / segs;
-      const z = 0.34 + t * 1.16;
-      const xCenter = side * (0.07 + t * 0.24);
-      const halfW = 0.064 * (1.0 - t * 0.78) + 0.008;
-      edgeA.push(new THREE.Vector3(xCenter, -halfW, z));
-      edgeB.push(new THREE.Vector3(xCenter, halfW, z));
-    }
-    b.addStrip(
-      edgeA,
-      edgeB,
-      (t) => [0.48 + t * 0.52, 0.85, t > 0.7 ? 0.9 : 0.3],
-      (t) => [0.48 + t * 0.52, 1.0, t > 0.7 ? 0.9 : 0.3]
-    );
-  }
-
-  return b.build(2.2);
-}
-
-// ============================================================================
-// 2. ABYSSAL COMB-DRAGON GEOMETRY (Normalized length ~1.08, scaled 46–68m!)
-//    aDragonData: x=spineT, y=combMask, z=segParam, w=partType
-//      partType: 0=segmented torso, 1=iridescent comb-fins, 2=tri-mandibles, 3=lures/pharynx
-// ============================================================================
-
-function createCombDragonGeometry() {
-  const b = new MeshBuilder('aDragonData', 4);
-
-  // A. Elongated 14-Segment Armored Serpentine Torso (z = -0.38 head base -> +0.48 tail tip)
-  const radialSegs = 12;
-  const lenSegs = 56;
-  const torsoBase = b.vertexCount;
-
-  for (let j = 0; j <= lenSegs; j++) {
-    const t = j / lenSegs; // 0 anterior -> 1 posterior
-    const z = -0.38 + t * 0.86;
-    const spineT = clamp((z + 0.50) / 1.06, 0.0, 1.0);
-
-    // Muscular armored anterior shoulders tapering into a whip-like serpentine tail
-    const bodyTaper = Math.sin(Math.pow(clamp(t * 0.94 + 0.06, 0.0, 1.0), 0.52) * Math.PI) * 0.056 + 0.005 * (1.0 - t);
-    // 14 crisp overlapping chitin carapace segments!
-    const segFrac = (t * 14.0) % 1.0;
-    const segFlare = 0.82 + 0.24 * Math.sin(segFrac * Math.PI) + 0.08 * segFrac;
-    const baseR = bodyTaper * segFlare;
-
-    for (let i = 0; i <= radialSegs; i++) {
-      const u = i / radialSegs;
-      const theta = u * TWO_PI;
-      // Sculpted hexagonal-keeled cross-section (sharp armored dorsal ridge + wide armored shoulders)
-      const dorsalKeel = Math.pow(Math.max(0, Math.sin(theta)), 3.0) * 0.28;
-      const lateralRib = Math.abs(Math.cos(theta)) * 0.16;
-      const rX = baseR * (1.16 + lateralRib);
-      const rY = baseR * (0.86 + dorsalKeel);
-      b.addVertex(
-        rX * Math.cos(theta),
-        rY * Math.sin(theta),
-        z,
-        u,
-        t,
-        spineT,
-        0.0, // combMask
-        segFrac,
-        0.0 // partType = torso
-      );
-    }
-  }
-
-  const stride = radialSegs + 1;
-  for (let j = 0; j < lenSegs; j++) {
-    for (let i = 0; i < radialSegs; i++) {
-      const a = torsoBase + j * stride + i;
-      b.addQuad(a, a + stride, a + 1, a + stride + 1);
-    }
-  }
-
-  // B. 4 Continuous Rippling Iridescent Ctenophore Comb-Fin Rows down BOTH Flanks!
-  //    Upper-left, upper-right, lower-left, lower-right — scalloped into 26 ctenophore comb plates!
-  const combRows = [
-    { sideX: 1, dirY: 0.68, baseAng: 0.55, spanMult: 1.05 },
-    { sideX: -1, dirY: 0.68, baseAng: Math.PI - 0.55, spanMult: 1.05 },
-    { sideX: 1, dirY: -0.62, baseAng: -0.58, spanMult: 0.82 },
-    { sideX: -1, dirY: -0.62, baseAng: -Math.PI + 0.58, spanMult: 0.82 },
-  ];
-  const combSegs = 78;
-  for (let rIdx = 0; rIdx < combRows.length; rIdx++) {
-    const cr = combRows[rIdx];
-    const dx = Math.cos(cr.baseAng);
-    const dy = Math.sin(cr.baseAng);
-    const innerPts = [];
-    const outerPts = [];
-
-    for (let s = 0; s <= combSegs; s++) {
-      const t = s / combSegs;
-      const z = -0.34 + t * 0.80;
-      const env = Math.sin(Math.pow(t, 0.58) * Math.PI);
-      // 26 distinct ctenophore comb-plate scallops!
-      const combPlate = 0.72 + 0.28 * Math.abs(Math.sin(t * 26.0 * Math.PI));
-      const innerR = 0.044 * (0.4 + 0.6 * env);
-      const finWidth = (0.095 * env * combPlate + 0.012) * cr.spanMult;
-      innerPts.push(new THREE.Vector3(dx * innerR, dy * innerR, z));
-      outerPts.push(new THREE.Vector3(dx * (innerR + finWidth), dy * (innerR + finWidth) + cr.dirY * 0.015 * env, z + 0.018));
-    }
-
-    b.addStrip(
-      innerPts,
-      outerPts,
-      (t) => [clamp((-0.34 + t * 0.80 + 0.50) / 1.06, 0, 1), 0.14, t, 1.0],
-      (t) => [clamp((-0.34 + t * 0.80 + 0.50) / 1.06, 0, 1), 1.0, t, 1.0]
-    );
-  }
-
-  // C. Bifurcated Scythe Tail-Fin (dorsal & ventral swept glowing blades at z = +0.38 .. +0.58)
-  for (let vSign = -1; vSign <= 1; vSign += 2) {
-    const tSegs = 10;
-    const inner = [];
-    const outer = [];
-    for (let s = 0; s <= tSegs; s++) {
-      const t = s / tSegs;
-      const z = 0.38 + t * 0.19;
-      const flare = Math.sin(Math.pow(t, 0.6) * Math.PI) * 0.105 + t * 0.032;
-      inner.push(new THREE.Vector3(0, vSign * 0.008 * (1.0 - t * 0.5), z));
-      outer.push(new THREE.Vector3(0, vSign * flare, z + 0.045 * t));
-    }
-    b.addStrip(
-      inner,
-      outer,
-      (t) => [clamp(0.84 + t * 0.16, 0, 1), 0.25, t, 1.0],
-      (t) => [clamp(0.86 + t * 0.14, 0, 1), 1.0, t, 1.0]
-    );
-  }
-
-  // D. Articulated Split Tri-Mandible Head Crest (1 dorsal arched horn + 2 curved lateral jaw-scythes!)
-  //    partType = 2, segParam = 0 (jaw hinge) -> 1 (razor mandible tip, flares open on lunge!)
-  const mandibles = [
-    { ang: Math.PI * 0.5, len: 0.165, flareR: 0.068, thick: 0.022 }, // Dorsal crest horn
-    { ang: -Math.PI * 0.16, len: 0.175, flareR: 0.074, thick: 0.021 }, // Right venomous jaw-scythe
-    { ang: Math.PI + Math.PI * 0.16, len: 0.175, flareR: 0.074, thick: 0.021 }, // Left venomous jaw-scythe
-  ];
-  for (let m = 0; m < mandibles.length; m++) {
-    const md = mandibles[m];
-    const pts = [];
-    const rads = [];
-    const segs = 9;
-    for (let s = 0; s <= segs; s++) {
-      const t = s / segs;
-      // Curves outward from cranial wedge then hooks menacingly inward like alien insectoid mandibles
-      const r = 0.032 + Math.sin(t * Math.PI * 0.85) * md.flareR;
-      const z = -0.35 - t * md.len;
-      pts.push(new THREE.Vector3(Math.cos(md.ang) * r, Math.sin(md.ang) * r, z));
-      rads.push(Math.max(0.003, md.thick * Math.pow(1.0 - t * 0.88, 1.15)));
-    }
-    b.addTube(pts, rads, 5, (t) => [clamp(0.14 * (1.0 - t), 0, 1), 0.18 * t, t, 2.0]);
-  }
-
-  // E. Blazing Internal Abyssal Pharynx Core + 4 Long Sweeping Cheek Lure Filaments (partType = 3)
-  const pharynxPts = [
-    new THREE.Vector3(0, 0, -0.34),
-    new THREE.Vector3(0, 0, -0.39),
-    new THREE.Vector3(0, 0, -0.44),
-  ];
-  b.addTube(pharynxPts, [0.024, 0.032, 0.006], 8, (t) => [0.10, 0.0, 0.72 + t * 0.28, 3.0]);
-
-  const lureAngles = [0.42, Math.PI - 0.42, -0.52, -Math.PI + 0.52];
-  for (let l = 0; l < lureAngles.length; l++) {
-    const ang = lureAngles[l];
-    const dx = Math.cos(ang);
-    const dy = Math.sin(ang);
-    const pts = [];
-    const rads = [];
-    const segs = 12;
-    for (let s = 0; s <= segs; s++) {
-      const t = s / segs;
-      const r = 0.046 + Math.sin(t * Math.PI * 0.72) * 0.095 + t * 0.045;
-      const z = -0.36 + t * 0.28;
-      pts.push(new THREE.Vector3(dx * r, dy * r, z));
-      // Swell into blazing abyssal lure photophore bulb at tip!
-      const bulb = t > 0.82 ? 2.6 : 1.0;
-      rads.push(Math.max(0.0025, 0.0065 * (1.0 - t * 0.45) * bulb));
-    }
-    b.addTube(pts, rads, 4, (t) => [clamp(0.12 + t * 0.22, 0, 1), 0.0, t, 3.0]);
-  }
-
-  return b.build(2.5);
-}
-
-// ============================================================================
-// 3. RAZOR STORM-SHRIKE GEOMETRY (Normalized wingspan ~2.3, scaled 10–13.5m -> 23–31m wingspan!)
-//    aShrikeData: x=wingSpan (0..1), y=chordT (0..1), z=partMask (0 armor, 0.5 wingblade, 1.0 optic/crest)
-// ============================================================================
-
-function createStormShrikeGeometry() {
-  const b = new MeshBuilder('aShrikeData', 3);
-
-  // A. Sleek Armored Predator Fuselage + Dorsal Fin Keel (z = -0.92 nose -> +0.76 tail base)
-  const radialSegs = 10;
-  const bodyProf = [
-    [0.003, -0.92, 0.0, 0.0],
-    [0.055, -0.72, 0.12, 0.15],
-    [0.125, -0.44, 0.26, 0.05],
-    [0.175, -0.14, 0.44, 0.0],
-    [0.155, 0.18, 0.62, 0.0],
-    [0.098, 0.48, 0.80, 0.0],
-    [0.032, 0.76, 0.96, 0.0],
-  ];
-  const bodyBase = b.vertexCount;
-  for (let j = 0; j < bodyProf.length; j++) {
-    const [r, z, chordT, pMask] = bodyProf[j];
-    const v = j / (bodyProf.length - 1);
-    for (let i = 0; i <= radialSegs; i++) {
-      const u = i / radialSegs;
-      const theta = u * TWO_PI;
-      const dorsalKeel = Math.pow(Math.max(0, Math.sin(theta)), 4.0) * 0.55;
-      const rx = r * 1.18;
-      const ry = r * (0.64 + dorsalKeel);
-      // Glowing lateral optic/flank slits near anterior nose-sides
-      const opticMask = j >= 1 && j <= 2 && Math.abs(Math.cos(theta)) > 0.78 ? 1.0 : pMask;
-      b.addVertex(rx * Math.cos(theta), ry * Math.sin(theta), z, u, v, 0.05, chordT, opticMask);
-    }
-  }
-  const stride = radialSegs + 1;
-  for (let j = 0; j < bodyProf.length - 1; j++) {
-    for (let i = 0; i < radialSegs; i++) {
-      const a = bodyBase + j * stride + i;
-      b.addQuad(a, a + stride, a + 1, a + stride + 1);
-    }
-  }
-
-  // B. Twin Forward Split-Lance Sensor Horns flanking the beak (alien predator silhouette!)
-  for (let side = -1; side <= 1; side += 2) {
-    const pts = [
-      new THREE.Vector3(side * 0.06, 0.02, -0.52),
-      new THREE.Vector3(side * 0.14, 0.04, -0.78),
-      new THREE.Vector3(side * 0.18, 0.03, -1.04),
-    ];
-    b.addTube(pts, [0.028, 0.020, 0.004], 5, (t) => [0.16, 0.05, t > 0.45 ? 1.0 : 0.2]);
-  }
-
-  // C. Twin-Crescent Primary Scythe Wingblades (3D contoured hollow-ground razor airfoil!)
-  const uSegs = 28; // -1..+1 across wingspan
-  const vSegs = 12; // 0 leading razor edge -> 1 trailing serrated edge
-
-  const evalWing = (uNorm, vNorm, isTop) => {
-    const s = Math.abs(uNorm); // 0 spine -> 1 wingtip
-    const x = uNorm * 1.15;
-
-    // Dramatic forward-hooked razor crescent sweep (sweeps forward mid-wing, then hooks sharply aft to needle tip!)
-    const forwardHook = Math.sin(s * Math.PI * 0.78) * 0.36;
-    const wingLead = -0.34 - forwardHook + Math.pow(s, 1.55) * 0.64;
-    const wingTrail = 0.24 - Math.sin(s * Math.PI * 0.85) * 0.22 + Math.pow(s, 1.45) * 0.26;
-    const z = wingLead + (wingTrail - wingLead) * vNorm;
-
-    const chordEnv = Math.sin(vNorm * Math.PI);
-    const thick = (0.055 * (1.0 - s * 0.82) + 0.007) * Math.pow(chordEnv, 0.75);
-    // Gull-crescent anhedral arch
-    const camber = Math.sin(s * Math.PI * 0.88) * 0.11 - s * s * 0.05;
-    const y = camber + (isTop ? thick : -thick * 0.55);
-
-    // Leading spar armored (partMask ~ 0.1), translucent glowing razor crescent blade (partMask ~ 0.52)
-    const partMask = vNorm < 0.22 ? 0.12 : 0.52;
-    return { x, y, z, span: s, chordT: vNorm, partMask };
-  };
-
-  for (let side = 0; side < 2; side++) {
-    const isTop = side === 0;
-    const wBase = b.vertexCount;
-    for (let j = 0; j <= vSegs; j++) {
-      const vNorm = j / vSegs;
-      for (let i = 0; i <= uSegs; i++) {
-        const uNorm = (i / uSegs) * 2.0 - 1.0;
-        const p = evalWing(uNorm, vNorm, isTop);
-        b.addVertex(p.x, p.y, p.z, Math.abs(uNorm), vNorm, p.span, p.chordT, p.partMask);
-      }
-    }
-    const wStride = uSegs + 1;
-    for (let j = 0; j < vSegs; j++) {
-      for (let i = 0; i < uSegs; i++) {
-        const a = wBase + j * wStride + i;
-        const bIdx = a + 1;
-        const c = a + wStride;
-        const d = c + 1;
-        if (isTop) {
-          b.addTri(a, c, bIdx);
-          b.addTri(bIdx, c, d);
-        } else {
-          b.addTri(a, bIdx, c);
-          b.addTri(bIdx, d, c);
-        }
-      }
-    }
-  }
-
-  // D. Secondary Ventral Dihedral Crescent Blades (creates alien X-profile dive predator!)
-  for (let side = -1; side <= 1; side += 2) {
-    const segs = 10;
-    const leadEdge = [];
-    const trailEdge = [];
-    for (let s = 0; s <= segs; s++) {
-      const t = s / segs;
-      const env = Math.sin(Math.pow(t, 0.55) * Math.PI);
-      const x = side * (0.10 + t * 0.62);
-      const y = -0.04 - t * 0.30;
-      const zLead = 0.04 + t * 0.42 - env * 0.08;
-      const zTrail = 0.36 + t * 0.36 - env * 0.04;
-      leadEdge.push(new THREE.Vector3(x, y, zLead));
-      trailEdge.push(new THREE.Vector3(x, y - 0.02, zTrail));
-    }
-    b.addStrip(
-      leadEdge,
-      trailEdge,
-      (t) => [0.18 + t * 0.72, 0.15, 0.25],
-      (t) => [0.22 + t * 0.76, 0.92, 0.55]
-    );
-  }
-
-  // E. Twin Outward-Splayed Razor Tail-Scythes (z = +0.52 .. +1.08)
-  for (let side = -1; side <= 1; side += 2) {
-    const segs = 8;
-    const inner = [];
-    const outer = [];
-    for (let s = 0; s <= segs; s++) {
-      const t = s / segs;
-      const z = 0.52 + t * 0.56;
-      const flare = 0.04 + Math.pow(t, 0.8) * 0.28;
-      inner.push(new THREE.Vector3(side * flare * 0.45, 0.01, z));
-      outer.push(new THREE.Vector3(side * flare, 0.05 * t, z + 0.06 * t));
-    }
-    b.addStrip(
-      inner,
-      outer,
-      (t) => [0.35 + t * 0.45, 0.75 + t * 0.25, 0.25],
-      (t) => [0.55 + t * 0.45, 0.95, 0.62]
-    );
-  }
-
-  return b.build(2.2);
 }
 
 // ============================================================================
@@ -1335,12 +702,12 @@ export class HuntersAndPreySystem {
     // Sculpted procedural alien geometries (built once, zero texture fetch latency)
     this.geometries = {
       preyShoals: [
-        createCrystalDartGeometry(),
-        createNeonPolypGeometry(),
-        createEmberSpindleGeometry(),
+        windSpiral('aPreyData', 3, 3, 0.64, 1.75, 0.52, 12),
+        gasCells('aPreyData', 3, 2, 3, 0.46, 1.38, 12),
+        windSpiral('aPreyData', 3, 5, 0.56, 1.25, 0.25, 12),
       ],
-      combDragon: createCombDragonGeometry(),
-      stormShrike: createStormShrikeGeometry(),
+      combDragon: gasCells('aDragonData', 4, 5, 5, 0.128, 1.08, 32),
+      stormShrike: windSpiral('aShrikeData', 3, 3, 0.98, 2.35, 1.12, 40),
       stunFlash: createStunFlashGeometry(),
     };
 
@@ -1444,7 +811,7 @@ export class HuntersAndPreySystem {
         name: 'Crystal-Darts',
         type: 0,
         affinity: SHOAL_AFFINITIES[0],
-        startCenter: new THREE.Vector3(116, -18, -326),
+        startCenter: new THREE.Vector3(312, -138, -274),
         patrolRx: 155,
         patrolRy: 52,
         patrolRz: 130,
@@ -1457,7 +824,7 @@ export class HuntersAndPreySystem {
         name: 'Phosphine-Neon-Polyps',
         type: 1,
         affinity: SHOAL_AFFINITIES[1],
-        startCenter: new THREE.Vector3(-94, 16, -334),
+        startCenter: new THREE.Vector3(-290, 132, -386),
         patrolRx: 145,
         patrolRy: 56,
         patrolRz: 135,
@@ -1470,7 +837,7 @@ export class HuntersAndPreySystem {
         name: 'Ember-Glider-Spindles',
         type: 2,
         affinity: SHOAL_AFFINITIES[2],
-        startCenter: new THREE.Vector3(88, -26, -342),
+        startCenter: new THREE.Vector3(125, 205, -395),
         patrolRx: 160,
         patrolRy: 54,
         patrolRz: 140,
@@ -1762,7 +1129,7 @@ export class HuntersAndPreySystem {
           .clone()
           .add(new THREE.Vector3(slot.lat, slot.vert, -slot.lag * 0.5));
         const cruiseSpeed = 33 + rng() * 5;
-        const diveSpeed = 78 + rng() * 10; // sleek falcon-stoop pack dive (~78-88 m/s)
+        const diveSpeed = 78 + rng() * 10; // pursuit dive (~78-88 m/s)
 
         const shrike = {
           id: p * 3 + m,
@@ -1955,7 +1322,7 @@ export class HuntersAndPreySystem {
     }
   }
 
-  // Wrap a shoal + all 32 of its boids atomically into [-HALF_WRAP, +HALF_WRAP] around cameraPos
+  // Wrap a shoal + all of its boids atomically into [-HALF_WRAP, +HALF_WRAP] around cameraPos
   _wrapShoalAroundCamera(shoal, camX, camY, camZ) {
     const rx = wrapAxis(shoal.center.x - camX);
     const ry = wrapAxis(shoal.center.y - camY);
@@ -2239,7 +1606,7 @@ export class HuntersAndPreySystem {
   // MAIN FRAME UPDATE
   // Returns { nearbyBioCount, activeHuntCount, huntStrikeEvent }
   // --------------------------------------------------------------------------
-  update(dt, elapsed, cameraPos, biome, sonar, stormIntensity, biolumMult, activeBolts, cameraForward = null) {
+  update(dt, elapsed, cameraPos, biome, sonar, stormIntensity, biolumMult, activeBolts, cameraForward = null, weather = null) {
     const safeDt = Math.min(Math.max(dt || 0.016, 0.0005), 0.06);
     const t = elapsed || 0;
     const camX = cameraPos ? cameraPos.x : 0;
@@ -2298,8 +1665,8 @@ export class HuntersAndPreySystem {
       if (biome.auroraColorB) su.uAuroraColorB.value.copy(biome.auroraColorB);
       su.uAuroraStrength.value = typeof biome.auroraStrength === 'number' ? biome.auroraStrength : 0.0;
       su.uIridescence.value = typeof biome.iridescence === 'number' ? biome.iridescence : 0.0;
-      su.uDiamondRain.value = typeof biome.diamondRain === 'number' ? biome.diamondRain : 0.0;
-      su.uRainDensity.value = typeof biome.rainDensity === 'number' ? biome.rainDensity : 0.0;
+      su.uDiamondRain.value = weather?.diamond ?? biome.diamondRain ?? 0;
+      su.uRainDensity.value = weather?.density ?? biome.rainDensity ?? 0;
       su.uSpriteStorm.value = typeof biome.spriteStorm === 'number' ? biome.spriteStorm : 0.0;
       su.uWispCurl.value = typeof biome.wispCurl === 'number' ? biome.wispCurl : 0.5;
     }
@@ -2365,8 +1732,8 @@ export class HuntersAndPreySystem {
     }
 
     if (instantSnap) {
-      // Immediately stage an endemic hunter + prey shoal inside the player's forward canyon!
-      this._stageForwardHunt(camPos, this._camForward, false);
+      // Leave space at the start and after teleports. Explicit hunts still stage immediately.
+      this._stageTimer = 0;
       this._initialized = true;
     }
 
@@ -2443,8 +1810,8 @@ export class HuntersAndPreySystem {
       const shoalEdgeFade = computeEdgeFade(cRx, cRy, cRz);
       sh.mat.uniforms.uScaleFade.value = shoalEdgeFade;
 
-      // Boids pairwise forces (32 * 31 = 992 lightweight scalar checks per shoal)
-      const sepRadiusSq = 11.5 * 11.5;
+      // Boids pairwise forces (11 * 10 = 110 lightweight scalar checks per shoal)
+      const sepRadiusSq = 17 * 17;
       const alignRadiusSq = 36.0 * 36.0;
       const cohRadiusSq = 54.0 * 54.0;
 
@@ -2495,7 +1862,7 @@ export class HuntersAndPreySystem {
 
         // Smooth oceanic murmuration forces (zero jittery insectoid snap!)
         if (sepCount > 0) {
-          b.acc.addScaledVector(_tmpSep, 84.0 / sepCount);
+          b.acc.addScaledVector(_tmpSep, 126.0 / sepCount);
         }
         if (alignCount > 0) {
           _tmpAlign.multiplyScalar(1.0 / alignCount).sub(b.vel);
@@ -2503,7 +1870,7 @@ export class HuntersAndPreySystem {
         }
         if (cohCount > 0) {
           _tmpCohesion.multiplyScalar(1.0 / cohCount).sub(b.pos);
-          b.acc.addScaledVector(_tmpCohesion, 0.58 * starburstSuppress);
+          b.acc.addScaledVector(_tmpCohesion, 0.45 * starburstSuppress);
         }
 
         // Canyon patrol tether keeps the murmuration curving organically through the clouds
@@ -3151,7 +2518,7 @@ export class HuntersAndPreySystem {
     // 7. CONTINUOUS FORWARD-HEMISPHERE HUNT DIRECTOR (Strict No-Pop Guarantee!)
     // Only stages an OFF-SCREEN predator/shoal when NO visible hunter is already cruising in front of the player!
     this._stageTimer += safeDt;
-    if (this._stageTimer > 6.5) {
+    if (this._stageTimer > 26) {
       this._stageTimer = 0;
       let hasForwardPredator = false;
 

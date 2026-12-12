@@ -4,7 +4,9 @@ import { BIOMES, BiomeDirector } from './world/biomes.js';
 import { HDRPipeline, QUALITY_PRESETS, sampleApproxCloudDensity } from './rendering/HDRPipeline.js';
 import { JovianEcosystem } from './entities/creatures.js';
 import { ScenarioMenagerieSystem } from './entities/scenarioCreatures.js';
+import { EncounterDirector } from './entities/encounterDirector.js';
 import { HuntersAndPreySystem } from './entities/huntersAndPrey.js';
+import { WeatherField } from './world/weatherField.js';
 import { StormAndParticleSystem } from './world/stormsAndParticles.js';
 import { VortexStormSystem } from './world/vortexStorms.js';
 import { FlightController } from './controls/flightController.js';
@@ -80,7 +82,7 @@ const SCENIC_VISTAS = [
   },
   {
     name: 'Alien Menagerie Overlook',
-    biomeIndex: 0, // Sunlit close encounter with the Aerostat Leviathan, Trilateral Drifter & Pelagic Ribbon-Gliders!
+    biomeIndex: 0, // Sunlit close encounter with the Helix Crown, Ion Lattice and Flux Spires!
     pos: [14, 78, 42],
     lookAt: [82, 64, -460],
     stageAliens: true,
@@ -106,17 +108,15 @@ function computeEffectiveStorm(stormSlider, biomeStormChance) {
   );
 }
 
-function showWebGLError(message) {
-  const overlay = document.getElementById('entry-overlay');
-  if (!overlay) return;
-  overlay.classList.remove('is-hidden');
-  overlay.innerHTML = `
-    <div class="entry-card">
-      <p class="entry-eyebrow">WEBGL2 INITIALIZATION</p>
-      <h2 class="entry-title">JOVIAN DEPTHS</h2>
-      <p class="entry-desc">${message}</p>
-    </div>
-  `;
+function showWebGLError() {
+  // The illustrated gallery and its fullscreen controls still work without a GPU.
+  document.querySelector('.entry-actions').remove();
+  document.querySelector('.listening-note').style.visibility = 'hidden';
+  document.getElementById('entry-sound').hidden = true;
+  const description = document.querySelector('.entry-desc');
+  description.setAttribute('role', 'alert');
+  description.textContent = 'Explore the three lifeforms below. To fly, open this page in a browser with WebGL 2 and hardware acceleration enabled.';
+  new HudController();
 }
 
 function init() {
@@ -139,12 +139,13 @@ function init() {
       preserveDrawingBuffer: isCinemaMode,
     });
   } catch (err) {
-    showWebGLError(`Unable to initialize WebGL2 HDR graphics context: ${err?.message || 'Unknown error'}`);
+    console.error('Jovian Depths could not initialize WebGL 2.', err);
+    showWebGLError();
     return;
   }
 
   if (!renderer.capabilities.isWebGL2) {
-    showWebGLError('This volumetric HDR simulation requires a WebGL2-capable browser and GPU.');
+    showWebGLError();
     return;
   }
 
@@ -211,13 +212,15 @@ function init() {
   const ecosystem = new JovianEcosystem(scene, textureLoader);
   const scenarioMenagerie = new ScenarioMenagerieSystem(scene);
   const huntersAndPrey = new HuntersAndPreySystem(scene, textureLoader);
+  const encounters = new EncounterDirector(ecosystem, scenarioMenagerie, huntersAndPrey);
+  const weather = new WeatherField();
   const stormSystem = new StormAndParticleSystem(scene, textureLoader);
   const vortexSystem = new VortexStormSystem(scene, cloudTextures, textureLoader);
   const audio = new JovianAudioEngine();
 
   let elapsed = 0;
   let lastFrameMs = performance.now();
-  let lastEcoResult = { nearbyBioCount: 14, nearestCreaturePos: null, sonarTriggeredWhale: false };
+  let lastEcoResult = { nearbyBioCount: 14, nearestCreaturePos: null, sonarResponse: false };
   let lastMenagerieResult = {
     nearbyBioCount: 0,
     probeDistance: 9999,
@@ -235,7 +238,7 @@ function init() {
     sonar: { origin: new THREE.Vector3(), radius: 0, strength: 0, active: false },
     auroraPulse: 0,
   };
-  let nextAmbientWhaleTime = 9.0;
+  let nextAmbientSignalTime = 9.0;
   let nextProbeTelemetryTime = 4.0;
   let cameraCloudDensity = 0;
   let currentVistaIndex = -1;
@@ -325,6 +328,7 @@ function init() {
 
   let hud = null;
   const flight = new FlightController(camera, canvas, {
+    canSteer: () => hud?.entryDismissed && !hud.controlsOpen,
     onModeChange: (isAutopilot) => {
       hud?.setAutopilotState(isAutopilot);
     },
@@ -412,10 +416,10 @@ function init() {
     return evt;
   };
 
-  const triggerWhaleAction = () => {
-    const pos = ecosystem.triggerWhaleCall(camera.position);
+  const signalColony = () => {
+    const pos = ecosystem.signalColony(camera.position);
     const { distance, pan } = computeSpatialPanAndDist(pos, camera);
-    audio.playWhaleCall({ pan, distance, sizeScale: 1.05, manual: true });
+    audio.playResonance({ pan, distance, sizeScale: 1.05, manual: true });
     return pos;
   };
 
@@ -494,6 +498,7 @@ function init() {
   };
 
   const triggerHuntAction = () => {
+    encounters.huntTime = 9;
     huntersAndPrey.triggerHuntShowcase(camera.position, flight.forward);
     hud?.pulseHuntIndicator();
     audio.playHuntLaunch({ pan: 0, distance: 210 });
@@ -639,14 +644,24 @@ function init() {
     hud?.setAudioState(true);
   };
 
+  let featured = null;
+  let pendingFeature = null;
   hud = new HudController({
-    onEnterManual: () => {
-      unlockAudioAndSync();
+    biomes: BIOMES,
+    onFeature: (kind) => {
+      if (featured !== kind) pendingFeature = kind;
+    },
+    onEnterManual: (sound) => {
+      if (sound) unlockAudioAndSync();
       flight.setAutopilot(false);
     },
-    onEnterCruise: () => {
-      unlockAudioAndSync();
+    onEnterCruise: (sound) => {
+      if (sound) unlockAudioAndSync();
       flight.setAutopilot(true);
+    },
+    onReturnToTitle: () => {
+      if (audio.isEnabled()) audio.setEnabled(false);
+      hud.setAudioState(false);
     },
     onTriggerSonar: triggerSonarAction,
     onToggleAutopilot: () => {
@@ -669,13 +684,14 @@ function init() {
       }
     },
     onStepBiome: stepBiomeAction,
+    onRenderScale: scale => pipeline.setRenderScale(scale),
     onSelectQuality: (quality) => {
       if (QUALITY_PRESETS[quality]) {
         pipeline.setQuality(quality);
       }
     },
     onTriggerLightning: triggerLightningAction,
-    onTriggerWhale: triggerWhaleAction,
+    onSignalColony: signalColony,
     onTriggerAtmosphericEvent: triggerAtmosphericEventAction,
     onTriggerHunt: triggerHuntAction,
     onNextVista: () => nextVistaAction(),
@@ -685,6 +701,7 @@ function init() {
     onDensityChange: (v) => {
       settings.densityMultiplier = v;
     },
+    onPrecipitationChange: (value) => { weather.mode = value; },
     onTurbulenceChange: (v) => {
       settings.turbulenceMultiplier = v;
     },
@@ -768,9 +785,8 @@ function init() {
     triggerSonar() {
       triggerSonarAction();
     },
-    triggerWhaleCall() {
-      return triggerWhaleAction();
-    },
+    signalColony,
+    triggerWhaleCall: signalColony, // Compatibility for existing cinema scripts.
     triggerAtmosphericEvent() {
       return triggerAtmosphericEventAction();
     },
@@ -919,7 +935,7 @@ function init() {
     lookAt(x, y, z) {
       flight.lookAt(Number(x) || 0, Number(y) || 0, Number(z) || 0);
     },
-    focusSpecimen(kind = 'leviathan') {
+    focusSpecimen(kind = 'crown') {
       const spec = scenarioMenagerie.getSpecimenPose(kind);
       if (!spec) return null;
       const [px, py, pz] = spec.pos;
@@ -986,6 +1002,8 @@ function init() {
         fogBankDensity: cur.fogBankDensity ?? 1,
         weights: cur.weights ? Array.from(cur.weights) : null,
         quality: pipeline.quality,
+        renderScale: pipeline.renderScale,
+        renderSize: [pipeline.width, pipeline.height],
         dynamicVolScale: Number(pipeline.dynamicVolScale.toFixed(3)),
         isAutoScaled: pipeline.isAutoScaled,
         autopilot: flight.autopilot,
@@ -1018,7 +1036,7 @@ function init() {
     },
   };
 
-  // Optional deep-link inspection query (?specimen=leviathan|drifter|glider|probe|encounter)
+  // Optional deep-link inspection query (?specimen=crown|lattice|spire|probe|encounter)
   const initialSpecimenParam =
     typeof window !== 'undefined'
       ? new URLSearchParams(window.location.search).get('specimen')?.toLowerCase() || ''
@@ -1029,7 +1047,9 @@ function init() {
   let rafId = 0;
   function animate(nowMs) {
     rafId = requestAnimationFrame(animate);
-    if (document.hidden) {
+    // Prime the temporal buffers, then hold the opening composition while the
+    // illustrated guide is up. Deep links still need frames to load their models.
+    if (document.hidden || hud.controlsOpen || (!hud.entryDismissed && !pendingSpecimenFocus && elapsed > 0.45)) {
       lastFrameMs = nowMs;
       return;
     }
@@ -1052,6 +1072,8 @@ function init() {
       vortexSystem.sampleWindForce(camera.position, _vortexForce);
       flight.update(dt, elapsed, {
         stormIntensity: prevEffectiveStorm,
+        gust: weather.gust,
+        turbulence: settings.turbulenceMultiplier,
         windMultiplier: settings.windMultiplier,
         showcaseTarget,
         sunDir: biomeDirector.current.sunDir,
@@ -1064,6 +1086,7 @@ function init() {
       const biome = biomeDirector.update(flight.worldPosition, elapsed, dt);
       const eclipseAmount = updateEclipseState(dt, elapsed, biome);
       const effectiveStorm = computeEffectiveStorm(settings.stormSlider, biome.stormChance);
+      weather.update(dt, flight.worldPosition, biome, effectiveStorm, settings);
       const rawCloudDensity = sampleCloudAt(
         flight.worldPosition,
         biome,
@@ -1087,7 +1110,8 @@ function init() {
         settings.fxMultiplier,
         settings.turbulenceMultiplier,
         cameraCloudDensity,
-        altitudeY
+        altitudeY,
+        weather
       ) || lastStormResult;
 
       const auroraPulse = lastStormResult.auroraPulse || 0;
@@ -1121,9 +1145,16 @@ function init() {
         lastStormResult.sonar,
         effectiveStorm,
         settings.biolumMultiplier,
-        lastStormResult.activeBolts
+        lastStormResult.activeBolts,
+        weather
       ) || lastEcoResult;
 
+      if (pendingFeature && scenarioMenagerie.crowns[0]?.worldPos.lengthSq() > 0) {
+        encounters.feature(scenarioMenagerie.stageFeatured(pendingFeature, camera));
+        featured = pendingFeature;
+        pendingFeature = null;
+        pipeline.resetHistory();
+      }
       lastMenagerieResult = scenarioMenagerie.update(
         dt,
         elapsed,
@@ -1168,8 +1199,10 @@ function init() {
         effectiveStorm,
         settings.biolumMultiplier,
         lastStormResult.activeBolts,
-        flight.forward
+        flight.forward,
+        weather
       ) || lastHuntResult;
+      encounters.update(camera, dt, effectiveStorm);
 
       if (lastHuntResult.huntStrikeEvent) {
         const { distance, pan } = computeSpatialPanAndDist(lastHuntResult.huntStrikeEvent.pos, camera);
@@ -1200,22 +1233,22 @@ function init() {
         (lastHuntResult.nearbyBioCount || 0) +
         (lastMenagerieResult.nearbyBioCount || 0);
 
-      // Whale calls triggered by Sonar waking a herd OR atmospheric proximity drift near Floaters
-      if (lastEcoResult.sonarTriggeredWhale) {
+      // Sonar responses and ambient signals from nearby colonies.
+      if (lastEcoResult.sonarResponse) {
         const { distance, pan } = computeSpatialPanAndDist(lastEcoResult.nearestCreaturePos, camera);
-        audio.playWhaleCall({ pan, distance, sizeScale: 1.15, manual: false });
-      } else if (elapsed >= nextAmbientWhaleTime && lastEcoResult.nearestCreaturePos) {
+        audio.playResonance({ pan, distance, sizeScale: 1.15, manual: false });
+      } else if (elapsed >= nextAmbientSignalTime && lastEcoResult.nearestCreaturePos) {
         const { distance, pan } = computeSpatialPanAndDist(lastEcoResult.nearestCreaturePos, camera);
         if (distance < 380) {
-          audio.playWhaleCall({
+          audio.playResonance({
             pan,
             distance,
             sizeScale: 0.8 + Math.random() * 0.65,
             manual: false,
           });
-          nextAmbientWhaleTime = elapsed + 13 + Math.random() * 11;
+          nextAmbientSignalTime = elapsed + 13 + Math.random() * 11;
         } else {
-          nextAmbientWhaleTime = elapsed + 4.0;
+          nextAmbientSignalTime = elapsed + 4.0;
         }
       }
 
@@ -1225,10 +1258,11 @@ function init() {
         speed: flight.speed,
         boostAmount: flight.boostAmount,
         stormIntensity: effectiveStorm,
-        windMultiplier: settings.windMultiplier,
+        windMultiplier: settings.windMultiplier * weather.jet,
         auroraStrength: (biome.auroraStrength ?? 0) + auroraPulse * 0.65,
-        diamondRain: biome.diamondRain ?? 0,
-        rainDensity: biome.rainDensity ?? 0,
+        diamondRain: weather.diamond,
+        rainDensity: weather.density,
+        rainProfile: weather.rain,
         fxMultiplier: settings.fxMultiplier,
         nearestVortexDist: lastVortexResult.nearestVortexDist ?? 9999,
         vortexIntensity: lastVortexResult.vortexIntensity ?? 0,
@@ -1237,12 +1271,13 @@ function init() {
         eclipseAmount,
       });
 
-      // 7. Silent 60 FPS dynamic cloud scale lock + Full-HDR Render Pipeline
+      // 7. Adapt the rendering budget separately from the simulation clock.
       pipeline.updateAdaptivePerformance(rawDt * 1000, dt);
       camera.updateMatrixWorld();
       pipeline.render(scene, camera, {
         time: elapsed,
         biome,
+        weather,
         worldOffset: flight.worldOffset,
         altitudeY,
         densityMultiplier: settings.densityMultiplier,
@@ -1265,7 +1300,7 @@ function init() {
       // 8. Update HUD telemetry (altitude stratum, barometric pressure, eclipse badge & AUTO HDR badge)
       hud.updateTelemetry(dt, nowMs, {
         biome,
-        windMultiplier: settings.windMultiplier,
+        windMultiplier: settings.windMultiplier * weather.jet,
         nearbyBioCount: totalNearbyBio,
         autopilot: flight.autopilot,
         boostAmount: flight.boostAmount,
@@ -1273,7 +1308,11 @@ function init() {
         lightningFlash: lastStormResult.lightningFlash || 0,
         altitudeY,
         eclipseAmount,
+        heading: THREE.MathUtils.radToDeg(Math.atan2(flight.forward.x, -flight.forward.z)),
         autoScaled: pipeline.isAutoScaled,
+        width: pipeline.width,
+        height: pipeline.height,
+        frameSeconds: rawDt,
       });
     } catch (err) {
       // Keep animation loop resilient if any transient frame exception occurs
@@ -1310,6 +1349,7 @@ function init() {
       const biome = biomeDirector.update(flight.worldPosition, elapsed, dt);
       const eclipseAmount = updateEclipseState(dt, elapsed, biome);
       const effectiveStorm = computeEffectiveStorm(settings.stormSlider, biome.stormChance);
+      weather.update(dt, flight.worldPosition, biome, effectiveStorm, settings);
       const rawCloudDensity = sampleCloudAt(
         flight.worldPosition,
         biome,
@@ -1332,7 +1372,8 @@ function init() {
         settings.fxMultiplier,
         settings.turbulenceMultiplier,
         cameraCloudDensity,
-        altitudeY
+        altitudeY,
+        weather
       ) || lastStormResult;
 
       const auroraPulse = lastStormResult.auroraPulse || 0;
@@ -1356,7 +1397,8 @@ function init() {
         lastStormResult.sonar,
         effectiveStorm,
         settings.biolumMultiplier,
-        lastStormResult.activeBolts
+        lastStormResult.activeBolts,
+        weather
       ) || lastEcoResult;
 
       lastMenagerieResult = scenarioMenagerie.update(
@@ -1380,14 +1422,17 @@ function init() {
         effectiveStorm,
         settings.biolumMultiplier,
         lastStormResult.activeBolts,
-        flight.forward
+        flight.forward,
+        weather
       ) || lastHuntResult;
+      encounters.update(camera, dt, effectiveStorm);
 
       syncSceneLights(biome, effectiveStorm, lastStormResult.activeBolts, auroraPulse, altitudeY, eclipseAmount);
       camera.updateMatrixWorld();
       pipeline.render(scene, camera, {
         time: elapsed,
         biome,
+        weather,
         worldOffset: flight.worldOffset,
         altitudeY,
         densityMultiplier: settings.densityMultiplier,
@@ -1525,8 +1570,8 @@ function init() {
         scenarioMenagerie.stageAlienVista(camera.position, flight.forward);
       },
       stageLeviathanAt(posArr, yawRad = 0) {
-        if (!scenarioMenagerie.whales.length) return false;
-        const w = scenarioMenagerie.whales[0];
+        if (!scenarioMenagerie.crowns.length) return false;
+        const w = scenarioMenagerie.crowns[0];
         const ang = w.startAngle + elapsed * w.orbitSpeed;
         const offX = Math.cos(ang) * w.orbitRx + Math.sin(ang * 0.5) * 22.0;
         const offY = Math.sin(ang * 1.45) * w.orbitRy;
@@ -1535,13 +1580,13 @@ function init() {
         return true;
       },
       stageDrifterAt(posArr) {
-        if (!scenarioMenagerie.nautiluses.length) return false;
-        const n = scenarioMenagerie.nautiluses[0];
+        if (!scenarioMenagerie.lattices.length) return false;
+        const n = scenarioMenagerie.lattices[0];
         n.basePos.set(posArr[0], posArr[1], posArr[2]);
         return true;
       },
       stageGlidersAt(posArr) {
-        const mf = scenarioMenagerie.mantaFormation;
+        const mf = scenarioMenagerie.spireFormation;
         if (!mf.members.length) return false;
         const lead = mf.members[0];
         const ang = mf.startAngle + elapsed * mf.orbitSpeed - lead.arcLag;
@@ -1567,6 +1612,7 @@ function init() {
         return stormSystem.triggerSuperbolt(camera.position, flight.forward, biomeDirector.current);
       },
       triggerHunt() {
+        encounters.huntTime = 9;
         huntersAndPrey.triggerHuntShowcase(camera.position, flight.forward);
       },
       triggerLightning() {

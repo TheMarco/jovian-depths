@@ -1,35 +1,13 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
-/**
- * Scenario / Tripo H3.5 Alien Xenobiology 3D Menagerie & Derelict Galileo Probe System (V8.1)
- *
- * Asynchronously loads 4 museum-grade 3D GLB assets without blocking startup:
- *  1. 2 Colossal Jovian Aerostat Leviathans (108–124m solitary grand patrols — 5 ribbed hydrogen pods + sail-wings)
- *  2. 3 Stratospheric Trilateral Gas-Sac Drifters (46–60m radial buoyant aerostats + braided tendrils)
- *  3. 3 Pelagic Ribbon-Glider Sovereigns (36–46m eyeless armored filter-gliders in loose formation)
- *  4. 1 Derelict Deep-Atmosphere Descent Probe (15.5m storm-scarred Galileo capsule)
- *     + procedural tattered translucent drogue parachute canopy + 8 taut suspension risers
- *     + rhythmic pulsing HDR amber/cyan telemetry strobe beacon on upper antenna dish
- *
- * Rendering & Pipeline Compliance:
- *  - Infinite 1600m 3D toroidal streaming (HALF_WRAP = 800m) with smooth edge/mist fade
- *  - Solid GLB meshes keep depthWrite: true for exact volumetric cloud depth occlusion
- *  - Translucent tattered parachute uses NormalBlending + premultipliedAlpha: true
- *  - Telemetry strobe halo uses AdditiveBlending + premultipliedAlpha: true (alpha = 0.0)
- *  - Apple Metal WebGL2 NaN-safe pow(max(1e-5, x), y) and clamped linear HDR <= 24.0
- */
+import { helixCrown, ionLattice, fluxSpire } from './alienForms.js';
 
+// Three procedural lifeforms and the Galileo descent probe share the same
+// atmospheric scattering, sonar response and floating-origin coordinates.
 const WRAP_SIZE = 1600;
 const HALF_WRAP = WRAP_SIZE * 0.5;
 const TWO_PI = Math.PI * 2;
-
-const MODEL_PATHS = {
-  leviathan: '/assets/models/aerostat-leviathan.glb',
-  drifter: '/assets/models/trilateral-drifter.glb',
-  glider: '/assets/models/ribbon-glider.glb',
-  probe: '/assets/models/galileo-probe.glb',
-};
 
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
@@ -53,14 +31,7 @@ function computeEdgeFade(dx, dy, dz) {
 }
 
 // ============================================================================
-// ONBEFORECOMPILE GLSL SNIPPETS FOR ANIMATED GLB MESHSTANDARDMATERIAL
-// Verified against actual Tripo H3.5 raw mesh coordinate axes (Three r187):
-//  - aerostat-leviathan.glb raw: z=head(-0.49)->ribbon-tail(+0.49), x=sail-wings(±0.43), y=dorsal pods(+0.31)/ventral(-0.31)
-//  - trilateral-drifter.glb raw: y=3 radial gas-sacs(+0.49)->braided tendrils(-0.49), x/z=cross-section
-//  - ribbon-glider.glb      raw: z=intake-cowl(+0.49)->twin-tail(-0.49), x=lateral sail-fins(±0.37), y=vesicles(+0.14)/ventral(-0.14)
-//  - galileo-probe.glb      raw: y=antenna(+0.49)->heatshield(-0.49), rigid hull
-// ============================================================================
-
+// Local-space animation and atmospheric shading for MeshStandardMaterial.
 const SC_VERT_UNIFORMS = /* glsl */ `
 uniform float uScTime;
 uniform float uScPhase;
@@ -78,108 +49,18 @@ vScWorldNormal = normalize(mat3(modelMatrix) * objectNormal);
 vScLocalPos = position;
 `;
 
-const SC_NORM_ANIM = {
-  leviathan: /* glsl */ `
-  float scNSpineT = clamp((position.z + 0.49) / 0.98, 0.0, 1.0);
-  float scNWingSpan = clamp(abs(position.x) / 0.43, 0.0, 1.0);
-  float scNWingMask = smoothstep(0.24, 0.54, scNWingSpan) * smoothstep(0.28, -0.06, position.z);
-  float scNTailEnv = pow(max(1e-5, smoothstep(0.56, 1.0, scNSpineT)), 1.55);
-  float scNTailPhase = uScTime * (0.58 + uScSonarExcite * 0.16) + uScPhase - scNSpineT * 5.2;
-  float scNWingFlex = pow(max(1e-5, scNWingSpan), 1.42) * scNWingMask;
-  float scNWingPhase = uScTime * 0.46 + uScPhase * 1.3 - scNWingSpan * 2.2 - position.z * 2.4;
-  float scSlopeX = cos(scNWingPhase) * 0.16 * scNWingFlex * (position.x >= 0.0 ? 1.0 : -1.0);
-  float scSlopeZ = cos(scNTailPhase) * 0.18 * scNTailEnv;
-  objectNormal = normalize(objectNormal + vec3(-scSlopeX, 0.0, scSlopeZ));
-  `,
-  drifter: '',
-  glider: /* glsl */ `
-  float scNSpan = clamp(abs(position.x) / 0.37, 0.0, 1.0);
-  float scNWingFlex = pow(max(1e-5, scNSpan), 1.32);
-  float scNFlapPhase = uScTime * (1.06 + uScSonarExcite * 0.30) + uScPhase - scNSpan * 2.15 + position.z * 3.6;
-  float scWingSlope = cos(scNFlapPhase) * 0.24 * scNWingFlex * (position.x >= 0.0 ? 1.0 : -1.0);
-  objectNormal = normalize(vec3(objectNormal.x - scWingSlope, objectNormal.y, objectNormal.z));
-  `,
-  probe: '',
-};
-
-const SC_VERT_ANIM = {
-  leviathan: /* glsl */ `
-  // Aerostat Leviathan raw coords: z (-0.49 eyeless cowl -> +0.49 ribbon tail), x (±0.43 sail-wings), y (+0.31 dorsal gas pods)
-  float scSpineT = clamp((position.z + 0.49) / 0.98, 0.0, 1.0);
-  float scWingSpan = clamp(abs(position.x) / 0.43, 0.0, 1.0);
-  float scWingMask = smoothstep(0.24, 0.54, scWingSpan) * smoothstep(0.28, -0.06, position.z);
-
-  // 1. Serpentine twin ribbon-keel tail flutter (z > +0.10)
-  float scTailEnv = pow(max(1e-5, smoothstep(0.56, 1.0, scSpineT)), 1.55);
-  float scSwimSpeed = 0.58 + uScSonarExcite * 0.16;
-  float scTailPhase = uScTime * scSwimSpeed + uScPhase - scSpineT * 5.2;
-  transformed.x += sin(scTailPhase) * 0.062 * scTailEnv;
-  transformed.y += cos(scTailPhase * 0.85 + 0.6) * 0.044 * scTailEnv;
-
-  // 2. Cathedral-slow sweeping scalloped sail-wing undulation
-  float scWingFlex = pow(max(1e-5, scWingSpan), 1.42) * scWingMask;
-  float scWingPhase = uScTime * 0.46 + uScPhase * 1.3 - scWingSpan * 2.2 - position.z * 2.4;
-  float scWingWave = sin(scWingPhase);
-  transformed.y += scWingWave * 0.078 * scWingFlex;
-  transformed.z += cos(scWingPhase) * 0.016 * scWingFlex;
-
-  // 3. Peristaltic front-to-back dorsal hydrogen gas-bladder inflation pulse across the 5 pods
-  float scPodMask = smoothstep(-0.02, 0.14, position.y)
-                  * smoothstep(0.24, 0.09, abs(position.x))
-                  * smoothstep(-0.34, -0.16, position.z)
-                  * smoothstep(0.32, 0.14, position.z);
-  float scBreath = sin(uScTime * 0.48 + uScPhase * 0.7 - scSpineT * 6.5);
-  transformed.y += scBreath * 0.015 * scPodMask;
-  transformed.x *= 1.0 + scBreath * 0.034 * scPodMask;
-  `,
-
-  drifter: /* glsl */ `
-  // Trilateral Gas-Sac Drifter raw coords: y (+0.49 upper radial pods -> -0.49 braided tendrils)
-  float scBob = sin(uScTime * 0.30 + uScPhase);
-  transformed.y += scBob * 0.018;
-
-  // Threefold radial hydrogen-bladder breathing pulse on upper gas-sacs
-  float scPodMask = smoothstep(-0.06, 0.12, position.y);
-  float scAng = atan(position.z, position.x);
-  float scPodBreath = sin(uScTime * 0.36 + uScPhase + scAng * 3.0 - position.y * 2.0) * 0.018 * scPodMask;
-  transformed.xz *= 1.0 + scPodBreath;
-  transformed.y += scPodBreath * 0.35 * max(0.0, position.y);
-
-  // Flowing multi-frequency crosswind sway down the 7 hanging braided tendrils (y < 0)
-  float scTentMask = smoothstep(0.02, -0.49, position.y);
-  float scSwayAmp = scTentMask * scTentMask;
-  float scGust = 0.24 + uScStorm * 0.44;
-  float scW1 = sin(uScTime * 0.58 + uScPhase + scAng * 2.0 - scTentMask * 4.8);
-  float scW2 = cos(uScTime * 0.48 + uScPhase * 1.4 - scAng * 3.0 - scTentMask * 4.2);
-  transformed.x += (scW1 * 0.062 + scGust * 0.034) * scSwayAmp;
-  transformed.z += (scW2 * 0.056 + scGust * 0.020) * scSwayAmp;
-  `,
-
-  glider: /* glsl */ `
-  // Pelagic Ribbon-Glider raw coords: z (+0.49 intake cowl -> -0.49 twin tail), x (±0.37 lateral sail-fins), y (vertical)
-  float scSpan = clamp(abs(position.x) / 0.37, 0.0, 1.0);
-  float scWingFlex = pow(max(1e-5, scSpan), 1.32);
-  float scBeatSpeed = 1.06 + uScSonarExcite * 0.30;
-  float scFlapPhase = uScTime * scBeatSpeed + uScPhase - scSpan * 2.15 + position.z * 3.6;
-  float scFlap = sin(scFlapPhase);
-
-  // Fluid cuttlefish / Clione travelling wave along broad pleated lateral sail-fins
-  transformed.y += scFlap * 0.095 * scWingFlex;
-  transformed.x *= 1.0 - abs(scFlap) * 0.026 * scSpan;
-
-  // Diverging twin trailing ribbon-tail flutter (z < -0.08)
-  float scTailMask = smoothstep(-0.06, -0.49, position.z) * (1.0 - smoothstep(0.20, 0.46, scSpan));
-  if (scTailMask > 0.001) {
-    float scTailWave = sin(uScTime * (scBeatSpeed * 1.32) + uScPhase + position.z * 7.8 + (position.x >= 0.0 ? 0.4 : -0.4));
-    transformed.y += scTailWave * 0.054 * scTailMask;
-    transformed.x += cos(uScTime * (scBeatSpeed * 0.94) + uScPhase + position.z * 6.2) * 0.036 * scTailMask;
-  }
-  `,
-
-  probe: /* glsl */ `
-  // Rigid storm-scarred spacecraft hull (no organic mesh warp; pendulum motion handled by parent group)
-  `,
-};
+// Rotate the crown around its aperture and the other two around their vertical
+// axes. A travelling pressure wave expands the membranes as a sonar pulse passes.
+const COLONY_MOTION = /* glsl */ `
+  float scSpin = uScPhase + uScTime * SC_RATE;
+  mat2 scTurn = mat2(cos(scSpin), sin(scSpin), -sin(scSpin), cos(scSpin));
+  objectNormal.SC_AXIS = scTurn * objectNormal.SC_AXIS;
+`;
+const COLONY_PULSE = /* glsl */ `
+  float scPressure = sin(9.0 * position.y + uScTime * 1.35 + uScPhase);
+  transformed *= 1.0 + (0.025 + 0.04 * uScSonarExcite) * scPressure;
+  transformed.SC_AXIS = scTurn * transformed.SC_AXIS;
+`;
 
 const SC_FRAG_HEADER = /* glsl */ `
 uniform float uScTime;
@@ -254,79 +135,39 @@ float scEvalSonar(vec3 wp) {
 function buildScFragPost(archetype) {
   let archetypeFx = '';
 
-  if (archetype === 'leviathan') {
+  if (archetype !== 'probe') {
+    const emission = {
+      crown: 'vec3(0.016, 1.12, 1.75)',
+      lattice: 'vec3(2.05, 0.74, 0.08)',
+      spire: 'vec3(1.9, 0.042, 0.54)',
+    }[archetype];
     archetypeFx = /* glsl */ `
-    // Aerostat Leviathan: warm translucent backlit dorsal hydrogen pods + sail-wing transmission + subtle cyan vein pulse
-    float scSpan = clamp(abs(vScLocalPos.x) / 0.43, 0.0, 1.0);
-    float scSpineT = clamp((vScLocalPos.z + 0.49) / 0.98, 0.0, 1.0);
-    float scPodZone = smoothstep(-0.01, 0.13, vScLocalPos.y)
-                    * smoothstep(0.24, 0.08, abs(vScLocalPos.x))
-                    * smoothstep(-0.34, -0.15, vScLocalPos.z)
-                    * smoothstep(0.32, 0.14, vScLocalPos.z);
-    float scBackAlign = smoothstep(-0.35, 0.95, dot(-scV, scL));
-    float scBackTrans = scSafePow(clamp(dot(scV, -normalize(scL + scN * 0.45)), 0.0, 1.0), 2.5);
-    vec3 scSubSurf = mix(vec3(1.22, 0.56, 0.20), uScAccentColor * 1.12, 0.28) * uScSunColor
-                   * scBackTrans * (0.14 + scSpan * 0.36 + scPodZone * 0.42) * 0.15 * scStormDim;
-    // Sequential peristaltic bioluminescent vein glow across the 5 buoyancy bladders
-    float scVeinPulse = 0.5 + 0.5 * sin(scSpineT * 14.0 - uScTime * 1.10 + uScPhase);
-    float scVeinPattern = smoothstep(0.55, 0.90, sin(vScLocalPos.z * 34.0 + uScPhase) * cos(vScLocalPos.y * 26.0));
-    vec3 scBioCol = mix(vec3(0.20, 1.24, 1.58), vec3(1.48, 0.88, 0.30), 0.42 + 0.42 * scVeinPulse);
-    vec3 scBioEmit = scBioCol * scPodZone * (0.28 + 0.72 * scVeinPattern) * (0.14 + 0.24 * scVeinPulse) * (0.45 + uScBiolumMult * 0.30);
-    float scSonarBoost = clamp(max(scSonarWave * 1.35, uScSonarExcite * 0.85), 0.0, 1.6);
-    vec3 scSonarGlow = mix(vec3(0.24, 1.55, 2.05), vec3(1.65, 1.08, 0.36), 0.5 + 0.5 * sin(scSpineT * 18.0 - uScTime * 4.5))
-                     * (scPodZone * 0.95 + scFresnel * 0.75 + scSpan * 0.45) * scSonarBoost * 0.72;
-    scCol += scSubSurf + scBioEmit + scSonarGlow + uScSunColor * scSharpEdge * scBackAlign * 0.28 * scStormDim;
-    `;
-  } else if (archetype === 'drifter') {
-    archetypeFx = /* glsl */ `
-    // Trilateral Gas-Sac Drifter: backlit amber-parchment hydrogen pods + subtle ribbed pearl sheen + tendril bio-beads
-    float scPodMask = smoothstep(-0.06, 0.14, vScLocalPos.y);
-    float scTentMask = smoothstep(0.02, -0.46, vScLocalPos.y);
-    float scBackTrans = scSafePow(clamp(dot(scV, -normalize(scL + scN * 0.40)), 0.0, 1.0), 2.4);
-    vec3 scPodGlow = mix(vec3(1.25, 0.62, 0.24), uScAccentColor * 1.15, 0.25) * uScSunColor
-                   * (0.16 + scBackTrans * 0.48) * scPodMask * 0.14 * scStormDim;
-
-    vec3 scPearl = scThinFilm((1.0 - scNdotV) * 1.65 + length(vScLocalPos.xz) * 2.2 + vScLocalPos.y * 1.1 + uScPhase);
-    vec3 scPearlRim = mix(vec3(0.76, 0.92, 1.08), scPearl, 0.50) * scFresnel * scPodMask * (0.28 + uScStorm * 0.10);
-
-    float scLanternBreath = 0.65 + 0.35 * sin(uScTime * 0.78 + uScPhase - vScLocalPos.y * 4.5);
-    vec3 scInnerSac = mix(vec3(1.45, 0.78, 0.26), uScAccentColor * 1.18, 0.22)
-                    * scPodMask * (1.0 - scFresnel * 0.55) * scLanternBreath * (0.12 + uScBiolumMult * 0.12);
-
-    float scTentBead = smoothstep(0.20, 0.0, abs(fract(scTentMask * 5.2 - uScTime * 0.19 + uScPhase) - 0.5));
-    vec3 scTentGlow = mix(vec3(0.24, 1.28, 1.62), vec3(1.42, 0.84, 0.30), 0.38) * scTentBead * scTentMask * (0.26 + uScBiolumMult * 0.20);
-
-    float scSonarBoost = clamp(max(scSonarWave * 1.4, uScSonarExcite * 0.9), 0.0, 1.6);
-    vec3 scSonarGlow = mix(vec3(0.26, 1.65, 2.05), scPearl * 1.7, 0.42) * (scFresnel * 0.85 + scPodMask * 0.55 + scTentMask * 0.55) * scSonarBoost * 0.76;
-    scCol += scPodGlow + scPearlRim + scInnerSac + scTentGlow + scSonarGlow;
-    `;
-  } else if (archetype === 'glider') {
-    archetypeFx = /* glsl */ `
-    // Pelagic Ribbon-Glider: backlit terracotta lateral sail-fins + glowing dorsal amber vesicles + turquoise margin pores
-    float scSpan = clamp(abs(vScLocalPos.x) / 0.37, 0.0, 1.0);
-    float scEdgeMask = smoothstep(0.46, 0.96, scSpan);
-    float scTailMask = smoothstep(-0.14, -0.46, vScLocalPos.z);
-    float scBackTrans = scSafePow(clamp(dot(scV, -normalize(scL + scN * 0.42)), 0.0, 1.0), 2.5);
-    vec3 scFinTrans = vec3(1.22, 0.58, 0.26) * uScSunColor * scBackTrans * (scSpan * 0.42 + scTailMask * 0.25) * 0.15 * scStormDim;
-
-    // 3 warm glowing dorsal amber buoyancy vesicles along mid-dorsal spine
-    float scVesicle = smoothstep(0.035, 0.095, vScLocalPos.y)
-                    * smoothstep(0.085, 0.02, abs(vScLocalPos.x))
-                    * smoothstep(-0.16, -0.04, vScLocalPos.z)
-                    * smoothstep(0.26, 0.14, vScLocalPos.z);
-    float scVesPulse = 0.72 + 0.28 * sin(uScTime * 1.25 + uScPhase + vScLocalPos.z * 14.0);
-    vec3 scVesGlow = vec3(1.65, 0.88, 0.22) * scVesicle * scVesPulse * (0.28 + uScBiolumMult * 0.24);
-
-    // Subtle turquoise pore-line shimmer along outer pleated fin margins & forked tail tips
-    float scWave = 0.5 + 0.5 * sin(scSpan * 8.0 + vScLocalPos.z * 10.0 - uScTime * 1.55 + uScPhase * 2.0);
-    vec3 scMarginGlow = mix(vec3(0.18, 1.32, 1.75), uScAccentColor * 1.35, 0.25)
-                      * (scEdgeMask * 0.44 + scTailMask * 0.36 + scFresnel * 0.34)
-                      * (0.26 + 0.46 * scSafePow(scWave, 2.2)) * (0.42 + uScBiolumMult * 0.28);
-
-    float scSonarBoost = clamp(max(scSonarWave * 1.5, uScSonarExcite * 0.95), 0.0, 1.7);
-    vec3 scIrid = scThinFilm(scSpan * 2.2 - uScTime * 0.9 + uScPhase);
-    vec3 scSonarGlow = mix(vec3(0.20, 1.75, 2.25), scIrid * 1.9, 0.48) * (scEdgeMask * 0.95 + scVesicle * 0.85 + scFresnel * 0.80) * scSonarBoost * 0.80;
-    scCol += scFinTrans + scVesGlow + scMarginGlow + scSonarGlow;
+    // Luminous conductive seams, turbulent thin films and strings of photophores.
+    // Sample in undeformed coordinates so the light stays attached to the surface.
+    vec3 tissue = vScLocalPos;
+    float cells = scNoise3D(tissue * 18.0 + uScPhase);
+    float fine = scNoise3D(tissue * 84.0);
+    float grain = scNoise3D(tissue * 218.0);
+    float wave = sin(tissue.y * 23.0 + cells * 4.0 - 1.6 * uScTime + uScPhase);
+    float path = abs(cells + 0.11 * fine - 0.56);
+    float network = 1.0 - smoothstep(0.001, 0.026, path);
+    float pore = smoothstep(0.64, 0.80, fine) * smoothstep(0.48, 0.8, grain);
+    float pulse = 0.64 + 0.36 * wave;
+    float response = max(scSonarWave, uScSonarExcite);
+    vec3 lumens = mix(${emission}, vec3(0.22, 1.8, 2.35), clamp(response, 0.0, 1.0));
+    float core = ${archetype === 'lattice' ? '1.0 - smoothstep(0.08, 0.24, length(tissue))'
+      : archetype === 'spire' ? '1.0 - smoothstep(0.015, 0.10, length(tissue.xz))' : '0.0'};
+    vec3 film = scThinFilm(0.68 * cells + 0.14 * fine + scNdotV * 0.68 + 0.4);
+    float striation = sin(165.0 * tissue.y + 41.0 * tissue.z + 9.0 * cells + 2.0 * fine);
+    scCol *= 0.4 + cells * 0.64 + grain * 0.36 + striation * 0.13;
+    scCol += film * (0.025 + 0.25 * scFresnel) * (0.3 + fine + grain * 0.55);
+    scCol += lumens * (network * 0.16 + pore * 5.2 + 0.078 * scFresnel + core * 2.5)
+      * pulse * uScBiolumMult * (1.0 + response * 2.2);
+    // Sunlight transmitted through the thin ridges on the far side of a fold.
+    float edgeLight = scSafePow(1.0 - abs(dot(scN, scV)), 1.55) * smoothstep(-0.1, 0.8, dot(-scV, scL));
+    scCol += uScSunColor * vec3(1.4, 0.59, 0.24) * edgeLight * (0.05 + 0.5 * cells) * scStormDim;
+    scCol += uScSunColor * scStormDim * scFresnel * (0.08 + 0.68 * cells)
+      * smoothstep(-0.6, 0.75, dot(scN, scL));
     `;
   } else {
     // Galileo Descent Probe: analytical Jovian sky/sun metallic reflection + beacon bounce + transponder Sonar shimmer
@@ -857,26 +698,18 @@ function patchArchetypeMaterial(baseMat, archetype, sharedUniforms, instanceUnif
   mat.depthTest = true;
   mat.transparent = false;
 
-  // Balance Tripo glTF metallicRoughnessFactor for organic matte-satin xenobiology (zero metallic aircraft look!)
-  if (archetype === 'leviathan') {
-    mat.metalness = 0.08;
-    mat.roughness = clamp(mat.roughness ?? 0.68, 0.54, 0.82);
-  } else if (archetype === 'drifter') {
-    mat.metalness = 0.07;
-    mat.roughness = clamp(mat.roughness ?? 0.64, 0.50, 0.78);
-  } else if (archetype === 'glider') {
-    mat.metalness = 0.09;
-    mat.roughness = clamp(mat.roughness ?? 0.62, 0.48, 0.76);
-  } else if (archetype === 'probe') {
+  if (archetype === 'probe') {
     mat.metalness = 0.52;
     mat.roughness = clamp(mat.roughness ?? 0.44, 0.30, 0.62);
   }
 
   const fragPost = buildScFragPost(archetype);
-  const normAnim = SC_NORM_ANIM[archetype] || '';
-  const vertAnim = SC_VERT_ANIM[archetype] || '';
+  const axis = archetype === 'crown' ? 'xy' : 'xz';
+  const spin = archetype === 'spire' ? '0.32' : '0.095';
+  const normAnim = archetype === 'probe' ? '' : COLONY_MOTION.replaceAll('SC_AXIS', axis).replace('SC_RATE', spin);
+  const vertAnim = archetype === 'probe' ? '' : COLONY_PULSE.replaceAll('SC_AXIS', axis);
 
-  mat.customProgramCacheKey = () => `jovian_scenario_v8_alien_${archetype}`;
+  mat.customProgramCacheKey = () => `jovian_colony_${archetype}`;
   mat.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, sharedUniforms, instanceUniforms);
 
@@ -931,12 +764,12 @@ export class ScenarioMenagerieSystem {
       uScSonarStrength: { value: 0 },
     };
 
-    // Entity collections (populated asynchronously as each GLB resolves)
-    this.whales = [];
-    this.nautiluses = [];
-    this.mantaFormation = {
-      anchor: new THREE.Vector3(215, -24, -335),
-      wrappedAnchor: new THREE.Vector3(215, -24, -335),
+    // Living colonies and probe
+    this.crowns = [];
+    this.lattices = [];
+    this.spireFormation = {
+      anchor: new THREE.Vector3(-316, -180, -490),
+      wrappedAnchor: new THREE.Vector3(-316, -180, -490),
       drift: new THREE.Vector3(-0.78, 0.14, -0.58),
       orbitRx: 185,
       orbitRy: 32,
@@ -952,9 +785,8 @@ export class ScenarioMenagerieSystem {
     this._ownedMaterials = [];
     this._ownedGeometries = [];
 
-    // Pending vista request if stageProbeVista / stageAlienVista is called before GLBs finish loading
+    // Pending vista request while the descent probe loads
     this._pendingProbeStage = null;
-    this._pendingAlienStage = null;
 
     // Reusable scratch vectors (zero per-frame allocations)
     this._tmpPos = new THREE.Vector3();
@@ -979,60 +811,24 @@ export class ScenarioMenagerieSystem {
 
     const loader = new GLTFLoader();
 
-    // 1. Colossal Jovian Aerostat Leviathans (scene +X nose -> -Z forward via orientRotY = +PI/2)
-    loader.load(
-      MODEL_PATHS.leviathan,
-      (gltf) => {
-        if (this._disposed) return;
-        const { holder } = buildNormalizedTemplate(gltf.scene, 0, Math.PI * 0.5);
-        this._templates.push(holder);
-        this._spawnAerostatLeviathans(holder);
-        this._loadedCount++;
-        if (this._pendingAlienStage) this._applyAlienStage(this._pendingAlienStage.camPos, this._pendingAlienStage.fwdDir);
-      },
-      undefined,
-      (err) => {
-        console.warn('[ScenarioMenagerie] Failed loading aerostat-leviathan.glb:', err);
-      }
-    );
-
-    // 2. Stratospheric Trilateral Gas-Sac Drifters (upright +Y radial pods over braided tendrils)
-    loader.load(
-      MODEL_PATHS.drifter,
-      (gltf) => {
-        if (this._disposed) return;
-        const { holder } = buildNormalizedTemplate(gltf.scene, 0, 0);
-        this._templates.push(holder);
-        this._spawnTrilateralDrifters(holder);
-        this._loadedCount++;
-        if (this._pendingAlienStage) this._applyAlienStage(this._pendingAlienStage.camPos, this._pendingAlienStage.fwdDir);
-      },
-      undefined,
-      (err) => {
-        console.warn('[ScenarioMenagerie] Failed loading trilateral-drifter.glb:', err);
-      }
-    );
-
-    // 3. Pelagic Ribbon-Glider Sovereigns (scene -X intake cowl -> -Z forward via orientRotY = -PI/2)
-    loader.load(
-      MODEL_PATHS.glider,
-      (gltf) => {
-        if (this._disposed) return;
-        const { holder } = buildNormalizedTemplate(gltf.scene, 0, -Math.PI * 0.5);
-        this._templates.push(holder);
-        this._spawnRibbonGliders(holder);
-        this._loadedCount++;
-        if (this._pendingAlienStage) this._applyAlienStage(this._pendingAlienStage.camPos, this._pendingAlienStage.fwdDir);
-      },
-      undefined,
-      (err) => {
-        console.warn('[ScenarioMenagerie] Failed loading ribbon-glider.glb:', err);
-      }
-    );
+    // Build the living forms locally so the first flight and the field guide
+    // share a silhouette, even before the probe finishes loading.
+    const specimen = (geometry, color) => {
+      const material = new THREE.MeshStandardMaterial({
+        color, side: THREE.DoubleSide, roughness: 0.37, metalness: 0.22,
+      });
+      const holder = new THREE.Mesh(geometry, material);
+      this._templates.push(holder);
+      this._loadedCount++;
+      return holder;
+    };
+    this._spawnCrowns(specimen(helixCrown(), 0x194873));
+    this._spawnLattices(specimen(ionLattice(), 0x54355a));
+    this._spawnSpires(specimen(fluxSpire(), 0x50225c));
 
     // 4. Derelict Deep-Atmosphere Descent Probe (upright +Y, dish/masts at +0.50, heatshield at -0.50)
     loader.load(
-      MODEL_PATHS.probe,
+      '/assets/models/galileo-probe.glb',
       (gltf) => {
         if (this._disposed) return;
         const { holder, normBox } = buildNormalizedTemplate(gltf.scene, 0);
@@ -1072,19 +868,19 @@ export class ScenarioMenagerieSystem {
   }
 
   // --------------------------------------------------------------------------
-  // 1. 2 COLOSSAL JOVIAN AEROSTAT LEVIATHANS (108–126m solitary grand patrols)
+  // 1. 2 COLOSSAL JOVIAN HELIX CROWNS (108–126m solitary grand patrols)
   // --------------------------------------------------------------------------
-  _spawnAerostatLeviathans(templateHolder) {
+  _spawnCrowns(templateHolder) {
     const configs = [
       // Solitary mid-upper canyon sovereign sweeping gracefully across the right-forward sky
       {
-        anchor: new THREE.Vector3(175, 48, -420),
+        anchor: new THREE.Vector3(-34, -12, -411),
         orbitRx: 215,
         orbitRy: 36,
         orbitRz: 190,
         orbitSpeed: 0.024,
         drift: new THREE.Vector3(-0.65, 0.08, -0.45),
-        scale: 112,
+        scale: 118,
         startAngle: 0.85,
         phase: 0.4,
       },
@@ -1105,11 +901,11 @@ export class ScenarioMenagerieSystem {
     for (let i = 0; i < configs.length; i++) {
       const cfg = configs[i];
       const group = new THREE.Group();
-      const { clone, instanceUniforms } = this._instantiateHolder(templateHolder, 'leviathan', cfg.phase);
+      const { clone, instanceUniforms } = this._instantiateHolder(templateHolder, 'crown', cfg.phase);
       group.add(clone);
       this.root.add(group);
 
-      this.whales.push({
+      this.crowns.push({
         group,
         uniforms: instanceUniforms,
         anchor: cfg.anchor.clone(),
@@ -1130,11 +926,11 @@ export class ScenarioMenagerieSystem {
   }
 
   // --------------------------------------------------------------------------
-  // 2. 3 STRATOSPHERIC TRILATERAL GAS-SAC DRIFTERS (48–60m buoyant aerostats)
+  // 2. 3 STRATOSPHERIC ION LATTICES (48–60m buoyant aerostats)
   // --------------------------------------------------------------------------
-  _spawnTrilateralDrifters(templateHolder) {
+  _spawnLattices(templateHolder) {
     const configs = [
-      { pos: [-245, 82, -415], scale: 56, drift: [0.46, 0.08, -0.32], yawSpeed: 0.028, phase: 0.9 },
+      { pos: [-76, 62, -318], scale: 58, drift: [0.46, 0.08, -0.32], yawSpeed: 0.028, phase: 0.9 },
       { pos: [330, 235, -175], scale: 60, drift: [-0.52, 0.10, 0.36], yawSpeed: -0.024, phase: 2.7 },
       { pos: [-175, -285, 345], scale: 48, drift: [0.58, -0.07, -0.44], yawSpeed: 0.032, phase: 4.8 },
     ];
@@ -1142,11 +938,11 @@ export class ScenarioMenagerieSystem {
     for (let i = 0; i < configs.length; i++) {
       const cfg = configs[i];
       const group = new THREE.Group();
-      const { clone, instanceUniforms } = this._instantiateHolder(templateHolder, 'drifter', cfg.phase);
+      const { clone, instanceUniforms } = this._instantiateHolder(templateHolder, 'lattice', cfg.phase);
       group.add(clone);
       this.root.add(group);
 
-      this.nautiluses.push({
+      this.lattices.push({
         group,
         uniforms: instanceUniforms,
         basePos: new THREE.Vector3(cfg.pos[0], cfg.pos[1], cfg.pos[2]),
@@ -1165,9 +961,9 @@ export class ScenarioMenagerieSystem {
   }
 
   // --------------------------------------------------------------------------
-  // 3. 3 PELAGIC RIBBON-GLIDER SOVEREIGNS (37–46m loose sculptural formation)
+  // 3. 3 FLUX SPIRES (37–46m loose sculptural formation)
   // --------------------------------------------------------------------------
-  _spawnRibbonGliders(templateHolder) {
+  _spawnSpires(templateHolder) {
     const memberConfigs = [
       { lag: 0.0, lat: 0, vert: 12, scale: 46, phase: 0.35 },
       { lag: 0.34, lat: 58, vert: -16, scale: 40, phase: 2.15 },
@@ -1177,11 +973,11 @@ export class ScenarioMenagerieSystem {
     for (let i = 0; i < memberConfigs.length; i++) {
       const mc = memberConfigs[i];
       const group = new THREE.Group();
-      const { clone, instanceUniforms } = this._instantiateHolder(templateHolder, 'glider', mc.phase);
+      const { clone, instanceUniforms } = this._instantiateHolder(templateHolder, 'spire', mc.phase);
       group.add(clone);
       this.root.add(group);
 
-      this.mantaFormation.members.push({
+      this.spireFormation.members.push({
         group,
         uniforms: instanceUniforms,
         baseScale: mc.scale,
@@ -1302,9 +1098,9 @@ export class ScenarioMenagerieSystem {
       pendulumGroup,
       lensMat,
       uniforms: instanceUniforms,
-      basePos: new THREE.Vector3(-128, 26, -268),
+      basePos: new THREE.Vector3(-98, 51, -304),
       drift: new THREE.Vector3(0.45, -0.14, 0.22),
-      worldPos: new THREE.Vector3(-128, 26, -268),
+      worldPos: new THREE.Vector3(-98, 51, -304),
       baseScale: 15.5,
       yaw: 0.65,
       sonarExcite: 0,
@@ -1372,8 +1168,31 @@ export class ScenarioMenagerieSystem {
     return this._probeWorldPos.copy(this.probe.worldPos);
   }
 
+  // Translate an orbit as a whole, preserving its instantaneous phase, velocity
+  // and group spacing. The guide only relocates a colony on a new selection.
+  stageFeatured(kind, camera) {
+    const choices = {
+      crown: [this.crowns[0], this.crowns[0].anchor],
+      lattice: [this.lattices[0], this.lattices[0].basePos],
+      spire: [this.spireFormation.members[0], this.spireFormation.anchor],
+    };
+    const [entity, origin] = choices[kind];
+    const aspect = camera.aspect;
+    const depth = entity.baseScale * (kind === 'spire' ? 2.85 : 2.25) / Math.min(1, aspect * 1.48);
+    const horizontal = Math.min(0.43, Math.max(0.035, (aspect - 0.55) * 0.39));
+    const move = (anchor, member, x, y, z) => {
+      this._tmpPos.set(x, y, -z).applyQuaternion(camera.quaternion).add(camera.position);
+      anchor.add(this._tmpPos.sub(member.worldPos));
+    };
+    if (kind !== 'crown') move(this.crowns[0].anchor, this.crowns[0], -430, 260, 230);
+    if (kind !== 'lattice') move(this.lattices[0].basePos, this.lattices[0], -445, 212, 280);
+    if (kind !== 'spire') move(this.spireFormation.anchor, this.spireFormation.members[0], -340, -315, 225);
+    move(origin, entity, depth * horizontal, depth * 0.095, depth);
+    return entity;
+  }
+
   /**
-   * Stages all 3 alien 3D species (Aerostat Leviathan, Trilateral Gas-Sac Drifter, Pelagic Ribbon-Gliders)
+   * Stages all 3 alien 3D species (Helix Crown, Ion Lattice, Flux Spires)
    * gracefully along the vista sightline for the curated "Alien Menagerie Overlook" vista.
    */
   stageAlienVista(cameraPos, forwardDir) {
@@ -1381,11 +1200,7 @@ export class ScenarioMenagerieSystem {
     const fwd = new THREE.Vector3(forwardDir?.x ?? 0, forwardDir?.y ?? 0, forwardDir?.z ?? -1);
     if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
     fwd.normalize();
-    this._pendingAlienStage = {
-      camPos: new THREE.Vector3(cameraPos.x, cameraPos.y, cameraPos.z),
-      fwdDir: fwd.clone(),
-    };
-    this._applyAlienStage(this._pendingAlienStage.camPos, this._pendingAlienStage.fwdDir);
+    this._applyAlienStage(cameraPos, fwd);
   }
 
   _applyAlienStage(cameraPos, fwd) {
@@ -1395,9 +1210,9 @@ export class ScenarioMenagerieSystem {
     const up = new THREE.Vector3().crossVectors(right, fwd).normalize();
     const tNow = this.sharedUniforms.uScTime.value || 0;
 
-    // 1. Hero Colossal Aerostat Leviathan (~168m ahead-right, sweeping gracefully across the sunlit sky)
-    if (this.whales.length > 0) {
-      const w = this.whales[0];
+    // 1. Hero Colossal Helix Crown (~168m ahead-right, sweeping gracefully across the sunlit sky)
+    if (this.crowns.length > 0) {
+      const w = this.crowns[0];
       const ang = w.startAngle + tNow * w.orbitSpeed;
       const offX = Math.cos(ang) * w.orbitRx + Math.sin(ang * 0.5) * 22.0;
       const offY = Math.sin(ang * 1.45) * w.orbitRy;
@@ -1409,9 +1224,9 @@ export class ScenarioMenagerieSystem {
       );
     }
 
-    // 2. Hero Trilateral Gas-Sac Drifter (~108m ahead-left, glowing radial hydrogen pods + braided tendrils)
-    if (this.nautiluses.length > 0) {
-      const n = this.nautiluses[0];
+    // 2. Hero Ion Lattice (~108m ahead-left, plasma core)
+    if (this.lattices.length > 0) {
+      const n = this.lattices[0];
       n.basePos.set(
         cameraPos.x + fwd.x * 108 - right.x * 42 + up.x * 16,
         cameraPos.y + fwd.y * 108 - right.y * 42 + up.y * 16,
@@ -1419,8 +1234,8 @@ export class ScenarioMenagerieSystem {
       );
     }
 
-    // 3. 3 Pelagic Ribbon-Gliders (~102m ahead-lower-right, banking in formation)
-    const mf = this.mantaFormation;
+    // 3. 3 Flux Spires (~102m ahead-lower-right, banking in formation)
+    const mf = this.spireFormation;
     if (mf.members.length > 0) {
       const lead = mf.members[0];
       const ang = mf.startAngle + tNow * mf.orbitSpeed - lead.arcLag;
@@ -1434,21 +1249,20 @@ export class ScenarioMenagerieSystem {
       );
     }
 
-    if (this.whales.length > 0 && this.nautiluses.length > 0 && mf.members.length > 0) {
-      this._pendingAlienStage = null;
-    }
+    if (this.crowns.length > 0 && this.lattices.length > 0 && mf.members.length > 0) {
+      }
   }
 
   getLoadedCount() {
     return this._loadedCount;
   }
 
-  getSpecimenPose(kind = 'leviathan') {
-    const key = String(kind || 'leviathan').toLowerCase();
+  getSpecimenPose(kind = 'crown') {
+    const key = String(kind || 'crown').toLowerCase();
     let entity = null;
-    if (key === 'leviathan' || key === 'whale') entity = this.whales[0] || null;
-    else if (key === 'drifter' || key === 'nautilus') entity = this.nautiluses[0] || null;
-    else if (key === 'glider' || key === 'manta') entity = this.mantaFormation.members[0] || null;
+    if (key === 'leviathan' || key === 'crown' || key === 'whale') entity = this.crowns[0] || null;
+    else if (key === 'drifter' || key === 'lattice' || key === 'nautilus') entity = this.lattices[0] || null;
+    else if (key === 'glider' || key === 'spire' || key === 'manta') entity = this.spireFormation.members[0] || null;
     else if (key === 'probe') entity = this.probe || null;
     if (!entity || !entity.group) return null;
 
@@ -1524,9 +1338,9 @@ export class ScenarioMenagerieSystem {
     const decaySonar = Math.exp(-safeDt * 0.36);
     let nearbyBioCount = 0;
 
-    // 2. Update 2 Colossal Jovian Baleen Sky-Whales (solitary grand patrols)
-    for (let i = 0; i < this.whales.length; i++) {
-      const w = this.whales[i];
+    // 2. Update 2 Colossal Jovian Helix Crowns (solitary grand patrols)
+    for (let i = 0; i < this.crowns.length; i++) {
+      const w = this.crowns[i];
       w.anchor.addScaledVector(w.drift, safeDt);
       w.wrappedAnchor.set(
         camX + wrapAxis(w.anchor.x - camX),
@@ -1582,9 +1396,9 @@ export class ScenarioMenagerieSystem {
       if (rx * rx + ry * ry + rz * rz < 640 * 640) nearbyBioCount++;
     }
 
-    // 3. Update 3 Stratospheric Chambered Nautilus-Dirigibles
-    for (let i = 0; i < this.nautiluses.length; i++) {
-      const n = this.nautiluses[i];
+    // 3. Update 3 Ion Lattices
+    for (let i = 0; i < this.lattices.length; i++) {
+      const n = this.lattices[i];
       n.basePos.addScaledVector(n.drift, safeDt);
       const rx = wrapAxis(n.basePos.x - camX);
       const ry = wrapAxis(n.basePos.y - camY) + Math.sin(t * n.bobFreq + n.phase) * n.bobAmp;
@@ -1623,8 +1437,8 @@ export class ScenarioMenagerieSystem {
       if (rx * rx + ry * ry + rz * rz < 600 * 600) nearbyBioCount++;
     }
 
-    // 4. Update 3 Jovian Storm-Ray Sovereigns (gliding in loose sculptural formation)
-    const mf = this.mantaFormation;
+    // 4. Flux spires rotate as they drift together.
+    const mf = this.spireFormation;
     if (mf.members.length > 0) {
       mf.anchor.addScaledVector(mf.drift, safeDt);
       mf.wrappedAnchor.set(
