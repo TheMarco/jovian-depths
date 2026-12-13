@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { CLOUD_TIME_SCALE } from './weatherField.js';
 
 /**
  * 11 Radically Distinct Jovian Atmospheric Biomes calibrated for Linear-HDR + Rec2020 AgX Tone Mapping.
@@ -822,17 +823,20 @@ export class BiomeDirector {
         }
       }
     } else {
-      const sx = worldPos.x * 0.00032 + elapsedTime * 0.0019;
-      const sy = worldPos.y * 0.00044 + Math.sin(elapsedTime * 0.009) * 0.32;
-      const sz = worldPos.z * 0.00032 - elapsedTime * 0.0023;
+      // Let the weather map drift slowly past a stationary craft. Keep
+      // travel distances and deliberate biome overrides independent of it.
+      const climateTime = elapsedTime * CLOUD_TIME_SCALE;
+      const sx = worldPos.x * 0.00032 + climateTime * 0.0019;
+      const sy = worldPos.y * 0.00044 + Math.sin(climateTime * 0.009) * 0.32;
+      const sz = worldPos.z * 0.00032 - climateTime * 0.0023;
 
       const f1 = smooth3DNoise(sx, sy, sz);
       const f2 = smooth3DNoise(sx * 0.78 + 19.7, sy * 0.88 - 11.3, sz * 0.78 + 7.9);
 
-      const tx = fract(0.08 + f1 * 1.25 + elapsedTime * 0.0034 + worldPos.x * 0.000095);
-      const ty = fract(0.12 + f2 * 1.25 + elapsedTime * 0.0025 + worldPos.y * 0.00012 + worldPos.z * 0.000075);
+      const tx = fract(0.08 + f1 * 1.25 + climateTime * 0.0034 + worldPos.x * 0.000095);
+      const ty = fract(0.12 + f2 * 1.25 + climateTime * 0.0025 + worldPos.y * 0.00012 + worldPos.z * 0.000075);
 
-      const introBias = Math.exp(-elapsedTime * 0.085) * Math.exp(-worldPos.lengthSq() / 1200000);
+      const introBias = Math.exp(-climateTime * 0.085) * Math.exp(-worldPos.lengthSq() / 1200000);
 
       let sum = 0;
       for (let i = 0; i < count; i++) {

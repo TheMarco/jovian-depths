@@ -1,18 +1,20 @@
 import * as THREE from 'three';
+import { LIGHTNING_OCCLUSION_VERT } from '../shaders/volumetricClouds.js';
+import { bakeBoltLight, createBoltLightVolume } from './boltLightVolume.js';
 
 /**
  * V2 Jovian Atmospheric Storms, HDR Multi-Branch Lightning Superbolts,
  * NASA-Juno Red Sprites & Blue Jets, Interactive 3D Bioluminescent Sonar Shell,
  * Glittering Prismatic Diamond Rain Cascades, Diagonal Ammonia Virga Curtains,
- * Close-Range Curl-Smoke Vapor Wisps, and Infinite 3D GPU Micro-Ecology.
+ * Distant mist and Infinite 3D GPU Micro-Ecology.
  *
  * Designed for the HalfFloat WebGL2 HDR pipeline (TAA + Dual-Kawase HDR Bloom + Rec2020 AgX):
  * - All additive HDR VFX materials use `premultipliedAlpha: true` and output `alpha = 0.0` so
  *   they composite purely additively over clouds & sky without darkening background radiance.
- * - Translucent atmospheric veils (foreground smoke wisps & virga rain curtains) use standard
+ * - Translucent atmospheric veils (distant mist and virga rain curtains) use standard
  *   `NormalBlending` (`depthWrite: false`) at lower renderOrders (10 & 12) so additive HDR FX
  *   (renderOrders 14–21) blaze cleanly on top of them.
- * - Zero top, zero bottom: all GPU particles, diamond shards, virga curtains, and smoke wisps
+ * - Zero top, zero bottom: all GPU particles, diamond shards, virga curtains, and mist
  *   wrap seamlessly in 3D toroidal volumes around `cameraPos` using exact divisors of 4096m.
  */
 
@@ -42,10 +44,6 @@ const DIAMOND_BOX_SIZE = 4096.0 / 24.0; // 170.6667m, exact divisor of 4096 (24x
 
 const VIRGA_COUNT = 48;
 const VIRGA_BOX_SIZE = 512.0; // Exact divisor of 4096 (8x)
-
-// 112 multi-scale silky layered rolling smoke plumes & translucent canyon fog banks (64 + 48, behind-camera culled!)
-const WISP_COUNT = 64;
-const WISP_BOX_SIZE = 256.0; // Exact divisor of 4096 (16x) — fast 28m–82m cockpit/creature smoke wisps
 
 const FOGBANK_COUNT = 48;
 const FOGBANK_BOX_SIZE = 512.0; // Exact divisor of 4096 (8x) — colossal 115m–280m rolling canyon fog banks
@@ -97,6 +95,8 @@ const SKY_DISCHARGE_POSITION = /* glsl */ `
 `;
 
 const LIGHTNING_VERT = /* glsl */ `
+${LIGHTNING_OCCLUSION_VERT}
+out float vCloudTau;
 in vec3 aOther;
 in vec4 aRibbon; // x: sideSign (-1/+1), y: endSign (0/1), z: halfWidth, w: branchTier (0..1)
 in vec4 aMeta;   // x: boltProgress (0..1), y: tipTaper (0..1), z: segLength, w: segSeed
@@ -151,6 +151,8 @@ void main() {
   vCapsuleUv = vec2(sideSign, endSign < 0.5 ? -capPad : segRatio + capPad);
   vSegRatio = segRatio;
   vBoltProgress = aMeta.x;
+  // Both sides of the ribbon and both segments at a joint share a depth.
+  vCloudTau = boltOpticalDepth(position);
   vTipTaper = aMeta.y;
   vBranchTier = branchTier;
   vSeed = aMeta.w;
@@ -163,6 +165,7 @@ void main() {
 const LIGHTNING_FRAG = /* glsl */ `
 precision highp float;
 
+in float vCloudTau;
 in vec2 vCapsuleUv;
 in float vSegRatio;
 in float vBoltProgress;
@@ -253,6 +256,10 @@ void main() {
   float returnBoost = 1.0 + uReturnStroke * mix(0.78, 0.08, branchMix);
   float energy = channelEnv * uPeakPower * tierPower * endTaper * leaderMask * beadMod * returnBoost;
 
+  // Scattering erases the fine channel before the diffuse halo disappears.
+  core *= exp(-1.35 * vCloudTau);
+  sheath *= exp(-vCloudTau);
+  corona *= exp(-0.80 * vCloudTau);
   vec3 hdrPlasma =
     hotCoreCol * core * energy * mix(1.22, 1.05, isSub) +
     sheathCol * sheath * energy * mix(0.32, 0.18, isSub) +
@@ -267,6 +274,8 @@ void main() {
 
 // Anisotropic Horizontal Cloud-Base Diffusion Glow (Photos 2 & 3 — 3.5:1 stretched cloud-belly flash, ZERO circular ball!)
 const BOLT_CLOUD_PUFF_VERT = /* glsl */ `
+${LIGHTNING_OCCLUSION_VERT}
+out float vEmergence;
 uniform vec3 uCenter;
 uniform vec2 uSize;
 uniform vec3 uHorizAxis;
@@ -292,6 +301,7 @@ void main() {
     + rightAxis * (position.x * uSize.x)
     + orthoUp * (position.y * uSize.y);
   vDist = dist;
+  vEmergence = exp(-boltOpticalDepth(uCenter));
   ${SKY_DISCHARGE_POSITION}
 }
 `;
@@ -299,6 +309,7 @@ void main() {
 const BOLT_CLOUD_PUFF_FRAG = /* glsl */ `
 precision highp float;
 
+in float vEmergence;
 in vec2 vUv;
 in float vDist;
 
@@ -349,7 +360,7 @@ void main() {
   vec3 col = mix(bellyHue, mix(uBoltColor, vec3(0.98, 0.96, 1.0), 0.55), clamp(emergenceCore * 0.85 + bellyFlat * 0.35, 0.0, 1.0));
 
   float distFade = exp(-vDist * 0.00054);
-  vec3 hdr = col * puff * uIntensity * distFade;
+  vec3 hdr = col * puff * uIntensity * distFade * vEmergence;
   fragColor = vec4(hdr, 0.0);
 }
 `;
@@ -516,10 +527,10 @@ void main() {
 }
 `;
 
-// Volumetric Mesospheric Halo (Red Sprite wide horizontal ruby halo / Blue Jet diffuse conical plasma veil)
-const TLE_HALO_VERT = /* glsl */ `
+// Only red sprites have a diffuse horizontal halo. Blue jets use their filaments and cloud lighting.
+const RED_SPRITE_HALO_VERT = /* glsl */ `
 uniform vec3 uOrigin;
-uniform vec3 uAxis;   // Upward axis of the Sprite or Blue Jet
+uniform vec3 uAxis;
 uniform vec2 uSize;   // x: width, y: height
 
 out vec2 vUv;
@@ -546,7 +557,7 @@ void main() {
 }
 `;
 
-const TLE_HALO_FRAG = /* glsl */ `
+const RED_SPRITE_HALO_FRAG = /* glsl */ `
 precision highp float;
 
 in vec2 vUv;
@@ -554,7 +565,6 @@ in float vDist;
 
 uniform float uTime;
 uniform float uIntensity;
-uniform float uKind; // 0 = Red Sprite horizontal mesospheric halo, 1 = Blue Jet diffuse conical plasma veil
 uniform vec3 uColorA;
 uniform vec3 uColorB;
 
@@ -581,42 +591,18 @@ void main() {
   if (uIntensity <= 0.004) discard;
 
   vec2 p = vUv * 2.0 - 1.0; // x in [-1, 1], y in [-1, 1]
-  float shape = 0.0;
-  vec3 col = uColorA;
+  if (abs(p.x) >= 1.0 || abs(p.y) >= 1.0) discard;
+  vec2 np = vec2(p.x * 2.8, p.y * 1.9) + vec2(uTime * 0.35, -uTime * 0.22);
+  vec2 warp = vec2(tleVnoise(np + vec2(1.4, 3.7)), tleVnoise(np + vec2(5.8, 2.1))) - 0.5;
+  vec2 q = p + warp * vec2(0.14, 0.18);
 
-  if (uKind < 0.5) {
-    // Wide, soft horizontal ruby-red diffuse mesospheric sprite halo hovering over the dendritic crown
-    if (abs(p.x) >= 1.0 || abs(p.y) >= 1.0) discard;
-    vec2 np = vec2(p.x * 2.8, p.y * 1.9) + vec2(uTime * 0.35, -uTime * 0.22);
-    vec2 warp = vec2(tleVnoise(np + vec2(1.4, 3.7)), tleVnoise(np + vec2(5.8, 2.1))) - 0.5;
-    vec2 q = p + warp * vec2(0.14, 0.18);
+  float horizBell = exp(-(q.x * q.x) * 3.4) * smoothstep(1.0, 0.10, abs(q.x));
+  float vertDisk = exp(-((q.y - 0.06) * (q.y - 0.06)) * 5.8) * smoothstep(1.0, 0.12, abs(q.y));
+  float upperCrown = exp(-(q.x * q.x * 5.2 + (q.y - 0.14) * (q.y - 0.14) * 11.0));
+  float veilTex = tleVnoise(np * 1.4 + warp * 1.2) * 0.62 + tleVnoise(np * 2.9 - warp * 0.9) * 0.38;
 
-    float horizBell = exp(-(q.x * q.x) * 3.4) * smoothstep(1.0, 0.10, abs(q.x));
-    float vertDisk = exp(-((q.y - 0.06) * (q.y - 0.06)) * 5.8) * smoothstep(1.0, 0.12, abs(q.y));
-    float upperCrown = exp(-(q.x * q.x * 5.2 + (q.y - 0.14) * (q.y - 0.14) * 11.0));
-    float veilTex = tleVnoise(np * 1.4 + warp * 1.2) * 0.62 + tleVnoise(np * 2.9 - warp * 0.9) * 0.38;
-
-    shape = horizBell * vertDisk * (0.58 + 0.56 * veilTex) + upperCrown * 0.34;
-    col = mix(uColorA, uColorB, smoothstep(-0.35, 0.55, p.y) * 0.72 + upperCrown * 0.28);
-  } else {
-    // Soft diffuse upward-flaring conical sapphire-ultraviolet plasma veil wrapping the dielectric fountain
-    float h = clamp(vUv.y, 0.0, 1.0); // 0 = below base padding, 0.10 = anvil exit, 1 = upper flaring UV cone
-    float hCone = max(1e-5, (h - 0.08) / 0.92);
-    float halfBeamWidth = mix(0.065, 0.58, pow(hCone, 0.88));
-    float dx = abs(p.x) / max(halfBeamWidth, 0.02);
-    if (dx >= 1.35) discard;
-
-    vec2 np = vec2(p.x * 4.2 / max(halfBeamWidth, 0.12), h * 5.5 - uTime * 2.4);
-    float veilTex = tleVnoise(np) * 0.60 + tleVnoise(np * 2.1 + vec2(3.1, -uTime * 3.2)) * 0.40;
-
-    float coreVeil = exp(-dx * dx * 3.6) * smoothstep(1.35, 0.15, dx);
-    float exitGlow = exp(-(p.x * p.x * 55.0 + (h - 0.10) * (h - 0.10) * 140.0)) * smoothstep(0.0, 0.08, h) * 0.72;
-    float vertMask = smoothstep(0.0, 0.15, h) * smoothstep(1.0, 0.24, h);
-
-    shape = coreVeil * vertMask * (0.52 + 0.62 * veilTex) + exitGlow;
-    col = mix(uColorA, uColorB, pow(hCone, 0.72));
-    col = mix(col, vec3(0.78, 0.96, 1.0), clamp(exitGlow * 0.75, 0.0, 0.75));
-  }
+  float shape = horizBell * vertDisk * (0.58 + 0.56 * veilTex) + upperCrown * 0.34;
+  vec3 col = mix(uColorA, uColorB, smoothstep(-0.35, 0.55, p.y) * 0.72 + upperCrown * 0.28);
 
   float distFade = exp(-vDist * 0.00048);
   vec3 hdr = col * shape * uIntensity * distFade;
@@ -804,6 +790,7 @@ uniform vec3 uCamMod;
 uniform vec3 uWindMod;
 uniform float uBoxSize;
 uniform float uBiolumBoost;
+uniform float uSuspension;
 
 uniform vec3 uSonarOrigin;
 uniform float uSonarRadius;
@@ -830,15 +817,18 @@ void main() {
   vec3 worldPos = uCameraPos + rel;
 
   float maxAxis = max(abs(rel.x), max(abs(rel.y), abs(rel.z)));
-  float edgeFade = smoothstep(halfBox, halfBox * 0.62, maxAxis);
+  float edgeFade = 1.0 - smoothstep(halfBox * 0.62, halfBox, maxAxis);
   float dist = length(rel);
-  float radFade = smoothstep(halfBox * 1.02, halfBox * 0.58, dist);
+  float radFade = 1.0 - smoothstep(halfBox * 0.58, halfBox * 1.02, dist);
   float nearFade = smoothstep(2.2, 8.5, dist);
+  // Thin out the same motes gradually as the front passes. A sonar pulse
+  // can still light up the otherwise invisible suspended particles nearby.
+  float suspended = smoothstep(phase - 0.12, phase + 0.12, uSuspension);
   float alpha = edgeFade * radFade * nearFade;
 
   // Vertex-cull behind-camera or faded particles (keeps 4,400 living motes locked at 60 FPS!)
   float viewZ = (viewMatrix * vec4(worldPos, 1.0)).z;
-  if (viewZ > 4.0 || alpha < 0.005) {
+  if (viewZ > 4.0 || alpha < 0.005 || (suspended == 0.0 && uSonarStrength <= 0.005)) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     vAlpha = 0.0;
     return;
@@ -863,7 +853,7 @@ void main() {
   vec3 quadWorld = worldPos + (camRight * position.x + camUp * position.y) * size;
 
   vUv = position.xy * 2.0;
-  vAlpha = alpha;
+  vAlpha = alpha * max(suspended, min(sonarExcite, 1.0));
   vSpecies = aProps.z;
   vPulse = pulse;
   vSonarExcite = sonarExcite;
@@ -930,7 +920,7 @@ void main() {
   col += uLightningColor * uLightningFlash * 0.45;
 
   float emberPulse = mix(1.0, 0.55 + 0.95 * vPulse * vPulse, clamp(uParticleProfile.y, 0.0, 1.0));
-  float bioScale = clamp(uBiolumBoost, 0.65, 2.6);
+  float bioScale = clamp(uBiolumBoost, 0.0, 2.6);
   float intensity = (0.40 + 0.60 * vPulse) * bioScale * emberPulse * (1.0 + vSonarExcite * 2.15);
   vec3 hdr = col * (core * 1.38 + aura * 0.40) * intensity * vAlpha;
   if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
@@ -1437,250 +1427,7 @@ void main() {
 `;
 
 // ---------------------------------------------------------------------------
-// GLSL3 Shaders — 8A. Close/Mid-Range Rolling Curl-Smoke Plumes (96 wisps, 28m–82m)
-// ---------------------------------------------------------------------------
-
-const WISP_VERT = /* glsl */ `
-in vec3 aBasePos; // Seeded in [0, WISP_BOX_SIZE)
-in vec4 aProps;   // x: width, y: height, z: phase, w: rotSpeed
-
-uniform float uTime;
-uniform vec3 uCameraPos;
-uniform vec3 uCamMod;
-uniform vec3 uWindMod;
-uniform float uBoxSize;
-uniform float uWispOpacity;
-uniform float uCameraCloudDensity;
-uniform float uCosmosWeight;
-uniform vec3 uSunDir;
-
-out vec2 vUv;
-out vec2 vSunDir2D;
-out float vAlpha;
-out float vPhase;
-out float vSunDot;
-out float vSonarHit;
-
-uniform vec3 uSonarOrigin;
-uniform float uSonarRadius;
-uniform float uSonarStrength;
-
-void main() {
-  float halfBox = uBoxSize * 0.5;
-  float phase = aProps.z;
-
-  // Organic rolling billow drift (whips brisker when flying through thick clouds!)
-  float whip = 1.0 + uCameraCloudDensity * 1.25;
-  vec3 curlDrift = vec3(
-    sin(uTime * 0.19 * whip + phase * 6.2831) * 7.0,
-    cos(uTime * 0.15 * whip + phase * 9.4247) * 4.5,
-    sin(uTime * 0.17 * whip + phase * 4.7123) * 7.0
-  );
-
-  vec3 rel = mod(aBasePos + uWindMod + curlDrift - uCamMod + halfBox, uBoxSize) - halfBox;
-  vec3 worldPos = uCameraPos + rel;
-
-  float maxAxis = max(abs(rel.x), max(abs(rel.y), abs(rel.z)));
-  float edgeFade = smoothstep(halfBox, halfBox * 0.56, maxAxis);
-  float dist = length(rel);
-  float radFade = smoothstep(halfBox * 1.0, halfBox * 0.54, dist);
-  // Pull near-canopy vapor right up to the windshield when punching into thick clouds!
-  float nearLo = mix(8.5, 2.6, clamp(uCameraCloudDensity, 0.0, 1.0));
-  float nearHi = mix(26.0, 11.5, clamp(uCameraCloudDensity, 0.0, 1.0));
-  float nearFade = smoothstep(nearLo, nearHi, dist);
-
-  vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
-  vec3 camUp = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
-
-  float angle = (phase - 0.5) * 1.45 + sin(uTime * (0.08 + aProps.w * 0.12) + phase * 12.0) * 0.28;
-  float cs = cos(angle);
-  float sn = sin(angle);
-  float cloudSwell = 1.0 + uCameraCloudDensity * 0.35;
-  vec2 localScaled = vec2(position.x * aProps.x * cloudSwell, position.y * aProps.y * cloudSwell);
-  vec2 rotPos = vec2(localScaled.x * cs - localScaled.y * sn, localScaled.x * sn + localScaled.y * cs);
-
-  vec3 quadWorld = worldPos + camRight * rotPos.x + camUp * rotPos.y;
-
-  vec2 sunCam2D = vec2(dot(uSunDir, camRight), dot(uSunDir, camUp));
-  vec2 sunRot2D = vec2(sunCam2D.x * cs + sunCam2D.y * sn, -sunCam2D.x * sn + sunCam2D.y * cs);
-  float sun2DLen = length(sunRot2D);
-  vSunDir2D = sun2DLen > 0.01 ? (sunRot2D / sun2DLen) : vec2(0.5, 0.866);
-
-  vec3 viewRay = normalize(worldPos - cameraPosition + vec3(0.0, 0.0, -1e-4));
-  vSunDot = dot(viewRay, uSunDir);
-  // Keep pitch-black starry zenith completely clear of overhead wisps in Cosmos Twilight unless flying inside a cloud
-  float starSkyClear = mix(1.0, smoothstep(0.28, -0.10, viewRay.y), uCosmosWeight * (1.0 - clamp(uCameraCloudDensity * 2.0, 0.0, 1.0)));
-
-  float sonarHit = 0.0;
-  if (uSonarStrength > 0.005) {
-    float dSonar = (length(worldPos - uSonarOrigin) - uSonarRadius) / 38.0;
-    sonarHit = exp(-(dSonar * dSonar)) * uSonarStrength;
-  }
-
-  vUv = position.xy * 2.0;
-  vAlpha = edgeFade * radFade * nearFade * starSkyClear * uWispOpacity;
-  vPhase = phase;
-  vSonarHit = sonarHit;
-
-  // Vertex-cull behind-camera or near-zero-alpha billboards before rasterization (huge Retina fill-rate win!)
-  float viewZ = (viewMatrix * vec4(worldPos, 1.0)).z;
-  if (viewZ > 22.0 || vAlpha < 0.008) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    return;
-  }
-
-  gl_Position = projectionMatrix * viewMatrix * vec4(quadWorld, 1.0);
-}
-`;
-
-const WISP_FRAG = /* glsl */ `
-precision highp float;
-
-in vec2 vUv;
-in vec2 vSunDir2D;
-in float vAlpha;
-in float vPhase;
-in float vSunDot;
-in float vSonarHit;
-
-uniform float uTime;
-uniform float uTurbulence;
-uniform float uWispCurl;
-uniform float uIridescence;
-uniform float uAuroraStrength;
-uniform float uLightningFlash;
-uniform float uCameraCloudDensity;
-uniform float uCosmosWeight;
-uniform sampler2D uVaporAlbedo;
-uniform sampler2D uVaporNormal;
-uniform vec4 uBiomeMistProfile; // x: phosphineGlow, y: emberUnderlight, z: honeyFog, w: frostVeil
-uniform vec3 uCloudLit;
-uniform vec3 uCloudMid;
-uniform vec3 uCloudShadow;
-uniform vec3 uFogColor;
-uniform vec3 uSunColor;
-uniform vec3 uAmbientTop;
-uniform vec3 uAmbientBottom;
-uniform vec3 uAuroraColorA;
-uniform vec3 uAccentColor;
-uniform vec3 uLightningColor;
-
-layout(location = 0) out vec4 fragColor;
-
-float hash21(vec2 p) {
-  p = fract(p * vec2(127.1, 311.7));
-  p += dot(p, p + 34.23);
-  return fract(p.x * p.y);
-}
-
-float vnoise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  return mix(
-    mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
-    mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
-    u.y
-  );
-}
-
-// Fast 3-octave smoke FBM with crisp wispy ridges
-float smokeFbm(vec2 p) {
-  float v = 0.0;
-  float amp = 0.54;
-  mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
-  for (int i = 0; i < 3; i++) {
-    v += vnoise(p) * amp;
-    p = rot * p * 2.08 + vec2(7.3, 13.1);
-    amp *= 0.48;
-  }
-  return v;
-}
-
-// Curl-warped fibrous smoke density (feathery torn-rag tendrils, zero blobby circles or card borders!)
-float evalSmokeWisp(vec2 uv, float phase, float t, float freq, float curlAmp) {
-  vec2 p = uv * vec2(1.65, 2.25) * freq + vec2(phase * 17.3 + t * 0.24, phase * 9.1 - t * 0.12);
-  vec2 warp = vec2(
-    smokeFbm(p + vec2(1.7, 9.2)),
-    smokeFbm(p + vec2(8.3, 2.8))
-  ) - 0.5;
-  // Curl-warp the silhouette radius itself so outer smoke edges dissolve into organic tattered tendrils
-  float r = length(uv + warp * 0.28);
-  float radial = smoothstep(1.0, 0.14, r);
-  if (radial <= 0.001) return 0.0;
-
-  float n1 = smokeFbm(p + warp * curlAmp);
-  float ridge = 1.0 - abs(smokeFbm(p * 1.9 - warp * (curlAmp * 0.85)) * 2.0 - 1.0);
-  float wispy = n1 * 0.64 + ridge * 0.36;
-
-  float carved = smoothstep(0.28, 0.82, wispy * (0.45 + 0.78 * radial));
-  return carved * radial;
-}
-
-void main() {
-  if (vAlpha <= 0.004) discard;
-  if (dot(vUv, vUv) >= 1.0) discard;
-
-  float freq = clamp(0.85 + uTurbulence * 0.45, 0.6, 2.0);
-  float curlAmp = clamp(1.18 + uWispCurl * 0.90, 0.75, 2.7);
-  float t = uTime * 0.65;
-
-  float dCenter = evalSmokeWisp(vUv, vPhase, t, freq, curlAmp);
-  if (dCenter <= 0.008) discard;
-
-  // Subtle Scenario silky wind-combed vapor micro-texture (+18% filament weave & backlit contrast for lean 64-wisp 60 FPS budget!)
-  vec2 vaporUv = vUv * 0.56 + vec2(vPhase * 3.7 + uTime * 0.028, vPhase * 2.3 - uTime * 0.016);
-  float vaporFibers = texture(uVaporAlbedo, vaporUv).r;
-  vec3 vaporN = texture(uVaporNormal, vaporUv).xyz * 2.0 - 1.0;
-  dCenter = clamp(dCenter * mix(1.0, 0.66 + 0.70 * vaporFibers, 0.34), 0.0, 1.0);
-
-  // 1-tap directional smoke-relief gradient along screen-projected sun vector + silky normal grazing relief
-  float dSun = evalSmokeWisp(vUv + vSunDir2D * 0.13, vPhase, t, freq, curlAmp);
-  float vaporSun = clamp(dot(vaporN.xy, vSunDir2D) * 0.96, -0.40, 0.48);
-  float sunSlope = clamp((dCenter - dSun) * 2.6 + 0.45 + vaporSun * 0.34 + (vaporFibers - 0.55) * 0.18, 0.0, 1.0);
-
-  // Chiaroscuro backlit golden rim-scatter along tattered wispy edges (Cosmos / sunlit canyon look!)
-  float rimEdge = smoothstep(0.02, 0.34, dCenter) * (1.0 - smoothstep(0.26, 0.84, dCenter));
-  float sunFwd = max(vSunDot, 0.0);
-  float fwdScatter = pow(max(1e-5, sunFwd), 4.2) * (0.38 + 0.95 * rimEdge);
-  float grazingRim = pow(max(1e-5, sunSlope), 2.2) * rimEdge * (0.42 + 0.58 * sunFwd);
-
-  vec3 baseCol = mix(uCloudShadow * 0.86, uCloudMid, smoothstep(0.08, 0.68, sunSlope));
-  baseCol = mix(baseCol, uCloudLit, smoothstep(0.44, 0.94, sunSlope));
-  baseCol = mix(baseCol, uFogColor, 0.18 * (1.0 - uCosmosWeight * 0.55));
-  vec3 ambient = mix(uAmbientBottom, uAmbientTop, clamp(0.5 + vUv.y * 0.45, 0.0, 1.0)) * 0.34;
-  vec3 sunNorm = normalize(uSunColor + vec3(0.01));
-  vec3 rimGlow = sunNorm * (fwdScatter * (1.16 + 0.72 * uCosmosWeight) + grazingRim * (0.68 + 0.50 * uCosmosWeight));
-  vec3 col = baseCol * 0.78 + ambient + rimGlow;
-
-  // Distinct per-biome atmospheric vapor signatures (smoothly blended via biome.weights!)
-  // Phosphine emerald self-glow, Cyclone/Squall ember underlighting, Amber honey sheen, Frost crystal veil
-  float lowerMask = smoothstep(0.45, -0.85, vUv.y);
-  col += uAccentColor * (uBiomeMistProfile.x * 0.34 * (0.4 + 0.6 * dCenter));
-  col += vec3(1.15, 0.28, 0.10) * (uBiomeMistProfile.y * 0.42 * lowerMask * (0.5 + 0.5 * dCenter));
-  col += vec3(1.05, 0.62, 0.14) * (uBiomeMistProfile.z * 0.32 * (0.35 + 0.65 * dCenter));
-  col = mix(col, mix(col, vec3(0.74, 0.92, 1.08), 0.35), uBiomeMistProfile.w * 0.65);
-
-  if (uIridescence > 0.01) {
-    float iridPhase = dCenter * 9.0 + vSunDot * 5.0 + vPhase * 6.28;
-    vec3 nacre = 0.55 + 0.45 * cos(iridPhase + vec3(0.0, 2.1, 4.2));
-    col += nacre * uIridescence * (1.0 - dCenter) * (0.28 + 0.45 * max(vSunDot, 0.0));
-  }
-
-  col += uAuroraColorA * uAuroraStrength * 0.18 * (0.4 + 0.6 * max(vUv.y, 0.0));
-  col += uLightningColor * uLightningFlash * (0.68 + 0.62 * dCenter);
-  col += vec3(0.18, 1.15, 1.55) * vSonarHit * (0.55 + 0.6 * dCenter);
-
-  float alphaMax = mix(0.41, 0.58, clamp(uCameraCloudDensity, 0.0, 1.0));
-  float alpha = clamp(dCenter * (0.32 + uCameraCloudDensity * 0.19) * vAlpha, 0.0, alphaMax);
-  if (alpha <= 0.003) discard;
-
-  fragColor = vec4(col, alpha);
-}
-`;
-
-// ---------------------------------------------------------------------------
-// GLSL3 Shaders — 8B. Colossal Drifting Canyon Fog Banks (84 plumes, 115m–280m)
+// GLSL3 Shaders — 8B. Distant canyon mist
 // ---------------------------------------------------------------------------
 
 const FOGBANK_VERT = /* glsl */ `
@@ -1725,8 +1472,8 @@ void main() {
   float edgeFade = smoothstep(halfBox, halfBox * 0.56, maxAxis);
   float dist = length(rel);
   float radFade = smoothstep(halfBox * 1.0, halfBox * 0.56, dist);
-  // Giant 115–280m canyon banks dissolve smoothly well before reaching camera so creatures slice cleanly through!
-  float nearFade = smoothstep(42.0, 112.0, dist);
+  // Reserve the foreground for volumetric mist.
+  float nearFade = smoothstep(115.0, 185.0, dist);
 
   vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
   vec3 camUp = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
@@ -2872,7 +2619,7 @@ function createNeutralVaporTex(r, g, b, a, colorSpace) {
 // ---------------------------------------------------------------------------
 
 export class StormAndParticleSystem {
-  constructor(scene, textureLoader = null) {
+  constructor(scene, textureLoader = null, cloudUniforms) {
     this.scene = scene;
 
     // Subtle Scenario silky vapor micro-textures (safe 1x1 neutral fallback until async PNGs decode)
@@ -2903,7 +2650,6 @@ export class StormAndParticleSystem {
     this._diamondAccumA = new THREE.Vector3();
     this._diamondAccumB = new THREE.Vector3();
     this._windAccumVirga = new THREE.Vector3();
-    this._windAccumWisp = new THREE.Vector3();
     this._windAccumFogBank = new THREE.Vector3();
     this._windAccumThermal = new THREE.Vector3();
     this._windAccumHelix = new THREE.Vector3();
@@ -2913,7 +2659,6 @@ export class StormAndParticleSystem {
     this._camModStreak = new THREE.Vector3();
     this._camModDiamond = new THREE.Vector3();
     this._camModVirga = new THREE.Vector3();
-    this._camModWisp = new THREE.Vector3();
     this._camModFogBank = new THREE.Vector3();
     this._camModThermal = new THREE.Vector3();
     this._camModHelix = new THREE.Vector3();
@@ -2962,9 +2707,11 @@ export class StormAndParticleSystem {
     this._auroraPulse = 0.0;  // Temporary 0..1 aurora surge exported in update()
 
     this._bolts = [];
+    this.boltLightVolume = createBoltLightVolume();
     this._tles = [];
     this._activeBoltsOut = [];
     this._boltDescriptors = Array.from({ length: MAX_BOLTS }, () => ({
+      lightChannel: -1,
       pos: new THREE.Vector3(),
       color: new THREE.Color(0x9be2ff),
       intensity: 0,
@@ -2993,7 +2740,7 @@ export class StormAndParticleSystem {
     this._bolideEventOut = { pos: new THREE.Vector3(), distance: 0, pan: 0, intensity: 0 };
 
     // Initialize all GPU subsystems
-    this._initLightningPool();
+    this._initLightningPool(cloudUniforms);
     this._initTlePool();
     this._initBolide();
     this._initSonarVisuals();
@@ -3002,7 +2749,6 @@ export class StormAndParticleSystem {
     this._initWindStreaks();
     this._initDiamondRain();
     this._initVirgaCurtains();
-    this._initSmokeWisps();
     this._initFogBanks();
     this._initThermalPlumes();
     this._loadVaporMicroTextures(textureLoader);
@@ -3022,7 +2768,6 @@ export class StormAndParticleSystem {
       this._ownedVaporTex.push(tex);
       if (uniformKey === 'uVaporAlbedo') this._vaporAlbedoTex = tex;
       else this._vaporNormalTex = tex;
-      if (this._wispMat) this._wispMat.uniforms[uniformKey].value = tex;
       if (this._fogBankMat) this._fogBankMat.uniforms[uniformKey].value = tex;
       if (this._thermalMat) this._thermalMat.uniforms[uniformKey].value = tex;
     };
@@ -3089,7 +2834,7 @@ export class StormAndParticleSystem {
   // Subsystem 1: 4-Slot Photoreal Lichtenberg HDR Lightning Pool
   // -------------------------------------------------------------------------
 
-  _initLightningPool() {
+  _initLightningPool(cloudUniforms) {
     const puffGeo = new THREE.PlaneGeometry(1, 1);
 
     for (let i = 0; i < MAX_BOLTS; i++) {
@@ -3106,6 +2851,7 @@ export class StormAndParticleSystem {
         blending: THREE.AdditiveBlending,
         premultipliedAlpha: true,
         uniforms: {
+          ...cloudUniforms,
           uTime: { value: 0 },
           uTrunkEnv: { value: 0 },
           uBranchEnv: { value: 0 },
@@ -3137,6 +2883,7 @@ export class StormAndParticleSystem {
           blending: THREE.AdditiveBlending,
           premultipliedAlpha: true,
           uniforms: {
+            ...cloudUniforms,
             uCenter: { value: new THREE.Vector3() },
             uSize: { value: new THREE.Vector2(360, 100) },
             uHorizAxis: { value: new THREE.Vector3(1, 0, 0) },
@@ -3158,6 +2905,7 @@ export class StormAndParticleSystem {
       const puffB = createPuff();
 
       this._bolts.push({
+        lightChannel: i,
         active: false,
         age: 0,
         lifetime: 0.72,
@@ -3629,6 +3377,7 @@ export class StormAndParticleSystem {
     }
 
     const { geo, posAttr, otherAttr, ribbonAttr, metaAttr } = slot.buffers;
+    bakeBoltLight(this.boltLightVolume, slot.lightChannel, slot.pos, slot.buffers, slot.segCursor);
     posAttr.needsUpdate = true;
     otherAttr.needsUpdate = true;
     ribbonAttr.needsUpdate = true;
@@ -3980,8 +3729,8 @@ export class StormAndParticleSystem {
 
       const haloMat = new THREE.ShaderMaterial({
         glslVersion: THREE.GLSL3,
-        vertexShader: TLE_HALO_VERT,
-        fragmentShader: TLE_HALO_FRAG,
+        vertexShader: RED_SPRITE_HALO_VERT,
+        fragmentShader: RED_SPRITE_HALO_FRAG,
         transparent: true,
         depthWrite: false,
         depthTest: true,
@@ -3994,9 +3743,8 @@ export class StormAndParticleSystem {
           uSize: { value: new THREE.Vector2(180, 110) },
           uTime: { value: 0 },
           uIntensity: { value: 0 },
-          uKind: { value: 0.0 },
-          uColorA: { value: new THREE.Color(0xff2258) },
-          uColorB: { value: new THREE.Color(0xff98c4) },
+          uColorA: { value: new THREE.Color(1.38, 0.04, 0.16) },
+          uColorB: { value: new THREE.Color(1.52, 0.18, 0.28) },
         },
       });
 
@@ -4724,9 +4472,10 @@ export class StormAndParticleSystem {
       .addScaledVector(this._right, randRange(-0.18, 0.18))
       .normalize();
 
-    let haloSize;
+    // Pool slots can switch between sprites and jets during the same storm.
+    slot.haloMesh.visible = !isBlueJet;
     if (!isBlueJet) {
-      haloSize = this._buildRedSpriteGeometry(slot, this._tleOrigin, this._right, this._up);
+      const haloSize = this._buildRedSpriteGeometry(slot, this._tleOrigin, this._right, this._up);
       slot.pos.copy(this._tleOrigin);
       slot.cloudColor.setRGB(1.42, 0.07, 0.22);
       slot.peakCloudLight = 9.5;
@@ -4735,20 +4484,18 @@ export class StormAndParticleSystem {
       slot.material.uniforms.uColorHigh.value.setRGB(1.62, 0.18, 0.26); // blazing ruby-scarlet crown
       slot.material.uniforms.uPeakPower.value = randRange(11.5, 16.5);
       slot.haloMat.uniforms.uOrigin.value.copy(this._tleOrigin).addScaledVector(this._up, 22.0);
-      slot.haloMat.uniforms.uColorA.value.setRGB(1.38, 0.04, 0.16);
-      slot.haloMat.uniforms.uColorB.value.setRGB(1.52, 0.18, 0.28);
+      slot.haloMat.uniforms.uAxis.value.copy(this._tleAxis);
+      slot.haloMat.uniforms.uSize.value.set(haloSize.width, haloSize.height);
+      slot.haloMat.uniforms.uIntensity.value = 0.85;
     } else {
-      haloSize = this._buildBlueJetGeometry(slot, this._tleOrigin, this._tleAxis, this._right);
-      slot.pos.copy(this._tleOrigin).addScaledVector(this._tleAxis, haloSize.height * 0.42);
+      const jetSize = this._buildBlueJetGeometry(slot, this._tleOrigin, this._tleAxis, this._right);
+      slot.pos.copy(this._tleOrigin).addScaledVector(this._tleAxis, jetSize.height * 0.42);
       slot.cloudColor.setRGB(0.22, 0.66, 1.58);
       slot.peakCloudLight = 11.5;
       slot.material.uniforms.uColorLow.value.setRGB(0.76, 1.38, 1.68);  // incandescent cyan-white anvil exit
       slot.material.uniforms.uColorMid.value.setRGB(0.16, 0.58, 1.62);  // electric cobalt-sapphire column
       slot.material.uniforms.uColorHigh.value.setRGB(0.44, 0.24, 1.54); // flaring ultraviolet dendritic summit
       slot.material.uniforms.uPeakPower.value = randRange(18.0, 26.0);
-      slot.haloMat.uniforms.uOrigin.value.copy(this._tleOrigin).addScaledVector(this._tleAxis, haloSize.height * 0.40);
-      slot.haloMat.uniforms.uColorA.value.setRGB(0.24, 0.88, 1.58);
-      slot.haloMat.uniforms.uColorB.value.setRGB(0.36, 0.24, 1.50);
     }
 
     slot.active = true;
@@ -4759,12 +4506,6 @@ export class StormAndParticleSystem {
     slot.material.uniforms.uKind.value = kind;
     slot.material.uniforms.uEnvelope.value = 1.0;
     slot.mesh.visible = true;
-
-    slot.haloMat.uniforms.uAxis.value.copy(this._tleAxis);
-    slot.haloMat.uniforms.uSize.value.set(haloSize.width, haloSize.height);
-    slot.haloMat.uniforms.uKind.value = kind;
-    slot.haloMat.uniforms.uIntensity.value = isBlueJet ? 1.05 : 0.85;
-    slot.haloMesh.visible = true;
 
     this._toBolt.subVectors(slot.pos, cameraPos);
     const actualDist = this._toBolt.length();
@@ -5270,6 +5011,7 @@ export class StormAndParticleSystem {
         uWindMod: { value: new THREE.Vector3() },
         uBoxSize: { value: SPORE_BOX_SIZE },
         uBiolumBoost: { value: 1.0 },
+        uSuspension: { value: 1.0 },
         uLightningFlash: { value: 0 },
         uLightningColor: { value: new THREE.Color(0x9be2ff) },
         uAccentColor: { value: new THREE.Color(0x66d8ff) },
@@ -5560,84 +5302,7 @@ export class StormAndParticleSystem {
   }
 
   // -------------------------------------------------------------------------
-  // Subsystem 8A: Close/Mid-Range Rolling Curl-Smoke Plumes (96 wisps, 28m–82m)
-  // -------------------------------------------------------------------------
-
-  _initSmokeWisps() {
-    const geo = createQuadBaseGeometry();
-    const basePos = new Float32Array(WISP_COUNT * 3);
-    const props = new Float32Array(WISP_COUNT * 4);
-
-    for (let i = 0; i < WISP_COUNT; i++) {
-      const i3 = i * 3;
-      basePos[i3 + 0] = Math.random() * WISP_BOX_SIZE;
-      basePos[i3 + 1] = Math.random() * WISP_BOX_SIZE;
-      basePos[i3 + 2] = Math.random() * WISP_BOX_SIZE;
-
-      const i4 = i * 4;
-      // Span fast 28m cockpit-skimming wisps up to 82m mid-field rolling smoke plumes
-      const isMediumPlume = i >= 36;
-      props[i4 + 0] = isMediumPlume ? randRange(52.0, 82.0) : randRange(28.0, 56.0);
-      props[i4 + 1] = isMediumPlume ? randRange(26.0, 44.0) : randRange(15.0, 30.0);
-      props[i4 + 2] = Math.random();
-      props[i4 + 3] = Math.random();
-    }
-
-    geo.setAttribute('aBasePos', new THREE.InstancedBufferAttribute(basePos, 3));
-    geo.setAttribute('aProps', new THREE.InstancedBufferAttribute(props, 4));
-    geo.instanceCount = WISP_COUNT;
-
-    this._wispMat = new THREE.ShaderMaterial({
-      glslVersion: THREE.GLSL3,
-      vertexShader: WISP_VERT,
-      fragmentShader: WISP_FRAG,
-      transparent: true,
-      depthWrite: false,
-      depthTest: true,
-      side: THREE.DoubleSide,
-      blending: THREE.NormalBlending,
-      uniforms: {
-        uTime: { value: 0 },
-        uCameraPos: { value: new THREE.Vector3() },
-        uCamMod: { value: new THREE.Vector3() },
-        uWindMod: { value: new THREE.Vector3() },
-        uBoxSize: { value: WISP_BOX_SIZE },
-        uWispOpacity: { value: 1.0 },
-        uCameraCloudDensity: { value: 0.0 },
-        uCosmosWeight: { value: 0.0 },
-        uSunDir: { value: new THREE.Vector3(0.46, 0.56, -0.68) },
-        uTurbulence: { value: 1.0 },
-        uWispCurl: { value: 0.6 },
-        uIridescence: { value: 0.0 },
-        uAuroraStrength: { value: 0.0 },
-        uLightningFlash: { value: 0 },
-        uVaporAlbedo: { value: this._vaporAlbedoTex },
-        uVaporNormal: { value: this._vaporNormalTex },
-        uBiomeMistProfile: { value: new THREE.Vector4() },
-        uCloudLit: { value: new THREE.Color(0xf6dfc0) },
-        uCloudMid: { value: new THREE.Color(0x9b6b49) },
-        uCloudShadow: { value: new THREE.Color(0x2b1b15) },
-        uFogColor: { value: new THREE.Color(0x8a6d52) },
-        uSunColor: { value: new THREE.Color(0xffe1a6) },
-        uAmbientTop: { value: new THREE.Color(0x6da4d6) },
-        uAmbientBottom: { value: new THREE.Color(0x52301d) },
-        uAuroraColorA: { value: new THREE.Color(0x22f2a6) },
-        uAccentColor: { value: new THREE.Color(0x66d8ff) },
-        uLightningColor: { value: new THREE.Color(0x9be2ff) },
-        uSonarOrigin: { value: new THREE.Vector3() },
-        uSonarRadius: { value: 0 },
-        uSonarStrength: { value: 0 },
-      },
-    });
-
-    this._wispMesh = new THREE.Mesh(geo, this._wispMat);
-    this._wispMesh.frustumCulled = false;
-    this._wispMesh.renderOrder = 10;
-    this.scene.add(this._wispMesh);
-  }
-
-  // -------------------------------------------------------------------------
-  // Subsystem 8B: Colossal Drifting Canyon Fog Banks (84 plumes, 115m–280m)
+  // Subsystem 8B: Distant canyon mist
   // -------------------------------------------------------------------------
 
   _initFogBanks() {
@@ -6024,6 +5689,7 @@ export class StormAndParticleSystem {
       if (cloudEnv > 0.01 && activeCount < MAX_BOLTS) {
         const desc = this._boltDescriptors[activeCount++];
         desc.pos.copy(slot.pos);
+        desc.lightChannel = slot.lightChannel;
         desc.color.copy(slot.color);
         desc.intensity = cloudEnv * slot.peakCloudLight;
         this._activeBoltsOut.push(desc);
@@ -6053,12 +5719,15 @@ export class StormAndParticleSystem {
       tle.material.uniforms.uTime.value = elapsed;
       tle.material.uniforms.uEnvelope.value = env;
 
-      tle.haloMat.uniforms.uTime.value = elapsed;
-      tle.haloMat.uniforms.uIntensity.value = env * (tle.kind === 1 ? 1.55 : 0.92);
+      if (tle.haloMesh.visible) {
+        tle.haloMat.uniforms.uTime.value = elapsed;
+        tle.haloMat.uniforms.uIntensity.value = env * 0.92;
+      }
 
       if (env > 0.04 && activeCount < MAX_BOLTS) {
         const desc = this._boltDescriptors[activeCount++];
         desc.pos.copy(tle.pos);
+        desc.lightChannel = -1;
         desc.color.copy(tle.cloudColor);
         desc.intensity = env * tle.peakCloudLight;
         this._activeBoltsOut.push(desc);
@@ -6070,6 +5739,7 @@ export class StormAndParticleSystem {
     if (bolideLight > 0.05 && activeCount < MAX_BOLTS) {
       const desc = this._boltDescriptors[activeCount++];
       desc.pos.copy(this._bolide.headPos);
+      desc.lightChannel = -1;
       desc.color.copy(this._bolide.cloudColor);
       desc.intensity = clamp(bolideLight * 7.5, 0.0, 10.5);
       this._activeBoltsOut.push(desc);
@@ -6131,12 +5801,6 @@ export class StormAndParticleSystem {
     this._windAccumVirga.y = posMod(this._windAccumVirga.y - 6.0 * safeDt, VIRGA_BOX_SIZE);
     this._windAccumVirga.z = posMod(this._windAccumVirga.z + this._windVel.z * 0.45 * safeDt, VIRGA_BOX_SIZE);
 
-    // Whipping cloud-entry advection accelerates close wisps right past the windshield when flying into dense clouds
-    const wispCloudWhip = 1.0 + camCloudDensity * 1.45;
-    this._windAccumWisp.x = posMod(this._windAccumWisp.x + this._windVel.x * 0.48 * wispCloudWhip * safeDt, WISP_BOX_SIZE);
-    this._windAccumWisp.y = posMod(this._windAccumWisp.y + this._windVel.y * 0.22 * wispCloudWhip * safeDt, WISP_BOX_SIZE);
-    this._windAccumWisp.z = posMod(this._windAccumWisp.z + this._windVel.z * 0.48 * wispCloudWhip * safeDt, WISP_BOX_SIZE);
-
     this._windAccumFogBank.x = posMod(this._windAccumFogBank.x + this._windVel.x * 0.26 * safeDt, FOGBANK_BOX_SIZE);
     this._windAccumFogBank.y = posMod(this._windAccumFogBank.y + this._windVel.y * 0.10 * safeDt, FOGBANK_BOX_SIZE);
     this._windAccumFogBank.z = posMod(this._windAccumFogBank.z + this._windVel.z * 0.26 * safeDt, FOGBANK_BOX_SIZE);
@@ -6156,7 +5820,6 @@ export class StormAndParticleSystem {
     this._camModStreak.set(posMod(camPos.x, STREAK_BOX_SIZE), posMod(camPos.y, STREAK_BOX_SIZE), posMod(camPos.z, STREAK_BOX_SIZE));
     this._camModDiamond.set(posMod(camPos.x, DIAMOND_BOX_SIZE), posMod(camPos.y, DIAMOND_BOX_SIZE), posMod(camPos.z, DIAMOND_BOX_SIZE));
     this._camModVirga.set(posMod(camPos.x, VIRGA_BOX_SIZE), posMod(camPos.y, VIRGA_BOX_SIZE), posMod(camPos.z, VIRGA_BOX_SIZE));
-    this._camModWisp.set(posMod(camPos.x, WISP_BOX_SIZE), posMod(camPos.y, WISP_BOX_SIZE), posMod(camPos.z, WISP_BOX_SIZE));
     this._camModFogBank.set(posMod(camPos.x, FOGBANK_BOX_SIZE), posMod(camPos.y, FOGBANK_BOX_SIZE), posMod(camPos.z, FOGBANK_BOX_SIZE));
     this._camModThermal.set(posMod(camPos.x, THERMAL_BOX_SIZE), posMod(camPos.y, THERMAL_Y_SPAN), posMod(camPos.z, THERMAL_BOX_SIZE));
     this._camModHelix.set(posMod(camPos.x, HELIX_BOX_SIZE), posMod(camPos.y, HELIX_BOX_SIZE), posMod(camPos.z, HELIX_BOX_SIZE));
@@ -6166,14 +5829,17 @@ export class StormAndParticleSystem {
     const abyssStormBoost = 1.0 + clamp((-altitudeY - 340.0) / 850.0, 0.0, 1.0) * 0.75;
 
     // 7. Sync Bioluminescent Spore / Dust / Cinder / Flurry Uniforms (4,400 motes, cleared above +500m!)
-    this._sporeMesh.visible = stratAirMask > 0.015;
+    const uplift = weather?.flow.z ?? 0.5;
+    const suspension = clamp(0.28 + 0.46 * uplift + 0.16 * storm - 0.16 * rainDensity, 0.18, 0.90);
+    this._sporeMesh.visible = stratAirMask * fxMult > 0.015;
     if (this._sporeMesh.visible) {
       const su = this._sporeMat.uniforms;
       su.uTime.value = elapsed;
       su.uCameraPos.value.copy(camPos);
       su.uCamMod.value.copy(this._camModSpore);
       su.uWindMod.value.copy(this._windAccumSpore);
-      su.uBiolumBoost.value = biolumBoost * stratAirMask;
+      su.uSuspension.value = suspension;
+      su.uBiolumBoost.value = biolumBoost * stratAirMask * fxMult;
       su.uLightningFlash.value = this.lightningFlash;
       su.uLightningColor.value.copy(lightCol);
       su.uAccentColor.value.copy(accentCol);
@@ -6186,7 +5852,7 @@ export class StormAndParticleSystem {
 
     // 7b. Sync Rising Helical Bioluminescent Spore Thermals (780 motes across 6 canyon helices, cleared above +480m!)
     const helixStratFade = 1.0 - clamp((altitudeY - 300.0) / 180.0, 0.0, 1.0);
-    const effectiveHelixOp = clamp(fxMult * helixStratFade * 0.78, 0.0, 1.0);
+    const effectiveHelixOp = clamp(fxMult * helixStratFade * (0.12 + 0.56 * uplift), 0.0, 1.0);
     this._helixMesh.visible = effectiveHelixOp > 0.015;
     if (this._helixMesh.visible) {
       const hu = this._helixMat.uniforms;
@@ -6273,47 +5939,9 @@ export class StormAndParticleSystem {
       vu.uLightningFlash.value = this.lightningFlash;
     }
 
-    // 11. Sync Close/Mid-Range Silky Rolling Curl-Smoke Plumes (96 wisps, behind-camera & stratosphere culled!)
+    // Subtle haze beyond the near-field fog in the cloud march.
     const fogDriver = clamp(fogBankDensity * 0.62 + hazeAmount * 0.55, 0.15, 1.85);
-    const effectiveWispOp = clamp(
-      fxMult * stratAirMask * (0.50 + 0.44 * fogDriver) * (0.74 + 0.26 * clamp(turbMult, 0.4, 1.8)) * (1.0 + camCloudDensity * 1.35),
-      0.0,
-      2.2
-    );
     const effectiveAurora = clamp(auroraStrength + this._auroraPulse * 0.8, 0.0, 2.0);
-    this._wispMesh.visible = effectiveWispOp > 0.02;
-    if (this._wispMesh.visible) {
-      const sm = this._wispMat.uniforms;
-      sm.uTime.value = elapsed;
-      sm.uCameraPos.value.copy(camPos);
-      sm.uCamMod.value.copy(this._camModWisp);
-      sm.uWindMod.value.copy(this._windAccumWisp);
-      sm.uWispOpacity.value = effectiveWispOp;
-      sm.uCameraCloudDensity.value = camCloudDensity;
-      sm.uCosmosWeight.value = cosmosWeight;
-      sm.uSunDir.value.copy(sunDir);
-      sm.uTurbulence.value = turbMult;
-      sm.uWispCurl.value = wispCurl * turbMult;
-      sm.uIridescence.value = iridescence;
-      sm.uAuroraStrength.value = effectiveAurora;
-      sm.uLightningFlash.value = this.lightningFlash;
-      sm.uBiomeMistProfile.value.copy(this._biomeMistProfile);
-      sm.uCloudLit.value.copy(cloudLit);
-      sm.uCloudMid.value.copy(cloudMid);
-      sm.uCloudShadow.value.copy(cloudShadow);
-      sm.uFogColor.value.copy(fogColor);
-      sm.uSunColor.value.copy(sunCol);
-      sm.uAmbientTop.value.copy(ambientTop);
-      sm.uAmbientBottom.value.copy(ambientBottom);
-      sm.uAuroraColorA.value.copy(auroraColA);
-      sm.uAccentColor.value.copy(accentCol);
-      sm.uLightningColor.value.copy(lightCol);
-      sm.uSonarOrigin.value.copy(this.sonar.origin);
-      sm.uSonarRadius.value = this.sonar.radius;
-      sm.uSonarStrength.value = this.sonar.strength;
-    }
-
-    // 12. Sync Colossal Drifting Silky Canyon Fog Banks (72 plumes, behind-camera, starry-zenith & stratosphere aware!)
     const effectiveFogBankOp = clamp(
       fxMult * stratAirMask * (0.30 + 0.70 * fogDriver) * (0.78 + 0.22 * clamp(turbMult, 0.4, 1.8)) * (1.0 - starClear * 0.55),
       0.0,
@@ -6326,7 +5954,7 @@ export class StormAndParticleSystem {
       fb.uCameraPos.value.copy(camPos);
       fb.uCamMod.value.copy(this._camModFogBank);
       fb.uWindMod.value.copy(this._windAccumFogBank);
-      fb.uFogBankOpacity.value = effectiveFogBankOp;
+      fb.uFogBankOpacity.value = 0.35 * effectiveFogBankOp;
       fb.uStarClear.value = starClear;
       fb.uCameraCloudDensity.value = camCloudDensity;
       fb.uCosmosWeight.value = cosmosWeight;

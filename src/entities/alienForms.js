@@ -22,10 +22,11 @@ export function helixCrown() {
       const coil = 3 * a + strand * tau / 3 + 0.34 * sin(5 * a);
       const ridge = 0.5 + 0.5 * cos(b * 7 + 3 * a + sin(9 * a));
       const frill = pow(0.5 + 0.5 * cos(b - 2 * a), 12);
-      const spike = pow(0.5 + 0.5 * cos(19 * a + 2 * sin(6 * a)), 6);
-      const r = 0.069 + 0.016 * ridge + frill * (0.036 + 0.073 * spike);
+      const growth = 0.5 + 0.5 * sin(4 * a + 1.3 * sin(3 * a) + 2.1 * strand);
+      const spike = pow(0.5 + 0.5 * cos(17 * a + 2 * sin(6 * a) + strand), 5);
+      const r = 0.059 + 0.018 * growth + 0.016 * ridge + frill * (0.028 + (0.03 + 0.115 * growth) * spike);
       const rad = 0.305 + 0.019 * sin(a * 4) + 0.056 * cos(coil) + r * cos(coil + b);
-      const twist = a + frill * (0.05 + spike * 0.13);
+      const twist = a + frill * (0.05 + spike * (0.08 + 0.16 * growth));
       p.set(rad * cos(twist), rad * sin(twist), 0.055 * sin(coil) + r * sin(b + coil) + 0.056 * cos(3 * a));
     }, 288, 48));
   }
@@ -44,38 +45,63 @@ export function helixCrown() {
 }
 
 export function ionLattice() {
-  const parts = [new THREE.SphereGeometry(0.074, 24, 16)];
-  const shell = new THREE.IcosahedronGeometry(0.345);
-  const edges = new THREE.EdgesGeometry(shell);
-  const v = edges.attributes.position;
+  const parts = [];
+  // Each face grows inwards from shared boundaries, rolling back around an
+  // opening. Apply the same growth field on both sides of every junction.
+  const shell = new THREE.IcosahedronGeometry(1);
+  const v = shell.attributes.position;
   const nodes = new Map();
-  const up = new THREE.Vector3(0, 1, 0);
-  function strut(from, to, thickness, spike = false) {
-    const axis = to.clone().sub(from).normalize();
-    const normal = new THREE.Vector3().crossVectors(axis, Math.abs(axis.y) < 0.95 ? up : new THREE.Vector3(1, 0, 0)).normalize();
-    const tangent = new THREE.Vector3().crossVectors(axis, normal);
-    return new ParametricGeometry((u, v, p) => {
-      const theta = tau * v + u * 2.6;
-      const flare = spike ? pow(1 - u, 2.4) : 0.26 + pow(2 * u - 1, 4);
-      const r = thickness * (0.02 + flare) * (1 + 0.145 * sin(5 * theta + u * 3));
-      p.lerpVectors(from, to, u);
-      if (!spike) p.setLength(0.345 - 0.02 * sin(u * Math.PI));
-      p.addScaledVector(normal, cos(theta) * r).addScaledVector(tangent, sin(theta) * r);
-    }, 22, 12);
+  const grow = (p, height) => {
+    const { x, y, z } = p;
+    const r = 0.326 + 0.046 * sin(3 * x + 2 * y) * cos(4 * z - y)
+      + 0.021 * sin(6 * y + 3 * z + x) + height;
+    p.set(r * (x + 0.21 * y * y), r * 1.21 * y, r * (z * 0.85 + 0.22 * x * y));
+  };
+  for (let i = 0; i < v.count; i += 3) {
+    const corners = [0, 1, 2].map(j => new THREE.Vector3().fromBufferAttribute(v, i + j));
+    for (const a of corners) nodes.set(a.toArray().join(), a);
+    const center = corners[0].clone().add(corners[1]).add(corners[2]).normalize();
+    const opening = 0.31 + 0.078 * sin(i * 1.57 + center.y * 3);
+    parts.push(new ParametricGeometry((u, t, p) => {
+      const edge = Math.min(2, Math.floor(3 * u));
+      p.lerpVectors(corners[edge], corners[(edge + 1) % 3], 3 * u - edge).normalize();
+      const a = tau * u;
+      const throat = opening + 0.043 * sin(3 * a + i) + 0.023 * cos(5 * a - i);
+      const fold = sin(t * Math.PI);
+      const pleat = 0.5 + 0.5 * cos(14 * a + 2 * sin(a * 3 + i) + 3 * t);
+      const width = (throat - 0.035 * fold) / p.distanceTo(center);
+      p.lerp(center, t * (1 - width)).normalize();
+      grow(p, fold * fold * (0.022 + pleat * 0.014) - 0.071 * t ** 4);
+    }, 48, 10));
   }
-  for (let i = 0; i < v.count; i += 2) {
-    const a = new THREE.Vector3().fromBufferAttribute(v, i);
-    const b = new THREE.Vector3().fromBufferAttribute(v, i + 1);
-    nodes.set(a.toArray().join(), a);
-    nodes.set(b.toArray().join(), b);
-    parts.push(strut(a, b, 0.05));
-  }
-  let index = 0;
+  shell.dispose();
+  // An offset, pleated gas sac is suspended on curved, tapered fibres.
+  const sac = new THREE.Vector3(-0.035, 0.034, 0.018);
+  parts.push(new ParametricGeometry((u, v, p) => {
+    const a = tau * u + v * 2.4;
+    const r = sin(Math.PI * v) * (0.094 + 0.017 * cos(5 * a - v * 9) + 0.008 * sin(3 * a));
+    p.set(r * cos(a), 0.154 * cos(Math.PI * v) + 0.19 * r * sin(a), r * sin(a)).add(sac);
+  }, 48, 24));
   for (const a of nodes.values()) {
-    const end = a.clone().multiplyScalar(1.46 + 0.12 * sin(++index * 3.5));
-    end.x += 0.045 * sin(index);
-    parts.push(strut(a, end, 0.054, true));
-    parts.push(strut(a, new THREE.Vector3(), 0.01, true));
+    const end = a.clone();
+    grow(end, 0.008);
+    const side = new THREE.Vector3(-a.z, 0, a.x).normalize();
+    const up = new THREE.Vector3().crossVectors(a, side);
+    parts.push(new ParametricGeometry((u, v, p) => {
+      const r = 0.003 + 0.017 * u ** 5 + 0.027 * (1 - u) ** 4;
+      p.lerpVectors(sac, end, u);
+      p.addScaledVector(side, r * cos(tau * v) + 0.057 * sin(Math.PI * u));
+      p.addScaledVector(up, r * sin(tau * v) + 0.016 * sin(tau * u));
+    }, 16, 7));
+    // Continue each fibre through the mantle as a swept, fluted crest.
+    const length = 0.102 + 0.058 * sin(4 * a.x + 7 * a.y - 5 * a.z);
+    parts.push(new ParametricGeometry((u, v, p) => {
+      const angle = v * tau + u * 1.4;
+      const r = (0.042 + 0.009 * sin(3 * angle)) * pow(1 - u, 2.2);
+      p.copy(end).addScaledVector(a, u * length - 0.008);
+      p.addScaledVector(side, cos(angle) * r - u * u * length * 0.6);
+      p.addScaledVector(up, sin(angle) * r);
+    }, 10, 9));
   }
   return combine(parts);
 }
@@ -86,9 +112,10 @@ export function fluxSpire() {
     parts.push(new ParametricGeometry((u, v, p) => {
       const t = u * tau;
       const flare = pow(sin(Math.PI * u), 0.86);
-      const r = (0.04 + 0.32 * v) * flare * (1 + 0.135 * sin(t * 7 + v * 3));
-      const theta = t * 1.48 + layer * tau / 3 + v * 0.9;
-      const y = u - 0.5 + flare * v * (0.045 * sin(t * 5) + 0.01 * sin(t * 28 + v * 2));
+      const fold = sin(t * 3 + 2.1 * layer + v);
+      const r = (0.04 + 0.32 * v) * flare * (0.95 + 0.15 * fold + 0.095 * sin(t * 7 + v * 3));
+      const theta = t * 1.48 + layer * tau / 3 + v * (0.9 + 0.19 * fold);
+      const y = u - 0.5 + flare * v * (0.052 * sin(t * 5 + layer) + 0.01 * sin(t * 28 + v * 2));
       p.set(r * cos(theta), y, r * sin(theta));
     }, 178, 32));
   }

@@ -7,7 +7,7 @@
  *  2. Obsidian Storm Medusas (Classic & Twin-Lobed) + Fractal 3D Bio-Lightning Arcs
  *  3. Bioluminescent Vortex Seeds & Flux Cells + Laminar Spore Wake Trails
  *  4. Abyssal Pressure Colonies (220m+ undulating colonial ribbons)
- *  5. Aetheric Radiolarians (hollow geodesic crystal lattice cages + counter-rotating prismatic rings & nucleus)
+ *  5. Aetheric Radiolarians (branching mineral shells with pulsing pressure cells)
  *  6. Cyclone spirals (helical membranes)
  *  7. Solar Crown-Anemones (hollow undulating torus halo-crowns with inward-beating cilia & radiant arches)
  *  8. Curling Tendril Mist Wrap (grazing-faded premultiplied translucent mist collars)
@@ -1266,14 +1266,14 @@ void main() {
 `;
 
 // ============================================================================
-// 7. AETHERIC RADIOLARIANS (Hollow Crystal Geodesic Cages + Prismatic Gyro-Core)
+// 7. AETHERIC RADIOLARIANS (Mineral shell and pressure cells)
 //    Endemic to Turquoise Ice Stratosphere (3) & Crystal Diamond Rain (9)
 // ============================================================================
 
 export const RADIOLARIAN_VERT = /* glsl */ `
 precision highp float;
 
-in vec3 aAlienData; // x: partType (0 lattice/spines, 1 rings/nucleus, 2 hanging filaments), y: glowWeight, z: hangT
+in vec3 aAlienData; // x: shell, pressure cell or arch; y: glow; z: axial position
 
 uniform float uTime;
 uniform float uPhase;
@@ -1296,21 +1296,19 @@ void main() {
   float partType = aAlienData.x;
   float hangT = aAlienData.z;
 
-  if (partType < 0.5) {
-    // Subtle crystalline harmonic resonance breath on outer geodesic lattice & spines
-    float hum = sin(t * 0.40 + uPhase + length(pos) * 2.4) * 0.018 + sin(uCallPulse * 3.14159265) * 0.04;
-    pos *= 1.0 + hum;
-  } else if (partType < 1.5) {
-    // Inner prismatic nucleus throbs serenely with harmonic energy
-    float beat = sin(t * 0.92 + uPhase) * 0.065 + uCallPulse * 0.14;
-    pos *= 1.0 + beat * aAlienData.y;
+  if (partType > 0.5 && partType < 1.5) {
+    float beat = sin(t * 1.17 + uPhase - 6.2 * hangT) * 0.12 + uCallPulse * 0.14;
+    pos.xy *= 1.0 + beat * aAlienData.y;
   } else {
-    // Integer frequencies keep both sides of each closed orbit coincident.
-    float phase = t * 0.38 + uPhase + hangT * 18.849556;
-    pos *= 1.0 + sin(phase) * (0.024 + uStormIntensity * 0.015);
+    // The mineral branches flex together. Only the exposed span of an arch
+    // moves independently, keeping both ends attached to the host.
+    float swell = sin(t * 0.63 + uPhase + position.y * 2.4);
+    pos *= 1.0 + 0.036 * swell + uCallPulse * 0.045;
+    pos.x += 0.14 * position.y * position.y * sin(0.32 * t + uPhase);
+    if (partType > 1.5) pos *= 1.0 + sin(3.141593 * hangT) * swell * (0.046 + 0.03 * uStormIntensity);
   }
 
-  vLocalPos = pos;
+  vLocalPos = position;
   vec4 worldPos = modelMatrix * vec4(pos, 1.0);
   vWorldPos = worldPos.xyz;
   vWorldNormal = normalize(mat3(modelMatrix) * norm);
@@ -1377,11 +1375,11 @@ void main() {
 
   vec3 litGlass = glassBase * (uSunColor * wrapDiff * 0.28 + uAmbientTop * 0.65 + uAmbientBottom * 0.35)
                 + envRefl * (0.08 + 0.55 * sharpFresnel)
-                + mix(vec3(0.65, 1.15, 1.45), prism * 1.35, 0.65) * fresnel * 0.68
+                + mix(vec3(0.65, 1.15, 1.45), prism * 1.35, 0.65) * fresnel * 0.24
                 + uSunColor * (specBroad + specDiamond) * (0.25 + 0.75 * fresnel);
 
-  // Pulsing internal prismatic nucleus & crystal gyro-rings (HDR 2.0 - 5.2!)
-  float pulse = 0.65 + 0.35 * sin(uTime * 0.92 + uPhase - length(vLocalPos) * 3.0);
+  // Propagate the flash out from the cells and along the branching shell.
+  float pulse = smoothstep(-0.15, 1.0, sin(uTime * 1.17 + uPhase - length(vLocalPos) * 3.0 - vLocalPos.y * 1.8));
   float sonarWave = evalSonarWave(vWorldPos);
   float excite = clamp(max(sonarWave * 1.65, max(uSonarExcite * 0.95, uCallPulse * 1.45)), 0.0, 1.8);
 
@@ -1389,16 +1387,15 @@ void main() {
   vec3 emission = vec3(0.0);
 
   if (partType > 0.5 && partType < 1.5) {
-    // Inner spinning rings + radiant faceted octahedral nucleus
-    emission = coreHue * (0.52 + glowW * 1.38) * pulse * (0.72 + uBiolumMult * 0.24 + excite * 0.88);
+    float beat = 0.5 + 0.5 * sin(uTime * 1.17 + uPhase - 6.2 * hangT);
+    emission = coreHue * glowW * (0.16 + 0.58 * beat) * (0.48 + uBiolumMult * 0.22 + excite * 0.86);
   } else if (partType < 0.5) {
     // Delicate iridescent energy conduits running along geodesic nodes & spine tips
     float nodeLight = smoothstep(0.45, 0.95, glowW);
-    emission = mix(vec3(0.28, 1.45, 2.05), prism * 1.85, 0.55) * nodeLight * (0.45 + 0.45 * pulse + excite * 1.6);
+    emission = mix(vec3(0.28, 1.45, 2.05), prism * 1.85, 0.55) * nodeLight * (0.08 + 0.38 * pulse + excite * 0.82);
   } else {
-    // Traveling light along crystal orbits
-    float bead = smoothstep(0.15, 0.0, abs(fract(hangT * 7.0 - uTime * 0.16 + uVariant * 4.0) - 0.5));
-    emission = mix(vec3(0.32, 1.55, 2.15), prism * 1.9, 0.5) * (bead * 1.4 + fresnel * 0.5) * (0.65 + excite);
+    float bead = 1.0 - smoothstep(0.0, 0.17, abs(fract(hangT * 0.65 - uTime * 0.19 + uVariant) - 0.5));
+    emission = coreHue * (bead * 0.47 + fresnel * 0.12) * (0.54 + excite);
   }
 
   emission += mix(vec3(0.25, 2.0, 2.5), prism * 2.2, 0.5) * (fresnel * 0.8 + glowW * 0.7) * excite * 0.9;
@@ -1407,9 +1404,6 @@ void main() {
   evalLightning(vWorldPos, N, V, 120.0, 1.4, boltDiff, boltSpec);
 
   vec3 color = litGlass + glassBase * boltDiff + boltSpec + evalCrystalIridescence(vLocalPos, N, V, L, 1.25) + emission;
-  if (partType > 1.5) {
-    color = applyTendrilSmokeWrap(color, vWorldPos, V, hangT);
-  }
   color = applyAerialIntegration(color, vWorldPos, V, 0.65);
   fragColor = vec4(sanitizeOut(color), 1.0);
 }

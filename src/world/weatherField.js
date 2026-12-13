@@ -1,5 +1,9 @@
 import { MathUtils, Vector3, Vector4 } from 'three';
 
+// Shared by the regional weather map, the density probe and both cloud
+// passes. Local winds, airborne mist and precipitation use real time.
+export const CLOUD_TIME_SCALE = 1 / 20;
+
 // Profiles follow the eleven biome IDs. The last three columns describe the
 // fraction of condensate falling as mist, hail or charged droplets. The
 // remainder falls as long liquid needles. Carbon crystals use a separate mesh.
@@ -33,6 +37,9 @@ export class WeatherField {
     this.gust = new Vector3();
     this.rain = new Vector3();
     this.flow = new Vector4();
+    // Convection, wind shear, rain deck and upper ice, in that order.
+    this.cloudProfile = new Vector4(0.25, 0.25, 0, 0);
+    this._nextCloudProfile = new Vector4();
     this.density = 0;
     this.diamond = 0;
     this.fallSpeed = 0;
@@ -77,6 +84,15 @@ export class WeatherField {
 
     const override = MODES[this.mode];
     const localRain = biome.rainDensity + Math.max(0, storm - 0.64) * 0.72;
+    // These are properties of the air mass. The front at the camera drives
+    // gusts and individual drops, but must never reshape the whole sky.
+    this._nextCloudProfile.set(
+      MathUtils.smoothstep(0.84 * lift + 0.88 * storm + 0.08 * turb, 0.36, 1.65),
+      MathUtils.smoothstep(shear * (0.58 + speed * 0.42) + 0.26 * storm, 0.32, 1.65),
+      MathUtils.smoothstep(override ? override[0] : localRain + 0.44 * storm, 0.08, 1.05),
+      MathUtils.smoothstep(biome.cirrusStreaks + 0.24 * shear + 0.13 * hail, 0.30, 1.50)
+    );
+    this.cloudProfile.lerp(this._nextCloudProfile, this.initialized ? 1 - Math.exp(-dt * 0.65) : 1);
     const density = override ? override[0] : localRain * (0.72 + 0.52 * front);
     const k = this.initialized ? 1 - Math.exp(-dt * 2.4) : 1;
     this.initialized = true;

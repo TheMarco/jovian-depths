@@ -1,14 +1,15 @@
 import * as THREE from 'three';
-import { CLOUD_SHADOW_FRAG, FULLSCREEN_VERT, SHADOW_ATLAS_SIZE, VOLUMETRIC_CLOUDS_FRAG } from '../shaders/volumetricClouds.js';
+import { CLOUD_SHADOW_FRAG, CLOUD_SHAPE_FREQUENCY, FULLSCREEN_VERT, SHADOW_ATLAS_SIZE, VOLUMETRIC_CLOUDS_FRAG } from '../shaders/volumetricClouds.js';
+import { CLOUD_TIME_SCALE } from '../world/weatherField.js';
 
 /**
  * Full-HDR WebGL2 Rendering Pipeline (HalfFloatType throughout):
  * 1. Main 3D Scene Render -> HalfFloat RGBA + DepthTexture (creatures, lightning, sprites, diamond rain, virga, wisps)
  * 2. Shared sun shadow volume and adaptive-resolution cloud raymarch (MRT count: 2) ->
  *      Attachment 0: premultiplied HDR radiance + transmittance
- *      Attachment 1: optical-weighted cloud distance + near-camera vapor density + sky coverage
+ *      Attachment 1: optical-weighted cloud distance + near-camera vapor density + sky coverage + upper bank coverage
  * 2.5. Camera-Reprojected Temporal Accumulation (TAA) on ping-pong HalfFloat history buffers:
- *      Floating-origin-safe world-delta reprojection + cross-neighborhood Reinhard-YCoCg variance clipping +
+ *      Floating-origin-safe world-delta reprojection + four-phase spatial resolve and Reinhard-YCoCg variance clipping +
  *      depth-edge rejection and spatial filtering for newly revealed pixels.
  * 3. Snapped-Texel Depth-Aware Bilateral Upsample & Scene Compositing + In-Cloud Vapor Immersion
  * 4. 5-Level Dual-Kawase HDR Bloom
@@ -64,12 +65,47 @@ vec3 compYCoCgToHdr(vec3 ycc) {
 }
 
 void main() {
-  vec4 currRaw = texture(uCurrCloudTex, vUv);
-  vec4 curr = vec4(sanitizeHdr(currRaw.rgb), clamp(currRaw.a, 0.0, 1.0));
   vec4 meta = texture(uCurrMetaTex, vUv);
 
-  float cloudDist = max(meta.r, 1.5);
-  bool currIsSky = meta.b > 0.5;
+  // Each half-texel diagonal bilinear tap covers all four ray phases.
+  // Their average forms a centered 3x3 tent that also works without
+  // history on cuts and lightning flashes.
+  vec4 spatial = vec4(0.0);
+  vec2 depthAndCrest = vec2(0.0);
+  float taps = 0.0;
+  vec3 m1 = vec3(0.0);
+  vec3 m2 = vec3(0.0);
+  vec3 minYcc = vec3(2.0);
+  vec3 maxYcc = vec3(-2.0);
+  float minA = 1.0;
+  float maxA = 0.0;
+  for (int i = 0; i < 4; i++) {
+    vec2 offset = vec2(i & 1, i >> 1) - 0.5;
+    vec2 tapUv = clamp(vUv + offset * uCloudTexelSize, uCloudTexelSize, 1.0 - uCloudTexelSize);
+    vec4 sampleMeta = texture(uCurrMetaTex, tapUv);
+    // Mixed coverage means this footprint straddles a solid silhouette.
+    if (abs(sampleMeta.b - meta.b) > 0.01) continue;
+    vec4 s = texture(uCurrCloudTex, tapUv);
+    spatial += s;
+    depthAndCrest += sampleMeta.ra;
+    taps += 1.0;
+    vec3 ycc = hdrToCompYCoCg(s.rgb);
+    m1 += ycc;
+    m2 += ycc * ycc;
+    minYcc = min(minYcc, ycc);
+    maxYcc = max(maxYcc, ycc);
+    minA = min(minA, s.a);
+    maxA = max(maxA, s.a);
+  }
+  if (taps < 0.5) {
+    // A thin object can have no same-surface neighbours.
+    fragColor = texture(uCurrCloudTex, vUv);
+    return;
+  }
+  spatial /= taps;
+  depthAndCrest /= taps;
+  float cloudDist = max(depthAndCrest.x, 1.5);
+  float depthEdgeCount = 4.0 - taps;
 
   // Reconstruct world-space ray direction and reproject through previous camera rotation + world delta
   // (immune to 4096m floating-origin shifts and zero precision drift at arbitrary distances!)
@@ -85,57 +121,25 @@ void main() {
   bool reproject = uResetHistory < 0.5 && prevClip.w > 0.001 &&
       all(greaterThanEqual(prevUv, vec2(0.001))) && all(lessThanEqual(prevUv, vec2(0.999)));
 
-  // 5-Tap Cross Neighborhood AABB + Variance Statistics in Reinhard-YCoCg space + transmittance bounds
-  // (~45% fewer texture reads than 3x3 while preserving razor-sharp variance clipping & depth-edge rejection!)
-  vec3 currYcc = hdrToCompYCoCg(curr.rgb);
-  // A small spatial estimate also covers the first frame after a cut,
-  // newly exposed sky and sharp lightning changes. Never cross silhouettes.
-  vec4 spatial = curr * 2.0;
-  vec3 m1 = currYcc;
-  vec3 m2 = currYcc * currYcc;
-  vec3 minYcc = currYcc;
-  vec3 maxYcc = currYcc;
-  float minA = curr.a;
-  float maxA = curr.a;
-  float depthEdgeCount = 0.0;
-
-  const vec2 CROSS_OFFSETS[4] = vec2[4](
-    vec2(-1.0,  0.0),
-    vec2( 1.0,  0.0),
-    vec2( 0.0, -1.0),
-    vec2( 0.0,  1.0)
-  );
-
-  for (int i = 0; i < 4; i++) {
-    vec2 tapUv = clamp(vUv + CROSS_OFFSETS[i] * uCloudTexelSize, vec2(0.0005), vec2(0.9995));
-    vec4 s = texture(uCurrCloudTex, tapUv);
-    if ((texture(uCurrMetaTex, tapUv).b > 0.5) != currIsSky) {
-      depthEdgeCount += 1.0;
-      s = curr;
-    }
-    spatial += s;
-    vec3 ycc = hdrToCompYCoCg(s.rgb);
-    m1 += ycc;
-    m2 += ycc * ycc;
-    minYcc = min(minYcc, ycc);
-    maxYcc = max(maxYcc, ycc);
-    minA = min(minA, s.a);
-    maxA = max(maxA, s.a);
-  }
-  spatial *= 1.0 / 6.0;
   if (!reproject) {
     fragColor = spatial;
     return;
   }
 
-  vec3 mean = m1 * 0.2;
-  vec3 variance = max(vec3(0.0), (m2 * 0.2) - mean * mean);
-  vec3 sigma = sqrt(variance);
+  vec3 mean = m1 / taps;
+  vec3 sigma = sqrt(max(vec3(0.0), m2 / taps - mean * mean));
 
-  // Tight variance box clipped to true cross min/max prevents any ghosting or ringing
-  float gamma = depthEdgeCount > 0.5 ? 0.88 : 1.28;
-  vec3 boxMin = max(minYcc, mean - sigma * gamma);
-  vec3 boxMax = min(maxYcc, mean + sigma * gamma);
+  // A small allowance in compressed colour space keeps slight changes
+  // in edge coverage from evicting history. Keep solid edges tight.
+  float gamma = depthEdgeCount > 0.5 ? 0.88 : 1.55;
+  // Forward movement shifts the depth samples even at low screen velocity.
+  // Give the extra lobes room to blend across those steps, never across
+  // solid silhouettes. Lightning still favours the current frame below.
+  float advance = abs(dot(rd, uCamDeltaWorld));
+  float crest = depthAndCrest.y * smoothstep(0.45, 3.3, advance);
+  float margin = depthEdgeCount > 0.5 ? 0.0 : 0.024 + 0.081 * crest;
+  vec3 boxMin = max(minYcc, mean - sigma * gamma) - margin;
+  vec3 boxMax = min(maxYcc, mean + sigma * gamma) + margin;
 
   vec4 histRaw = texture(uPrevCloudTex, prevUv);
   bool histInvalid = any(isnan(histRaw)) || any(isinf(histRaw));
@@ -153,13 +157,14 @@ void main() {
   float edgeReject = clamp(depthEdgeCount * 0.18, 0.0, 0.48);
   float blendAlpha = clamp(mix(0.16, 0.36, velFactor) + edgeReject + uLightningDelta * 0.40, 0.15, 0.92);
 
-  // Reduce variance along turbulent cloud rims using the neighborhood we
-  // already fetched. Retain the center sample on bright pinpoints.
+  // Blend in the compressed mean on turbulent rims. Keep the linear
+  // average on bright pinpoints so compression doesn't dull them.
+  vec3 currYcc = hdrToCompYCoCg(spatial.rgb);
   float filterAmount = smoothstep(0.012, 0.070, sigma.x) * 0.68
                      * (1.0 - smoothstep(0.55, 0.9, currYcc.x));
   vec3 filtered = mix(currYcc, mean, filterAmount);
   vec3 resolvedYcc = mix(histYcc, filtered, blendAlpha);
-  float resolvedA = mix(histA, curr.a, blendAlpha);
+  float resolvedA = mix(histA, spatial.a, blendAlpha);
 
   vec4 resolved = vec4(compYCoCgToHdr(resolvedYcc), clamp(resolvedA, 0.0, 1.0));
   fragColor = mix(resolved, spatial, uLightningDelta * 0.55);
@@ -178,14 +183,6 @@ uniform sampler2D uCloudMetaTex;
 uniform vec2 uCloudTexelSize;
 uniform float uNear;
 uniform float uFar;
-uniform float uTime;
-uniform float uFxMult;
-uniform float uFogBankDensity;
-uniform float uCamCloudDensity;
-uniform float uFlightBoost;
-uniform vec3 uVaporColor;
-uniform vec3 uCloudLit;
-uniform vec3 uAccentColor;
 
 float linDepth(float d) {
   float z = d * 2.0 - 1.0;
@@ -229,48 +226,13 @@ void main() {
     }
   }
 
+  // Solid objects already receive the ray's integrated transmittance.
+  // Fade depthless particles in nearby vapour without painting over the
+  // volume's own shadows, lit edges or clear gaps with a screen-space veil.
+  float visibility = 1.0 - 0.88 * smoothstep(0.04, 0.75, mistSky.x);
   vec3 finalHdr = isSkyPixel
-    ? cloud.rgb * (1.0 - clamp(sceneCol.a, 0.0, 1.0)) + sceneCol.rgb
+    ? cloud.rgb * (1.0 - clamp(sceneCol.a, 0.0, 1.0) * visibility) + sceneCol.rgb * visibility
     : sceneCol.rgb * cloud.a + cloud.rgb;
-
-  // Authentic Airplane-Through-Thick-Clouds Immersion (100% singularity-free & depth-aware!):
-  // - ZERO polar atan()/log(rad) spokes — soft drifting Cartesian 2D FBM mist billows only
-  //   (3D WISP cards provide real 3D parallax vapor whipping past the lens!)
-  // - Depth-aware backlit cloud-milk obscuration: distant sky & far creatures (>125m) dissolve
-  //   85-95% seamlessly into luminous cloud mist (zero dark cutout ink stamps!), while close
-  //   silhouettes at 15-55m loom organically out of the fog!
-  float nearVapor = mistSky.x;
-  float inCloud = max(nearVapor, uCamCloudDensity * 0.92);
-  if (inCloud > 0.015 && uFxMult > 0.01) {
-    // Singularity-free drifting Cartesian 2D billowing mist variation (zero center pinch!)
-    vec2 mp = vUv * vec2(3.4, 2.3) + vec2(uTime * (0.14 + uFlightBoost * 0.16), -uTime * 0.07);
-    vec2 warp = vec2(
-      sin(mp.y * 2.1 + uTime * 0.45) * 0.36 + cos(mp.x * 1.7 - uTime * 0.32) * 0.24,
-      cos(mp.x * 2.3 - uTime * 0.38) * 0.34 + sin(mp.y * 1.9 + uTime * 0.41) * 0.22
-    );
-    vec2 wp2 = mp + warp;
-    float billow1 = 0.5 + 0.5 * (sin(wp2.x * 2.4 + wp2.y * 1.5) * cos(wp2.y * 2.1 - wp2.x * 1.1));
-    float billow2 = 0.5 + 0.5 * (sin(wp2.x * 5.1 - wp2.y * 3.8 + uTime * 0.7) * cos(wp2.y * 4.6 + wp2.x * 2.9 - uTime * 0.5));
-    float mistTex = clamp(0.68 * billow1 + 0.32 * billow2, 0.0, 1.0);
-
-    float entryBand = smoothstep(0.015, 0.46, inCloud);
-    float coreImmersion = smoothstep(0.28, 0.88, inCloud);
-    float fogBoost = clamp(0.84 + uFogBankDensity * 0.22, 0.84, 1.32);
-
-    // Depth-aware obscuration: close silhouettes (12..55m) emerge softly; >125m & sky dissolve 85-95%!
-    float depthFog = isSkyPixel ? 1.0 : smoothstep(10.0, 130.0, centerZ);
-    float nearLensMist = entryBand * (0.05 + 0.16 * mistTex) * fogBoost * smoothstep(2.0, 18.0, centerZ);
-    float deepWhiteout = coreImmersion * (0.72 + 0.22 * mistTex) * depthFog;
-    float entryVeil = entryBand * (0.18 + 0.24 * mistTex) * depthFog;
-    float totalVeil = clamp(max(deepWhiteout, entryVeil + nearLensMist) * clamp(uFxMult, 0.0, 1.35), 0.0, 0.94);
-
-    // Luminous sunlit backlit cloud-milk color (smoothly varies with billowing internal scatter!)
-    vec3 milkLow = uVaporColor * 1.12;
-    vec3 milkHi = mix(uCloudLit * 1.02, uAccentColor * 0.92, 0.14);
-    vec3 cloudMilk = mix(milkLow, milkHi, 0.38 + 0.44 * mistTex + 0.18 * coreImmersion);
-    finalHdr = mix(finalHdr, cloudMilk, totalVeil);
-  }
-
   fragColor = vec4(finalHdr, 1.0);
 }
 `;
@@ -491,18 +453,42 @@ export const QUALITY_PRESETS = {
 };
 
 const WEATHER_INV_SCALE = 1.0 / 7200.0;
-let _sharedWeatherData = null;
-let _sharedWeatherSize = 0;
+let _sharedCloudTextures;
 
 function _smoothstep(edge0, edge1, x) {
   const t = THREE.MathUtils.clamp((x - edge0) / Math.max(1e-6, edge1 - edge0), 0, 1);
   return t * t * (3.0 - 2.0 * t);
 }
 
-function _sampleWeatherCPU(x, z, y, vortexStrength = 0.6) {
-  if (!_sharedWeatherData || !_sharedWeatherSize) {
-    return { r: 0.45, g: 0.5, b: 0.5, a: 0.5 };
+// The weather and shape textures both use linear filtering and repeat wrap.
+// Sample the original bytes, including across the seam at negative coordinates.
+function sampleCloudTexels(data, size, u, v, w) {
+  const x = (u - Math.floor(u)) * size - 0.5;
+  const y = (v - Math.floor(v)) * size - 0.5;
+  const z = w === undefined ? 0 : (w - Math.floor(w)) * size - 0.5;
+  const ix = Math.floor(x), iy = Math.floor(y), iz = Math.floor(z);
+  const out = { r: 0, g: 0, b: 0, a: 0 };
+  for (let k = 0; k < (w === undefined ? 1 : 2); k++) {
+    const slice = ((iz + k + size) % size) * size;
+    const wz = k ? z - iz : 1 - (z - iz);
+    for (let j = 0; j < 2; j++) {
+      const row = (slice + (iy + j + size) % size) * size;
+      const wy = j ? y - iy : 1 - (y - iy);
+      for (let i = 0; i < 2; i++) {
+        const index = (row + (ix + i + size) % size) * 4;
+        const weight = (i ? x - ix : 1 - (x - ix)) * wy * wz / 255;
+        out.r += data[index] * weight;
+        out.g += data[index + 1] * weight;
+        out.b += data[index + 2] * weight;
+        out.a += data[index + 3] * weight;
+      }
+    }
   }
+  return out;
+}
+
+function _sampleWeatherCPU(x, z, y, vortexStrength, textures) {
+  if (!textures?.weatherData) return { r: 0.45, g: 0.5, b: 0.5, a: 0.5 };
   const swirlExcess = Math.max(0.0, vortexStrength - 0.85);
   let u = x * WEATHER_INV_SCALE;
   let v = z * WEATHER_INV_SCALE;
@@ -510,69 +496,115 @@ function _sampleWeatherCPU(x, z, y, vortexStrength = 0.6) {
   if (swirlExcess > 0.01) {
     v += Math.cos(u * Math.PI * 2.0) * (0.022 * swirlExcess);
   }
-  const size = _sharedWeatherSize;
-  const fx = (((u % 1.0) + 1.0) % 1.0) * size;
-  const fy = (((v % 1.0) + 1.0) % 1.0) * size;
-  const ix = Math.floor(fx) % size;
-  const iy = Math.floor(fy) % size;
-  const idx = (iy * size + ix) * 4;
-  return {
-    r: _sharedWeatherData[idx] / 255.0,
-    g: _sharedWeatherData[idx + 1] / 255.0,
-    b: _sharedWeatherData[idx + 2] / 255.0,
-    a: _sharedWeatherData[idx + 3] / 255.0,
-  };
+  return sampleCloudTexels(textures.weatherData, textures.weatherSize, u, v);
 }
 
 /**
- * Deterministic CPU cloud density probe matching the V7 Macro Weather Atlas & vertical
- * stratosphere ceiling in `volumetricClouds.js` (zero GPU readbacks!).
- * Accepts either `(worldPos, biome)` or `(worldPos, strataScale, cavernOpenness)`.
- * Returns `0..1` (0 = clear canyon/stratosphere air, 0.65..1.0 = deep inside thick billowing cloud!).
+ * Estimate occupancy for flight, audio and camera placement without GPU readback.
+ * Follow the large advected cells, averaging over fine erosion and local wave caps.
+ * Also accepts the legacy (position, strataScale, cavernOpenness) form.
  */
-export function sampleApproxCloudDensity(worldPos, biomeOrStrata = 1.0, cavernOpennessArg = 0.74) {
-  const isBiomeObj = biomeOrStrata && typeof biomeOrStrata === 'object';
-  const strataScale = isBiomeObj ? (biomeOrStrata.strataScale ?? 1.0) : (biomeOrStrata ?? 1.0);
-  const cavernOpenness = isBiomeObj ? (biomeOrStrata.cavernOpenness ?? 0.74) : (cavernOpennessArg ?? 0.74);
-  const cirrusStreaks = isBiomeObj ? (biomeOrStrata.cirrusStreaks ?? 0.32) : 0.32;
-  const densityScale = isBiomeObj ? (biomeOrStrata.densityScale ?? 1.0) : 1.0;
-  const vortexStrength = isBiomeObj ? (biomeOrStrata.vortexStrength ?? 0.6) : 0.6;
-  const canyonStrength = isBiomeObj ? (biomeOrStrata.canyonWallStrength ?? 1.0) : 1.0;
-  const castleStrength = isBiomeObj ? (biomeOrStrata.castleTowerStrength ?? 1.0) : 1.0;
+export function sampleApproxCloudDensity(worldPos, biomeOrStrata = 1, options = {}, textures = _sharedCloudTextures) {
+  const biome = typeof biomeOrStrata === 'object' ? biomeOrStrata : {
+    strataScale: biomeOrStrata, cavernOpenness: typeof options === 'number' ? options : 0.74,
+  };
+  const {
+    strataScale = 1, cavernOpenness = 0.74, cirrusStreaks = 0.32, densityScale = 1,
+    vortexStrength = 0.6, canyonWallStrength = 1, castleTowerStrength = 1,
+    ribbonShearStrength = 0, billowSharpness = 1,
+  } = biome;
+  const { weather, effectiveStorm = 0, turbulenceMultiplier = 1, densityMultiplier = 1 } = options;
+  const phase = (weather?.phase ?? 0) * CLOUD_TIME_SCALE;
+  const wind = weather?.flow?.x ?? 0;
+  const updraft = weather?.flow?.y ?? 0;
+  const { x, y, z } = worldPos;
+  // Match advectCloud before sampling either texture.
+  const shear = Math.sin(y * 0.0053 + z * 0.00082 + 0.14 * Math.sin(phase * 0.16));
+  const roll = Math.sin(x * 0.0034 + z * 0.0021 - phase * 0.43
+    + 0.82 * Math.sin(y * 0.009 - z * 0.0031 + phase * 0.58));
+  const px = x - phase * 1.8 + shear * (22 + roll * 12) * wind * turbulenceMultiplier;
+  const py = y - roll * updraft * turbulenceMultiplier * 12;
+  const pz = z - phase * 0.44 - roll * 11 * wind * turbulenceMultiplier;
+  const w = _sampleWeatherCPU(px, pz, py, vortexStrength, textures);
+  const localTopAlt = 505 + w.a * 195 + w.r * 145;
+  const stratCloudFade = 1 - _smoothstep(localTopAlt - 195, localTopAlt + 125, y);
+  if (stratCloudFade <= 0.01) return 0;
 
-  const w = _sampleWeatherCPU(worldPos.x, worldPos.z, worldPos.y, vortexStrength);
-  const localTopAlt = 515.0 + w.a * 175.0 + w.r * 135.0;
-  const stratCloudFade = 1.0 - _smoothstep(localTopAlt - 125.0, localTopAlt + 75.0, worldPos.y);
-  if (stratCloudFade <= 0.01) return 0.0;
+  const abyssZone = 1 - _smoothstep(-780, -320, y);
+  const lift = (y - py) * (0.75 + 0.52 * w.r);
+  const topoY = (w.a - 0.5) * 180 + (w.g - 0.5) * 95;
+  const yLocal = y + topoY - lift;
 
-  const cirrusMode = _smoothstep(0.65, 1.38, cirrusStreaks);
-  const abyssZone = _smoothstep(-320.0, -780.0, worldPos.y);
-
-  // 1. Mid-canyon organic shelves (exact match to TYPE E in volumetricClouds.js)
-  const shelfVert = _smoothstep(0.26, 0.86, 0.5 + 0.5 * Math.cos((worldPos.y + (w.a - 0.5) * 160.0) * 0.0125));
+  // Same altitude bands as evalMacroCloudMask. The observer's altitude
+  // does not enter here, so the probe can also look ahead along a route.
+  const profile = weather?.cloudProfile;
+  const convection = profile?.x ?? 0.25;
+  const shearStrength = profile?.y ?? 0.25;
+  const wet = profile?.z ?? 0;
+  const ice = profile?.w ?? _smoothstep(0.30, 1.50, cirrusStreaks);
+  const moisture = _smoothstep(0.28, 0.72, w.r * 0.54 + w.b * 0.46);
+  const rainDeck = (1 - _smoothstep(105, 340, Math.abs(yLocal + 180))) * wet * (0.32 + 0.68 * moisture);
+  const midHeight = y + topoY * 0.60 - lift;
+  const midDeck = _smoothstep(65, 230, midHeight) * (1 - _smoothstep(318, 512, midHeight));
+  const altocumulus = midDeck * (0.71 + 0.29 * _smoothstep(0.22, 0.74, w.b))
+    * (1 - 0.56 * convection) * (1 - 0.55 * ice);
+  const iceHeight = y - 545 + topoY * 0.46 - lift;
+  const iceZone = 1 - _smoothstep(32, 183, Math.abs(iceHeight));
+  const feather = Math.sin(pz * 0.015 + px * 0.003 + w.g * 5.5
+    + shearStrength * THREE.MathUtils.clamp(iceHeight * 0.013, -1.6, 1.6));
+  const iceSupply = _smoothstep(0.24, 0.74, w.a * 0.56 + w.g * 0.44);
+  const cirrus = Math.min(1, iceZone * iceSupply * (0.55 + 0.47 * ice + 0.19 * shearStrength)
+    * (0.84 + 0.26 * feather) + ice * _smoothstep(-40, 470, y) * 0.52);
+  const shelfVert = _smoothstep(0.26, 0.86, 0.5 + 0.5 * Math.cos((y - lift + (w.a - 0.5) * 160) * 0.0125));
   const shelfCell = _smoothstep(0.54, 0.88, w.r * 0.58 + w.b * 0.42);
-  const midCanyonBank = shelfCell * shelfVert * (1.0 - cirrusMode * 0.66) * (1.0 - abyssZone * 0.25);
+  const shelf = shelfCell * shelfVert * (1 - cirrus * 0.66) * (1 - abyssZone * 0.25);
 
-  // 2. Rolling cloud-sea decks (TYPE A)
-  const topoY = (w.a - 0.5) * 180.0 + (w.g - 0.5) * 95.0;
-  const deckPhase = (worldPos.y + topoY + 52.0) * 0.0060 * strataScale;
-  const deckLo = 0.42 + (-0.06 - 0.42) * cavernOpenness - abyssZone * 0.12;
-  const deckHi = -0.42 + (-0.84 - -0.42) * cavernOpenness;
-  const deckEnv = (1.0 - _smoothstep(deckHi, deckLo, Math.cos(deckPhase))) * (1.0 - cirrusMode * 0.76);
-  const basinWindow = _smoothstep(0.18 + (0.44 - 0.18) * cavernOpenness, 0.56 + (0.80 - 0.56) * cavernOpenness, w.b);
-  const seaMask = deckEnv * (0.20 + 0.76 * basinWindow);
+  const deckPhase = (yLocal + 52) * 0.006 * strataScale;
+  const deckLo = 0.42 - 0.48 * cavernOpenness - abyssZone * 0.12;
+  const deckHi = -0.42 - 0.42 * cavernOpenness;
+  const deck = 1 - _smoothstep(deckHi, deckLo, Math.cos(deckPhase));
+  const basin = _smoothstep(0.18 + 0.26 * cavernOpenness, 0.56 + 0.24 * cavernOpenness, w.b);
+  const lowerBank = _smoothstep(150, 375, -yLocal) * (0.72 + 0.28 * _smoothstep(0.15, 0.60, w.b));
+  const sea = deck * (0.24 + 0.80 * Math.max(basin, lowerBank * 0.93)) * (1 - cirrus * 0.67);
 
-  // 3. Convective thunderheads (TYPE B) & curved Juno canyon walls (TYPE C)
-  const baseAlt = -215.0 + (w.a - 0.5) * 140.0 - abyssZone * 280.0;
-  const towerH = 380.0 + w.r * 340.0 + w.a * 110.0;
-  const hFrac = THREE.MathUtils.clamp((worldPos.y - baseAlt) / Math.max(180.0, towerH), -0.1, 1.15);
-  const towerProfile = _smoothstep(-0.02, 0.14, hFrac) * (1.0 - _smoothstep(0.68, 1.04, hFrac));
-  const castleMask = _smoothstep(0.46 + (0.62 - 0.46) * cavernOpenness, 0.88, w.r) * towerProfile * Math.min(1.25, castleStrength * 0.9);
-  const ridgeField = w.g * 0.62 + w.r * 0.38;
-  const cliffMask = _smoothstep(0.50 + (0.64 - 0.50) * cavernOpenness, 0.86, ridgeField) * Math.min(1.25, canyonStrength * 0.85);
+  const baseAlt = -215 + (w.a - 0.5) * 140 - abyssZone * 280;
+  const towerH = 300 + w.r * 340 + w.a * 110 + 2.4 * lift + 29 * updraft + convection * (108 + 170 * w.r);
+  const h = (y - baseAlt) / Math.max(180, towerH);
+  const tower = _smoothstep(0.46 + 0.16 * cavernOpenness, 0.88, w.r + 0.10 * convection)
+    * _smoothstep(-0.02, 0.14, h) * (1 - _smoothstep(0.68, 1.04, h));
+  const anvil = _smoothstep(0.66, 0.84, h) * (1 - _smoothstep(0.90, 1.06, h))
+    * _smoothstep(0.34 + 0.16 * cavernOpenness, 0.80, w.r + w.a * 0.18);
+  const castle = Math.max(tower, anvil * (0.57 + 0.44 * convection + 0.16 * shearStrength))
+    * Math.min(1.32, castleTowerStrength * 0.92) * (1 - cirrus * 0.85);
+  const cliff = _smoothstep(0.50 + 0.14 * cavernOpenness, 0.86, w.g * 0.62 + w.r * 0.38)
+    * Math.min(1.35, canyonWallStrength * 0.9) * 0.88 * (1 - cirrus * 0.8);
+  const ribbon = _smoothstep(0.24, 0.88, Math.cos(deckPhase - 1.32 + (w.a - 0.5) * 1.6))
+    * _smoothstep(0.36, 0.82, w.g * 0.55 + w.a * 0.45)
+    * Math.min(0.92, (ribbonShearStrength * 0.58 + cirrusStreaks * 0.44) * 0.78);
+  const mask = Math.min(1, sea + rainDeck * 0.94 + altocumulus * 0.92 + cirrus * iceZone * 0.89
+    + cliff * 0.92 + castle * 0.96 + shelf * 0.84 + ribbon * 0.82) * stratCloudFade;
+  const scale = densityScale * densityMultiplier;
+  const image = textures?.shapeTex?.image;
+  if (!image?.data) return THREE.MathUtils.clamp(mask * scale, 0, 1);
+  if (mask <= 0.08) return 0;
 
-  const raw = Math.min(1.0, Math.max(midCanyonBank * 0.92, seaMask * 0.86 + castleMask * 0.72 + cliffMask * 0.58)) * stratCloudFade;
-  return THREE.MathUtils.clamp(raw * (0.65 + 0.35 * densityScale), 0.0, 1.0);
+  const warp = 48 + 25 * vortexStrength;
+  const drift = _smoothstep(40, 345, py) * (anvil * 38 + cirrus * 72) * wind;
+  const [sx, sy, sz] = CLOUD_SHAPE_FREQUENCY;
+  const shape = sampleCloudTexels(image.data, image.width,
+    (px + (w.g - 0.5) * warp - drift) * sx,
+    (py + (w.a - 0.5) * warp * 0.38) * sy,
+    (pz + (w.b - 0.5) * warp) * sz);
+  let cell = THREE.MathUtils.lerp(shape.r, shape.g, THREE.MathUtils.clamp(0.32 - 0.12 * billowSharpness, 0.12, 0.30));
+  cell = THREE.MathUtils.lerp(cell, 0.48 + shape.a * 0.26, rainDeck * 0.66);
+  cell = THREE.MathUtils.lerp(cell, _smoothstep(0.26, 0.78, shape.r), altocumulus * 0.55);
+  const body = THREE.MathUtils.lerp(cell, shape.b, 0.64 * cirrus + 0.18 * anvil);
+  const fill = Math.min(0.96, mask * (0.86 - 0.20 * cavernOpenness + effectiveStorm * 0.10 - cirrus * 0.10));
+  const d = (body + fill - 1) / Math.max(0.24, fill);
+  const edge = 1 - _smoothstep(0.13, 0.57, d);
+  const erosion = 0.16 * (0.28 + 0.72 * edge);
+  const core = (d - erosion) * _smoothstep(0, 0.14, d - erosion);
+  return THREE.MathUtils.clamp(core * (1 + 0.42 * edge) * 1.42 * scale, 0, 1);
 }
 
 export class HDRPipeline {
@@ -581,10 +613,8 @@ export class HDRPipeline {
     this.quality = 'high';
     this.preset = QUALITY_PRESETS.high;
 
-    if (cloudTextures?.weatherData) {
-      _sharedWeatherData = cloudTextures.weatherData;
-      _sharedWeatherSize = cloudTextures.weatherSize || 256;
-    }
+    this.cloudTextures = cloudTextures;
+    if (cloudTextures?.weatherData) _sharedCloudTextures = cloudTextures;
 
     // Silent 60 FPS Dynamic Resolution Scaler state
     this.autoScaleEnabled = true;
@@ -619,7 +649,6 @@ export class HDRPipeline {
     this._prevLightningFlash = 0;
     this._prevSkyLuma = 0;
     this._prevEclipseAmount = 0;
-    this._vaporColor = new THREE.Color();
 
     // Shared fullscreen quad scene
     this.fsCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -687,12 +716,12 @@ export class HDRPipeline {
       uniforms: {
         uShadowAtlas: { value: this.shadowAtlas.texture },
         uShapeTex: { value: cloudTextures.shapeTex },
+        uBillowTex: { value: cloudTextures.billowTex },
         uDetailTex: { value: cloudTextures.detailTex },
         uCurlTex: { value: cloudTextures.curlTex },
         uWeatherTex: { value: cloudTextures.weatherTex },
         uSceneDepth: { value: this.depthTex },
 
-        uSamplePhase: { value: 0 },
         uTime: { value: 0 },
         uMaxSteps: { value: this.preset.maxSteps },
         uLightSteps: { value: this.preset.lightSteps },
@@ -732,6 +761,7 @@ export class HDRPipeline {
         uFogBankDensity: { value: 0.9 },
         uFlowTime: { value: 0.0 },
         uFlow: { value: new THREE.Vector4(1, 1, 0, 0) },
+        uCloudProfile: { value: new THREE.Vector4(0.25, 0.25, 0, 0) },
         uRainVeil: { value: 0 },
         uStormIntensity: { value: 0.45 },
         uMoonVisibility: { value: 1.0 },
@@ -760,6 +790,9 @@ export class HDRPipeline {
         uEclipseAmount: { value: 0.0 },
         uEclipseDir: { value: new THREE.Vector3(0.36, 0.34, -0.87).normalize() },
 
+        uBoltLightTex: { value: null },
+        uLightningCount: { value: 0 },
+        uBoltChannels: { value: new Int32Array(4) },
         uLightningPos: {
           value: [
             new THREE.Vector4(0, 0, 0, 0),
@@ -783,17 +816,18 @@ export class HDRPipeline {
       },
     });
 
-    // Share the current weather and solar uniforms. The shadow pass never
-    // samples the texture it writes.
-    const shadowUniforms = { ...this.cloudMaterial.uniforms };
-    delete shadowUniforms.uShadowAtlas;
+    // Shadow and lightning shaders share the live cloud field. Neither
+    // needs a sampler for a render target being written in these passes.
+    this.cloudFieldUniforms = { ...this.cloudMaterial.uniforms };
+    delete this.cloudFieldUniforms.uShadowAtlas;
+    delete this.cloudFieldUniforms.uSceneDepth;
     this.shadowMaterial = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       vertexShader: FULLSCREEN_VERT,
       fragmentShader: CLOUD_SHADOW_FRAG,
       depthWrite: false,
       depthTest: false,
-      uniforms: shadowUniforms,
+      uniforms: this.cloudFieldUniforms,
     });
 
     // Temporal Accumulation (TAA) Resolve Material
@@ -832,14 +866,6 @@ export class HDRPipeline {
         uCloudTexelSize: { value: new THREE.Vector2(1, 1) },
         uNear: { value: 0.5 },
         uFar: { value: 2600 },
-        uTime: { value: 0 },
-        uFxMult: { value: 1.0 },
-        uFogBankDensity: { value: 0.9 },
-        uCamCloudDensity: { value: 0.0 },
-        uFlightBoost: { value: 0.0 },
-        uVaporColor: { value: new THREE.Color(0xcab69b) },
-        uCloudLit: { value: new THREE.Color(0xfbedd4) },
-        uAccentColor: { value: new THREE.Color(0xffd28c) },
       },
     });
 
@@ -918,18 +944,14 @@ export class HDRPipeline {
     this.historyValid = false;
   }
 
-  /**
-   * Instance helper matching GPU `sampleCloudDensity` mid-canyon cloud banks & decks (`0..1`).
-   */
-  sampleApproxCloudDensity(worldPos, biomeOrStrata, cavernOpenness) {
-    return sampleApproxCloudDensity(worldPos, biomeOrStrata, cavernOpenness);
+  sampleApproxCloudDensity(worldPos, biomeOrStrata, options) {
+    return sampleApproxCloudDensity(worldPos, biomeOrStrata, options, this.cloudTextures);
   }
 
   /**
-   * Finds a guaranteed thick billowing cloud core ahead/near `fromPos` via the V7 Macro Weather Atlas
-   * for Autopilot cloud-entry swoops or `window.__JOVIAN__.flyIntoCloud()`.
+   * Rank nearby cloud cores for an autopilot entry.
    */
-  findNearestCloudCore(fromPos, forwardDir, biome) {
+  findNearestCloudCore(fromPos, forwardDir, biome, options) {
     const fwd = forwardDir ? forwardDir.clone().normalize() : new THREE.Vector3(0, 0, -1);
     const right = new THREE.Vector3(-fwd.z, 0, fwd.x);
     if (right.lengthSq() < 1e-4) right.set(1, 0, 0);
@@ -947,7 +969,7 @@ export class HDRPipeline {
         for (let dy = -90; dy <= 90; dy += 90) {
           cand.copy(fromPos).addScaledVector(fwd, r).addScaledVector(right, lateral);
           cand.y = targetY + dy;
-          const density = sampleApproxCloudDensity(cand, biome);
+          const density = this.sampleApproxCloudDensity(cand, biome, options);
           const dist = cand.distanceTo(fromPos);
           const align = Math.max(0, (cand.x - fromPos.x) * fwd.x + (cand.z - fromPos.z) * fwd.z) / Math.max(1, dist);
           const score = density * 2.6 + align * 0.55 - dist * 0.0007;
@@ -1103,13 +1125,7 @@ export class HDRPipeline {
   render(scene, camera, state) {
     const r = this.renderer;
 
-    // 1. Render Main 3D Scene (creatures, lightning, sprites, diamond rain, virga, vapor cards)
-    r.setRenderTarget(this.sceneTarget);
-    r.setClearColor(0x000000, 0);
-    r.clear(true, true, false);
-    r.render(scene, camera);
-
-    // 2. Sync Cloud Raymarcher Uniforms & Render Volumetric Clouds (MRT)
+    // Lightning reads the same weather and world origin as this frame's clouds.
     const cu = this.cloudMaterial.uniforms;
     const b = state.biome;
     const turbMult = state.turbulenceMultiplier ?? 1.0;
@@ -1117,13 +1133,10 @@ export class HDRPipeline {
     const auroraPulse = state.auroraPulse ?? 0.0;
 
     cu.uTime.value = state.time;
-    cu.uSamplePhase.value = (cu.uSamplePhase.value + 0.61803398875) % 1;
     cu.uCameraPos.value.copy(camera.position);
     cu.uWorldOffset.value.copy(state.worldOffset);
     cu.uAltitudeY.value = state.altitudeY ?? (camera.position.y + state.worldOffset.y);
     cu.uInvProjection.value.copy(camera.projectionMatrixInverse);
-    this._invView.copy(camera.matrixWorld);
-    cu.uInvView.value.copy(this._invView);
     cu.uNear.value = camera.near;
     cu.uFar.value = camera.far;
 
@@ -1154,6 +1167,7 @@ export class HDRPipeline {
     cu.uFogBankDensity.value = b.fogBankDensity ?? 0.9;
     cu.uFlowTime.value = state.weather?.phase ?? state.time * state.windMultiplier;
     if (state.weather) cu.uFlow.value.copy(state.weather.flow);
+    if (state.weather?.cloudProfile) cu.uCloudProfile.value.copy(state.weather.cloudProfile);
     cu.uRainVeil.value = (state.weather?.density ?? b.rainDensity) * fxMult;
     cu.uStormIntensity.value = state.effectiveStorm;
     cu.uMoonVisibility.value = b.moonVisibility;
@@ -1197,19 +1211,19 @@ export class HDRPipeline {
     }
 
     // Active lightning bolts (camera-relative)
-    for (let i = 0; i < 4; i++) {
+    cu.uBoltLightTex.value = state.boltLightVolume;
+    cu.uLightningCount.value = Math.min(4, state.activeBolts.length);
+    for (let i = 0; i < cu.uLightningCount.value; i++) {
       const bolt = state.activeBolts[i];
-      if (bolt) {
-        cu.uLightningPos.value[i].set(
-          bolt.pos.x - camera.position.x,
-          bolt.pos.y - camera.position.y,
-          bolt.pos.z - camera.position.z,
-          bolt.intensity
-        );
-        cu.uLightningCol.value[i].copy(bolt.color);
-      } else {
-        cu.uLightningPos.value[i].set(0, 0, 0, 0);
-      }
+      // Sorted by intensity, independently of the bolt pool's texture slots.
+      cu.uBoltChannels.value[i] = bolt.lightChannel ?? -1;
+      cu.uLightningPos.value[i].set(
+        bolt.pos.x - camera.position.x,
+        bolt.pos.y - camera.position.y,
+        bolt.pos.z - camera.position.z,
+        bolt.intensity
+      );
+      cu.uLightningCol.value[i].copy(bolt.color);
     }
 
     // Active Sonar Wave (camera-relative)
@@ -1217,6 +1231,15 @@ export class HDRPipeline {
     cu.uSonarRadius.value = state.sonar.radius;
     cu.uSonarStrength.value = state.sonar.strength;
 
+    // 1. Draw the scene, retaining opaque depth for the cloud march.
+    r.setRenderTarget(this.sceneTarget);
+    r.setClearColor(0x000000, 0);
+    r.clear(true, true, false);
+    r.render(scene, camera);
+
+    // 2. The scene render has updated the camera's world matrix.
+    this._invView.copy(camera.matrixWorld);
+    cu.uInvView.value.copy(this._invView);
     this.fsMesh.material = this.shadowMaterial;
     r.setRenderTarget(this.shadowAtlas);
     r.render(this.fsScene, this.fsCamera);
@@ -1269,23 +1292,12 @@ export class HDRPipeline {
     this.historyIndex = writeHistIdx;
     this.historyValid = true;
 
-    // 3. Bilateral Depth-Aware Composite (Scene + TAA-Resolved Clouds + Airplane Cloud-Entry Vapor Rush)
-    const camCloudDensity =
-      state.cameraCloudDensity ?? this.sampleApproxCloudDensity(this._currAbsPos, b);
+    // 3. Bilateral upsampling and depth-aware scene composite
     const compU = this.compositeMaterial.uniforms;
     compU.uCloudTex.value = writeTarget.texture;
     compU.uCloudMetaTex.value = this.cloudTarget.textures[1];
     compU.uNear.value = camera.near;
     compU.uFar.value = camera.far;
-    compU.uTime.value = state.time;
-    compU.uFxMult.value = fxMult;
-    compU.uFogBankDensity.value = b.fogBankDensity ?? 0.9;
-    compU.uCamCloudDensity.value = camCloudDensity;
-    compU.uFlightBoost.value = state.boostAmount || 0;
-    this._vaporColor.copy(b.fogColor).lerp(b.cloudLit, 0.42);
-    compU.uVaporColor.value.copy(this._vaporColor);
-    compU.uCloudLit.value.copy(b.cloudLit);
-    if (b.accentColor) compU.uAccentColor.value.copy(b.accentColor);
 
     this.fsMesh.material = this.compositeMaterial;
     r.setRenderTarget(this.hdrTarget);

@@ -39,7 +39,7 @@ import {
  *  - Obsidian Storm Medusas (Classic & Twin-Lobed Fulminators) as widely-spaced solitary storm monarchs
  *  - Abyssal Pressure Colonies (230m–295m colonial ribbon leviathans) drifting solo through canyons
  *  - Solar Crown-Anemones (hollow undulating torus halo-cities with inward cilia & radiant arches + tiny satellite polyps)
- *  - Aetheric Radiolarians (hollow geodesic crystal lattice cages + counter-rotating gyro-rings & prismatic nuclei) as elders & loose trios
+ *  - Aetheric Radiolarians (branching mineral shells around living pressure cells) as elders & loose trios
  */
 
 const WRAP_SIZE = 1560;
@@ -842,7 +842,7 @@ function createCreatureMistGeometry(yTop, yBottom, rTop, rBottom) {
 }
 
 // ============================================================================
-// 5. NEW V3 ALIEN ARCHETYPE: AETHERIC RADIOLARIAN (Hollow Crystal Geodesic Cage + Gyro-Core)
+// 5. AETHERIC RADIOLARIAN
 // ============================================================================
 
 function createRadiolarianShellGeometry() {
@@ -896,7 +896,13 @@ function createRadiolarianShellGeometry() {
     addEdge(ab, bc); addEdge(bc, ca); addEdge(ca, ab);
   }
 
-  // A. Sculpt organic curved hourglass crystal struts along all 120 geodesic edges!
+  // Displace the junctions once rather than jittering each branch separately.
+  // This keeps the branching veins connected at every level of the shell.
+  for (const [i, p] of verts.entries()) {
+    p.x += 0.135 * Math.sin(i * 4.1 + p.z);
+    p.y += 0.125 * Math.cos(i * 1.6 + p.x);
+    p.normalize().multiplyScalar(0.96 + 0.11 * Math.sin(i * 2.62));
+  }
   for (let e = 0; e < edges.length; e++) {
     const p0 = verts[edges[e][0]];
     const p1 = verts[edges[e][1]];
@@ -905,114 +911,53 @@ function createRadiolarianShellGeometry() {
     const segs = 4;
     for (let s = 0; s <= segs; s++) {
       const t = s / segs;
-      const p = p0.clone().lerp(p1, t).normalize().multiplyScalar(0.96);
+      const p = p0.clone().lerp(p1, t);
+      p.multiplyScalar(1 + Math.sin(t * Math.PI) * (0.046 + 0.067 * Math.cos(e * 1.2)));
       pts.push(p);
       // Organic bone-crystal flare at nodes, slender sculpted waist at mid-strut
-      const flare = 0.022 + 0.026 * Math.pow(Math.abs(t - 0.5) * 2.0, 1.8);
+      const flare = 0.024 + 0.01 * Math.cos(e) + 0.034 * Math.pow(Math.abs(t - 0.5) * 2.0, 1.8);
       rads.push(flare);
     }
     b.addTube(pts, rads, 4, (t) => [0.0, Math.pow(Math.abs(t - 0.5) * 2.0, 2.0) * 0.78, 0.0]);
   }
 
-  // B. 12 Long Tapering Radial Crystalline Spines jutting out from the 12 primary icosahedron vertices!
+  // Uneven crystalline vanes bend away from the shell. A few continue
+  // back to adjacent junctions as arches, never free-floating hoops.
   for (let k = 0; k < 12; k++) {
-    const dir = rawVerts[k];
-    const pts = [];
-    const rads = [];
-    const segs = 6;
-    for (let s = 0; s <= segs; s++) {
-      const t = s / segs;
-      pts.push(dir.clone().multiplyScalar(0.92 + t * 0.68));
-      rads.push(Math.max(0.004, 0.055 * Math.pow(1.0 - t * 0.92, 1.35)));
+    const root = verts[k];
+    const tangent = new THREE.Vector3(-root.z, 0, root.x).normalize();
+    const reach = 0.27 + 0.19 * Math.sin(2.6 * k);
+    const pts = [], rads = [];
+    for (let j = 0; j <= 8; j++) {
+      const t = j / 8;
+      pts.push(root.clone().multiplyScalar(1 + t * reach).addScaledVector(tangent, 0.24 * t * t));
+      rads.push(0.004 + 0.078 * (1 - t) ** 2);
     }
-    b.addTube(pts, rads, 5, (t) => [0.0, 0.35 + 0.65 * t, 0.0]);
+    b.addTube(pts, rads, 5, t => [0, 0.21 + 0.79 * t, 0]);
   }
-
-  // Three intersecting crystal orbits around the shell. Each path
-  // dips through the lattice twice, carrying light around its perimeter.
-  for (let k = 0; k < 3; k++) {
-    const pts = [];
-    const rads = [];
-    const axis = new THREE.Vector3(Math.cos(k * TWO_PI / 3), 0, Math.sin(k * TWO_PI / 3));
-    for (let i = 0; i <= 64; i++) {
-      const phi = TWO_PI * i / 64;
-      const r = 1.17 + 0.25 * Math.cos(phi * 2 + k);
-      const point = new THREE.Vector3(r * Math.cos(phi), 0.09 * Math.cos(5 * phi), r * Math.sin(phi));
-      pts.push(point.applyAxisAngle(axis, 0.98));
-      rads.push(0.011 + 0.021 * Math.pow(0.5 + 0.5 * Math.cos(7 * phi), 8));
+  for (const [from, to] of [[1, 5], [6, 10], [9, 4]]) {
+    const pts = [], rads = [];
+    for (let i = 0; i <= 28; i++) {
+      const t = i / 28;
+      const arch = Math.sin(Math.PI * t);
+      const p = verts[from].clone().lerp(verts[to], t);
+      p.multiplyScalar(1 + arch * (0.55 + 0.08 * Math.sin(t * 9)));
+      pts.push(p);
+      rads.push(0.015 + 0.035 * (1 - arch) ** 2);
     }
-    b.addTube(pts, rads, 4, t => [2.0, 0.7, t]);
+    b.addTube(pts, rads, 5, t => [2, 0.7, t]);
   }
-
-  return b.build(2.2);
+  return b.build(1.3);
 }
 
 function createRadiolarianCoreGeometry() {
-  const b = new MeshBuilder('aAlienData', 3);
-
-  // A. Two tilted orthogonal sculpted crystalline gyro-rings orbiting inside the hollow cage!
-  const ringConfigs = [
-    { majorR: 0.58, minorR: 0.032, tiltX: 0.62, tiltZ: 0.35, ridges: 16 },
-    { majorR: 0.42, minorR: 0.026, tiltX: -0.95, tiltZ: 0.78, ridges: 12 },
-  ];
-  const mRot = new THREE.Matrix4();
-  const euler = new THREE.Euler();
-  const vTmp = new THREE.Vector3();
-
-  for (let rIdx = 0; rIdx < ringConfigs.length; rIdx++) {
-    const cfg = ringConfigs[rIdx];
-    euler.set(cfg.tiltX, 0, cfg.tiltZ);
-    mRot.makeRotationFromEuler(euler);
-
-    const segU = 40;
-    const segV = 8;
-    const baseV = b.vertexCount;
-    for (let i = 0; i <= segU; i++) {
-      const u = i / segU;
-      const phi = u * TWO_PI;
-      const scallop = 1.0 + 0.22 * Math.cos(phi * cfg.ridges);
-      const cx = Math.cos(phi) * cfg.majorR;
-      const cz = Math.sin(phi) * cfg.majorR;
-
-      for (let j = 0; j <= segV; j++) {
-        const v = j / segV;
-        const th = v * TWO_PI;
-        const rr = cfg.minorR * scallop;
-        const x = (cfg.majorR + rr * Math.cos(th)) * Math.cos(phi);
-        const y = rr * Math.sin(th) * 1.35;
-        const z = (cfg.majorR + rr * Math.cos(th)) * Math.sin(phi);
-        vTmp.set(x, y, z).applyMatrix4(mRot);
-        b.addVertex(vTmp.x, vTmp.y, vTmp.z, u, v, 1.0, 0.55 + 0.35 * Math.abs(Math.cos(phi * cfg.ridges * 0.5)), 0.0);
-      }
-    }
-    const stride = segV + 1;
-    for (let i = 0; i < segU; i++) {
-      for (let j = 0; j < segV; j++) {
-        const a = baseV + i * stride + j;
-        b.addQuad(a, a + 1, a + stride, a + stride + 1);
-      }
-    }
+  const core = gasCells('aAlienData', 3, 3, 5, 0.34, 1.12, 28);
+  const data = core.attributes.aAlienData;
+  for (let i = 0; i < data.count; i++) {
+    const axial = data.getX(i);
+    data.setXYZ(i, 1, 0.26 + 0.74 * data.getZ(i), axial);
   }
-
-  // B. Central Stellated Prismatic Crystal Nucleus (glowW = 1.0!)
-  const nucR = 0.24;
-  const top = b.addVertex(0, nucR * 1.45, 0, 0.5, 0, 1.0, 1.0, 0.0);
-  const bot = b.addVertex(0, -nucR * 1.45, 0, 0.5, 1, 1.0, 1.0, 0.0);
-  const eqBase = b.vertexCount;
-  const sides = 8;
-  for (let k = 0; k < sides; k++) {
-    const ang = (k / sides) * TWO_PI;
-    const rad = k % 2 === 0 ? nucR * 1.15 : nucR * 0.68;
-    b.addVertex(Math.cos(ang) * rad, 0, Math.sin(ang) * rad, k / sides, 0.5, 1.0, 1.0, 0.0);
-  }
-  for (let k = 0; k < sides; k++) {
-    const c0 = eqBase + k;
-    const c1 = eqBase + ((k + 1) % sides);
-    b.addTri(top, c1, c0);
-    b.addTri(bot, c0, c1);
-  }
-
-  return b.build(1.5);
+  return core;
 }
 
 // ============================================================================
@@ -1215,7 +1160,6 @@ export class JovianEcosystem {
     this._tmpNext = new THREE.Vector3();
     this._tmpLook = new THREE.Vector3();
     this._nearestPos = new THREE.Vector3();
-    this._showcasePos = new THREE.Vector3();
     this._fallbackWeights = new Float32Array(11);
     this._lastSonarSignalTime = -10;
     this._lastSonarActive = false;
@@ -2402,7 +2346,7 @@ export class JovianEcosystem {
       if (presence > 0.25) recordVisible(sw.worldPos, rx, ry, rz, 600);
     }
 
-    // 6. Update Aetheric Radiolarians (Counter-Rotating Crystal Gyro-Rings & Hollow Geodesic Cages!)
+    // 6. Update Aetheric Radiolarians
     for (let i = 0; i < this.radiolarians.length; i++) {
       const r = this.radiolarians[i];
       r.basePos.addScaledVector(r.drift, safeDt);
@@ -2440,16 +2384,16 @@ export class JovianEcosystem {
       }
 
       r.group.position.copy(r.worldPos);
-      // Serene, hypnotic glacial crystal-ring counter-rotation
+      // The suspended cells lag behind the outer shell as it rolls.
       r.shellMesh.rotation.set(
         Math.sin(t * 0.045 + r.phase) * 0.16,
         t * r.rotSpeed + r.phase,
         Math.cos(t * 0.038 + r.phase) * 0.16
       );
       r.coreMesh.rotation.set(
-        t * -r.rotSpeed * 1.45 + r.phase,
-        t * -r.rotSpeed * 1.85,
-        t * r.rotSpeed * 1.15
+        0.31 * Math.sin(t * 0.16 + r.phase),
+        t * r.rotSpeed + r.phase - 0.44 * Math.cos(t * 0.11 + r.phase),
+        0.21 * Math.cos(t * 0.18 + r.phase)
       );
       r.group.scale.setScalar(r.baseScale * (0.35 + 0.65 * smoothstep(0.0, 0.72, totalFade)));
 
@@ -2651,67 +2595,5 @@ export class JovianEcosystem {
     }
 
     return best.worldPos.clone();
-  }
-
-  // --------------------------------------------------------------------------
-  // GET SHOWCASE TARGET — Biome-aware! Frames active endemic mega-fauna for Autopilot Cruise
-  // --------------------------------------------------------------------------
-  getShowcaseTarget(cameraPos) {
-    const refX = cameraPos ? cameraPos.x : 0;
-    const refY = cameraPos ? cameraPos.y : 0;
-    const refZ = cameraPos ? cameraPos.z : 0;
-
-    let bestTarget = null;
-    let bestScore = -Infinity;
-    const cyclePhase = this.sharedUniforms.uTime.value * 0.045;
-
-    const scoreCandidate = (pos, idealDist, bias) => {
-      const dx = pos.x - refX;
-      const dy = pos.y - refY;
-      const dz = pos.z - refZ;
-      const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-      const score = 1.0 - Math.abs(dist - idealDist) / 560 + bias;
-      if (score > bestScore) {
-        bestScore = score;
-        bestTarget = pos;
-      }
-    };
-
-    // Score only currently visible endemic mega-creatures in the active biome!
-    for (let i = 0; i < this.floaters.length; i++) {
-      const f = this.floaters[i];
-      if (!f.group.visible || f.presence < 0.4 || f.baseScale < 36) continue;
-      scoreCandidate(f.worldPos, 300, 0.20 * Math.sin(cyclePhase + i * 1.9));
-    }
-    for (let i = 0; i < this.medusas.length; i++) {
-      const m = this.medusas[i];
-      if (!m.group.visible || m.presence < 0.4) continue;
-      scoreCandidate(m.worldPos, 320, 0.25 * Math.cos(cyclePhase * 0.9 + i * 1.7));
-    }
-    for (let i = 0; i < this.radiolarians.length; i++) {
-      const r = this.radiolarians[i];
-      if (!r.group.visible || r.presence < 0.4) continue;
-      scoreCandidate(r.worldPos, 290, 0.24 * Math.sin(cyclePhase * 1.1 + i * 2.1));
-    }
-    for (let i = 0; i < this.cycloneKites.length; i++) {
-      const k = this.cycloneKites[i];
-      if (!k.mesh.visible || k.presence < 0.4 || k.arcLag > 0.1) continue;
-      scoreCandidate(k.worldPos, 310, 0.26 * Math.cos(cyclePhase + i * 2.3));
-    }
-    for (let i = 0; i < this.crownAnemones.length; i++) {
-      const ca = this.crownAnemones[i];
-      if (!ca.mesh.visible || ca.presence < 0.4 || ca.isSatellite) continue;
-      scoreCandidate(ca.worldPos, 310, 0.24 * Math.sin(cyclePhase * 0.85 + i * 1.5));
-    }
-    for (let i = 0; i < this.siphonophores.length; i++) {
-      const sw = this.siphonophores[i];
-      if (!sw.mesh.visible || sw.presence < 0.4) continue;
-      scoreCandidate(sw.worldPos, 330, 0.18 * Math.cos(cyclePhase * 0.7 + i * 2.0));
-    }
-
-    if (bestTarget) {
-      return this._showcasePos.copy(bestTarget).clone();
-    }
-    return new THREE.Vector3(refX, refY, refZ - 260);
   }
 }

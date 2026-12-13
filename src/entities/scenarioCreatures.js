@@ -49,16 +49,25 @@ vScWorldNormal = normalize(mat3(modelMatrix) * objectNormal);
 vScLocalPos = position;
 `;
 
-// Rotate the crown around its aperture and the other two around their vertical
-// axes. A travelling pressure wave expands the membranes as a sonar pulse passes.
+// Contraction travels through the whole colony, including the internal fibres.
+// Keep the same displacement at shared positions and tilt normals with the bend.
 const COLONY_MOTION = /* glsl */ `
-  float scSpin = uScPhase + uScTime * SC_RATE;
+  float scCycle = uScTime * (0.61 + 0.12 * sin(uScPhase * 3.1)) + uScPhase;
+  float scSpin = uScPhase + uScTime * SC_RATE + 0.12 * sin(scCycle * 0.7);
   mat2 scTurn = mat2(cos(scSpin), sin(scSpin), -sin(scSpin), cos(scSpin));
+  float scWave = 7.6 * position.y - 1.8 * scCycle;
+  float scDrive = 0.041 + 0.032 * uScSonarExcite + 0.014 * uScStorm;
+  float scWidth = 1.0 + scDrive * sin(scWave);
+  float scHeight = 1.0 - 0.055 * sin(scCycle);
+  vec2 scBend = vec2(sin(scCycle), cos(0.73 * scCycle)) * (0.21 + 0.19 * uScStorm);
+  objectNormal.xz /= scWidth;
+  objectNormal.y = (objectNormal.y - dot(objectNormal.xz,
+    7.6 * scDrive * cos(scWave) * position.xz + 2.0 * position.y * scBend)) / scHeight;
   objectNormal.SC_AXIS = scTurn * objectNormal.SC_AXIS;
 `;
 const COLONY_PULSE = /* glsl */ `
-  float scPressure = sin(9.0 * position.y + uScTime * 1.35 + uScPhase);
-  transformed *= 1.0 + (0.025 + 0.04 * uScSonarExcite) * scPressure;
+  transformed.xz = position.xz * scWidth + scBend * position.y * position.y;
+  transformed.y *= scHeight;
   transformed.SC_AXIS = scTurn * transformed.SC_AXIS;
 `;
 
@@ -142,31 +151,38 @@ function buildScFragPost(archetype) {
       spire: 'vec3(1.9, 0.042, 0.54)',
     }[archetype];
     archetypeFx = /* glsl */ `
-    // Luminous conductive seams, turbulent thin films and strings of photophores.
-    // Sample in undeformed coordinates so the light stays attached to the surface.
+    // Pigment stays fixed to the tissue. Only a narrow pulse of light travels
+    // through it, following the contraction from one end of the colony to the other.
     vec3 tissue = vScLocalPos;
-    float cells = scNoise3D(tissue * 18.0 + uScPhase);
-    float fine = scNoise3D(tissue * 84.0);
-    float grain = scNoise3D(tissue * 218.0);
-    float wave = sin(tissue.y * 23.0 + cells * 4.0 - 1.6 * uScTime + uScPhase);
+    float pigment = scNoise3D(tissue * vec3(5.6, 3.4, 5.6) + uScPhase);
+    float cells = scNoise3D(tissue * 18.0 + pigment * 1.7);
+    float fine = scNoise3D(tissue * 84.0 + cells);
+    float cycle = uScTime * (0.61 + 0.12 * sin(uScPhase * 3.1)) + uScPhase;
+    float wave = sin(tissue.y * 7.6 - 1.8 * cycle + 1.7 * cells);
     float path = abs(cells + 0.11 * fine - 0.56);
     float network = 1.0 - smoothstep(0.001, 0.026, path);
-    float pore = smoothstep(0.64, 0.80, fine) * smoothstep(0.48, 0.8, grain);
-    float pulse = 0.64 + 0.36 * wave;
-    float response = max(scSonarWave, uScSonarExcite);
-    vec3 lumens = mix(${emission}, vec3(0.22, 1.8, 2.35), clamp(response, 0.0, 1.0));
-    float core = ${archetype === 'lattice' ? '1.0 - smoothstep(0.08, 0.24, length(tissue))'
+    float pore = smoothstep(0.69, 0.85, fine) * smoothstep(0.42, 0.74, pigment);
+    float pulse = 0.14 + 0.86 * smoothstep(0.32, 1.0, wave);
+    float response = min(1.0, max(scSonarWave, uScSonarExcite));
+    vec3 lumens = mix(${emission}, vec3(0.22, 1.8, 2.35), response);
+    float core = ${archetype === 'lattice' ? '1.0 - smoothstep(0.08, 0.23, length(tissue - vec3(-0.035, 0.034, 0.018)))'
       : archetype === 'spire' ? '1.0 - smoothstep(0.015, 0.10, length(tissue.xz))' : '0.0'};
     vec3 film = scThinFilm(0.68 * cells + 0.14 * fine + scNdotV * 0.68 + 0.4);
     float striation = sin(165.0 * tissue.y + 41.0 * tissue.z + 9.0 * cells + 2.0 * fine);
-    scCol *= 0.4 + cells * 0.64 + grain * 0.36 + striation * 0.13;
-    scCol += film * (0.025 + 0.25 * scFresnel) * (0.3 + fine + grain * 0.55);
-    scCol += lumens * (network * 0.16 + pore * 5.2 + 0.078 * scFresnel + core * 2.5)
-      * pulse * uScBiolumMult * (1.0 + response * 2.2);
+    scCol *= mix(vec3(0.46, 0.52, 0.65), vec3(1.38, 1.07, 0.74), pigment)
+      * (0.48 + cells * 0.64 + fine * 0.29 + striation * 0.11);
+    scCol += film * scFresnel * (0.04 + 0.15 * fine);
+    scCol += uScSkyHorizon * (0.014 + 0.038 * fine) * (1.0 + 0.4 * striation) * pigment;
+    float shade = 1.0 - 0.65 * smoothstep(0.0, 2.4, dot(scN, scL) * uScSunColor.r);
+    float activity = mix(0.12 + pulse * shade, 0.7 + pulse, response);
+    float capillaries = network * (0.11 + 0.32 * core) + pore * 1.65;
+    float organ = core * (0.18 + 0.68 * cells * cells) * (0.36 + 0.64 * scNdotV);
+    scCol += lumens * (capillaries * activity + organ * (0.5 + pulse))
+      * uScBiolumMult * (1.0 + response * 0.85);
     // Sunlight transmitted through the thin ridges on the far side of a fold.
     float edgeLight = scSafePow(1.0 - abs(dot(scN, scV)), 1.55) * smoothstep(-0.1, 0.8, dot(-scV, scL));
-    scCol += uScSunColor * vec3(1.4, 0.59, 0.24) * edgeLight * (0.05 + 0.5 * cells) * scStormDim;
-    scCol += uScSunColor * scStormDim * scFresnel * (0.08 + 0.68 * cells)
+    scCol += uScSunColor * vec3(1.2, 0.54, 0.22) * edgeLight * (0.05 + 0.32 * cells) * scStormDim;
+    scCol += uScSunColor * scStormDim * scFresnel * (0.04 + 0.27 * cells)
       * smoothstep(-0.6, 0.75, dot(scN, scL));
     `;
   } else {
@@ -705,7 +721,7 @@ function patchArchetypeMaterial(baseMat, archetype, sharedUniforms, instanceUnif
 
   const fragPost = buildScFragPost(archetype);
   const axis = archetype === 'crown' ? 'xy' : 'xz';
-  const spin = archetype === 'spire' ? '0.32' : '0.095';
+  const spin = archetype === 'spire' ? '0.13' : '0.044';
   const normAnim = archetype === 'probe' ? '' : COLONY_MOTION.replaceAll('SC_AXIS', axis).replace('SC_RATE', spin);
   const vertAnim = archetype === 'probe' ? '' : COLONY_PULSE.replaceAll('SC_AXIS', axis);
 
@@ -815,7 +831,7 @@ export class ScenarioMenagerieSystem {
     // share a silhouette, even before the probe finishes loading.
     const specimen = (geometry, color) => {
       const material = new THREE.MeshStandardMaterial({
-        color, side: THREE.DoubleSide, roughness: 0.37, metalness: 0.22,
+        color, side: THREE.DoubleSide, roughness: 0.54, metalness: 0.025,
       });
       const holder = new THREE.Mesh(geometry, material);
       this._templates.push(holder);
@@ -1195,80 +1211,65 @@ export class ScenarioMenagerieSystem {
    * Stages all 3 alien 3D species (Helix Crown, Ion Lattice, Flux Spires)
    * gracefully along the vista sightline for the curated "Alien Menagerie Overlook" vista.
    */
-  stageAlienVista(cameraPos, forwardDir) {
+  stageAlienVista(cameraPos, forwardDir, aspect = 16 / 9) {
     if (!cameraPos) return;
     const fwd = new THREE.Vector3(forwardDir?.x ?? 0, forwardDir?.y ?? 0, forwardDir?.z ?? -1);
     if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
     fwd.normalize();
-    this._applyAlienStage(cameraPos, fwd);
-  }
-
-  _applyAlienStage(cameraPos, fwd) {
     const right = new THREE.Vector3().crossVectors(fwd, this._worldUp);
     if (right.lengthSq() < 1e-6) right.set(1, 0, 0);
     else right.normalize();
-    const up = new THREE.Vector3().crossVectors(right, fwd).normalize();
-    const tNow = this.sharedUniforms.uScTime.value || 0;
+    const up = new THREE.Vector3().crossVectors(right, fwd);
+    const time = this.sharedUniforms.uScTime.value;
 
-    // 1. Hero Colossal Helix Crown (~168m ahead-right, sweeping gracefully across the sunlit sky)
-    if (this.crowns.length > 0) {
-      const w = this.crowns[0];
-      const ang = w.startAngle + tNow * w.orbitSpeed;
-      const offX = Math.cos(ang) * w.orbitRx + Math.sin(ang * 0.5) * 22.0;
-      const offY = Math.sin(ang * 1.45) * w.orbitRy;
-      const offZ = Math.sin(ang) * w.orbitRz;
-      w.anchor.set(
-        cameraPos.x + fwd.x * 168 + right.x * 36 + up.x * 22 - offX,
-        cameraPos.y + fwd.y * 168 + right.y * 36 + up.y * 22 - offY,
-        cameraPos.z + fwd.z * 168 + right.z * 36 + up.z * 22 - offZ
-      );
+    // Give each silhouette a different depth and a clear sightline. Pull
+    // the trio further back on narrow screens instead of shrinking it.
+    const pullback = 1 / clamp(aspect / 1.35, 0.38, 1);
+    const place = (anchor, x, y, depth) => anchor.copy(cameraPos)
+      .addScaledVector(fwd, depth * pullback).addScaledVector(right, x).addScaledVector(up, y * pullback);
+    const crown = this.crowns[0];
+    const lattice = this.lattices[0];
+    const formation = this.spireFormation;
+    const lead = formation.members[0];
+    if (crown) {
+      const a = crown.startAngle + time * crown.orbitSpeed;
+      place(crown.anchor, 106, 35, 236);
+      this._evalOrbitPoint(crown, a, 0, 0, this._tmpPos);
+      crown.anchor.sub(this._tmpPos.sub(crown.wrappedAnchor));
     }
-
-    // 2. Hero Ion Lattice (~108m ahead-left, plasma core)
-    if (this.lattices.length > 0) {
-      const n = this.lattices[0];
-      n.basePos.set(
-        cameraPos.x + fwd.x * 108 - right.x * 42 + up.x * 16,
-        cameraPos.y + fwd.y * 108 - right.y * 42 + up.y * 16,
-        cameraPos.z + fwd.z * 108 - right.z * 42 + up.z * 16
-      );
+    if (lattice) {
+      place(lattice.basePos, -97, 44, 181);
+      lattice.basePos.y -= Math.sin(time * lattice.bobFreq + lattice.phase) * lattice.bobAmp;
     }
-
-    // 3. 3 Flux Spires (~102m ahead-lower-right, banking in formation)
-    const mf = this.spireFormation;
-    if (mf.members.length > 0) {
-      const lead = mf.members[0];
-      const ang = mf.startAngle + tNow * mf.orbitSpeed - lead.arcLag;
-      const offX = Math.cos(ang) * mf.orbitRx + Math.sin(ang * 0.5) * 22.0 + lead.lateralOff * Math.sin(ang);
-      const offY = Math.sin(ang * 1.45) * mf.orbitRy + lead.vertOff;
-      const offZ = Math.sin(ang) * mf.orbitRz - lead.lateralOff * Math.cos(ang);
-      mf.anchor.set(
-        cameraPos.x + fwd.x * 102 + right.x * 14 - up.x * 22 - offX,
-        cameraPos.y + fwd.y * 102 + right.y * 14 - up.y * 22 - offY,
-        cameraPos.z + fwd.z * 102 + right.z * 14 - up.z * 22 - offZ
-      );
+    if (lead) {
+      const a = formation.startAngle + time * formation.orbitSpeed - lead.arcLag;
+      place(formation.anchor, -27, -58, 211);
+      this._evalOrbitPoint(formation, a, lead.lateralOff, lead.vertOff, this._tmpPos);
+      formation.anchor.sub(this._tmpPos.sub(formation.wrappedAnchor));
     }
-
-    if (this.crowns.length > 0 && this.lattices.length > 0 && mf.members.length > 0) {
-      }
   }
 
   getLoadedCount() {
     return this._loadedCount;
   }
 
-  getSpecimenPose(kind = 'crown') {
+  getSpecimen(kind = 'crown') {
     const key = String(kind || 'crown').toLowerCase();
     let entity = null;
     if (key === 'leviathan' || key === 'crown' || key === 'whale') entity = this.crowns[0] || null;
     else if (key === 'drifter' || key === 'lattice' || key === 'nautilus') entity = this.lattices[0] || null;
     else if (key === 'glider' || key === 'spire' || key === 'manta') entity = this.spireFormation.members[0] || null;
     else if (key === 'probe') entity = this.probe || null;
-    if (!entity || !entity.group) return null;
+    return entity;
+  }
+
+  getSpecimenPose(kind = 'crown') {
+    const entity = this.getSpecimen(kind);
+    if (!entity?.group) return null;
 
     const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(entity.group.quaternion).normalize();
     return {
-      kind: key,
+      kind: String(kind || 'crown').toLowerCase(),
       pos: [entity.worldPos.x, entity.worldPos.y, entity.worldPos.z],
       forward: [fwd.x, fwd.y, fwd.z],
       scale: entity.baseScale,
@@ -1287,7 +1288,7 @@ export class ScenarioMenagerieSystem {
   // FRAME UPDATE
   // Returns { nearbyBioCount, probeDistance, probePos, probeSonarReply, probeBeaconPulse }
   // --------------------------------------------------------------------------
-  update(dt, elapsed, cameraPos, biome, sonar, stormIntensity, biolumMult, activeBolts, altitudeY) {
+  update(dt, elapsed, cameraPos, biome, sonar, stormIntensity, biolumMult, activeBolts, altitudeY, weather) {
     const safeDt = Math.min(Math.max(dt || 0.016, 0.0001), 0.1);
     const t = elapsed || 0;
     const camX = cameraPos ? cameraPos.x : 0;
@@ -1338,10 +1339,14 @@ export class ScenarioMenagerieSystem {
     const decaySonar = Math.exp(-safeDt * 0.36);
     let nearbyBioCount = 0;
 
+    // Advect the anchors, not the rendered meshes. The loose spires entrain
+    // faster than a massive crown, and retain their spacing as the wind turns.
+    const gust = weather?.gust;
     // 2. Update 2 Colossal Jovian Helix Crowns (solitary grand patrols)
     for (let i = 0; i < this.crowns.length; i++) {
       const w = this.crowns[i];
       w.anchor.addScaledVector(w.drift, safeDt);
+      if (gust) w.anchor.addScaledVector(gust, 0.22 * safeDt);
       w.wrappedAnchor.set(
         camX + wrapAxis(w.anchor.x - camX),
         camY + wrapAxis(w.anchor.y - camY),
@@ -1400,6 +1405,7 @@ export class ScenarioMenagerieSystem {
     for (let i = 0; i < this.lattices.length; i++) {
       const n = this.lattices[i];
       n.basePos.addScaledVector(n.drift, safeDt);
+      if (gust) n.basePos.addScaledVector(gust, 0.46 * safeDt);
       const rx = wrapAxis(n.basePos.x - camX);
       const ry = wrapAxis(n.basePos.y - camY) + Math.sin(t * n.bobFreq + n.phase) * n.bobAmp;
       const rz = wrapAxis(n.basePos.z - camZ);
@@ -1441,6 +1447,7 @@ export class ScenarioMenagerieSystem {
     const mf = this.spireFormation;
     if (mf.members.length > 0) {
       mf.anchor.addScaledVector(mf.drift, safeDt);
+      if (gust) mf.anchor.addScaledVector(gust, 0.64 * safeDt);
       mf.wrappedAnchor.set(
         camX + wrapAxis(mf.anchor.x - camX),
         camY + wrapAxis(mf.anchor.y - camY),

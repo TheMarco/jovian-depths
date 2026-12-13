@@ -608,8 +608,12 @@ export class FlightController {
 
           const standoff = actIdx === 2 ? 285 : 330;
           const approachWeight = THREE.MathUtils.clamp((dist - standoff) / 210, -0.55, 0.58);
-          const actAffinity = actIdx === 2 ? 0.48 : 0.32;
-          const targetInfluence = THREE.MathUtils.smoothstep(dist, 940, 420) * actAffinity * openingBlend;
+          // Pass alongside the colony, then let the horizon take over. Ease
+          // out at both ends instead of banking abruptly at the range limit.
+          const actAffinity = actIdx === 2 ? 0.34 : 0.22;
+          const approach = 1 - THREE.MathUtils.smoothstep(dist, 380, 820);
+          const release = THREE.MathUtils.smoothstep(dist, 50, 175);
+          const targetInfluence = approach * release * actAffinity * openingBlend;
 
           _orbitDir
             .copy(_tangent)

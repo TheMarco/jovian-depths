@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { createCloudVolumeTextures } from './world/noiseTextures.js';
 import { BIOMES, BiomeDirector } from './world/biomes.js';
-import { HDRPipeline, QUALITY_PRESETS, sampleApproxCloudDensity } from './rendering/HDRPipeline.js';
+import { HDRPipeline, QUALITY_PRESETS } from './rendering/HDRPipeline.js';
 import { JovianEcosystem } from './entities/creatures.js';
 import { ScenarioMenagerieSystem } from './entities/scenarioCreatures.js';
 import { EncounterDirector } from './entities/encounterDirector.js';
@@ -214,7 +214,7 @@ function init() {
   const huntersAndPrey = new HuntersAndPreySystem(scene, textureLoader);
   const encounters = new EncounterDirector(ecosystem, scenarioMenagerie, huntersAndPrey);
   const weather = new WeatherField();
-  const stormSystem = new StormAndParticleSystem(scene, textureLoader);
+  const stormSystem = new StormAndParticleSystem(scene, textureLoader, pipeline.cloudFieldUniforms);
   const vortexSystem = new VortexStormSystem(scene, cloudTextures, textureLoader);
   const audio = new JovianAudioEngine();
 
@@ -310,21 +310,12 @@ function init() {
     return eclipseState.amount;
   };
 
-  const sampleCloudAt = (worldPos, biome, timeSec, windMult, effStorm) => {
-    if (typeof pipeline.sampleApproxCloudDensity === 'function') {
-      const v = pipeline.sampleApproxCloudDensity(worldPos, biome, timeSec, windMult, effStorm);
-      if (Number.isFinite(v)) return THREE.MathUtils.clamp(v, 0, 1);
-    }
-    const v = sampleApproxCloudDensity(
-      worldPos,
-      biome?.strataScale ?? 1.0,
-      biome?.cavernOpenness ?? 0.7,
-      timeSec,
-      windMult,
-      effStorm
-    );
-    return Number.isFinite(v) ? THREE.MathUtils.clamp(v, 0, 1) : 0;
-  };
+  const sampleCloudAt = (worldPos, biome, effectiveStorm) =>
+    pipeline.sampleApproxCloudDensity(worldPos, biome, {
+      weather, effectiveStorm,
+      turbulenceMultiplier: settings.turbulenceMultiplier,
+      densityMultiplier: settings.densityMultiplier,
+    });
 
   let hud = null;
   const flight = new FlightController(camera, canvas, {
@@ -334,6 +325,16 @@ function init() {
     },
   });
 
+  // Custom materials read their own incident light. Bind their color uniforms
+  // once so deep dives and eclipses affect them just like the scene lights.
+  const faunaLights = [ecosystem, scenarioMenagerie, huntersAndPrey].map(system => {
+    const prefix = system === scenarioMenagerie ? 'uSc' : 'u';
+    const color = name => system.sharedUniforms[prefix + name].value;
+    return {
+      sun: color('SunColor'), top: color('AmbientTop'), bottom: color('AmbientBottom'),
+      sky: color('SkyZenith'), horizon: color('SkyHorizon'), haze: color('FogColor'),
+    };
+  });
   const syncSceneLights = (biome, effectiveStorm, activeBolts, auroraPulse = 0, altitudeY = 0, eclipseAmount = 0) => {
     const abyssDepth = THREE.MathUtils.clamp((-altitudeY - 340) / 860, 0, 1);
     const stratFactor = THREE.MathUtils.clamp((altitudeY - 340) / 560, 0, 1);
@@ -355,6 +356,14 @@ function init() {
       sunLight.color.lerp(_eclipseCopper, penumbraCopper * 0.45);
     }
     sunLight.intensity = (0.64 + stratFactor * 0.16) * (1.0 - effectiveStorm * 0.30) * sunAltAtten;
+    for (const light of faunaLights) {
+      light.sun.copy(sunLight.color).multiplyScalar(sunAltAtten);
+      light.top.copy(biome.ambientTop).multiplyScalar(ambAltAtten);
+      light.bottom.copy(biome.ambientBottom).multiplyScalar(ambAltAtten);
+      light.sky.copy(biome.skyZenith).multiplyScalar(ambAltAtten);
+      light.horizon.copy(biome.skyHorizon).multiplyScalar(ambAltAtten);
+      light.haze.copy(biome.fogColor).multiplyScalar(ambAltAtten);
+    }
 
     // Subtle grazing horizon rim light from opposite side for dramatic creature silhouettes
     _rimPos.set(-biome.sunDir.x, -biome.sunDir.y * 0.35 + 0.25, -biome.sunDir.z)
@@ -527,6 +536,7 @@ function init() {
 
     currentVistaIndex = targetIdx;
     const vista = SCENIC_VISTAS[targetIdx];
+    encounters.vista(vista.stageAliens);
     const instant = Boolean(opts.instant);
     const biomeIdx = BIOMES[vista.biomeIndex] ? vista.biomeIndex : Math.min(vista.biomeIndex, BIOMES.length - 1);
 
@@ -553,7 +563,7 @@ function init() {
     let arrY = vista.pos[1];
     let arrZ = vista.pos[2];
     _cloudProbePos.set(arrX + flight.worldOffset.x, arrY + flight.worldOffset.y, arrZ + flight.worldOffset.z);
-    let arrDensity = sampleCloudAt(_cloudProbePos, targetBiome, elapsed, settings.windMultiplier, effStorm);
+    let arrDensity = sampleCloudAt(_cloudProbePos, targetBiome, effStorm);
     if (arrDensity >= 0.05) {
       let bestD = arrDensity;
       for (const dy of [0, -28, 28, -56, 56]) {
@@ -564,7 +574,7 @@ function init() {
               vista.pos[1] + dy + flight.worldOffset.y,
               vista.pos[2] + dz + flight.worldOffset.z
             );
-            const d = sampleCloudAt(_cloudProbePos, targetBiome, elapsed, settings.windMultiplier, effStorm);
+            const d = sampleCloudAt(_cloudProbePos, targetBiome, effStorm);
             if (d < bestD) {
               bestD = d;
               arrX = vista.pos[0] + dx;
@@ -608,7 +618,7 @@ function init() {
       nextProbeTelemetryTime = elapsed + 10.5;
     }
     if (vista.stageAliens) {
-      scenarioMenagerie.stageAlienVista(_vistaPos, _vistaFwd);
+      scenarioMenagerie.stageAlienVista(_vistaPos, _vistaFwd, camera.aspect);
     }
     if (typeof vista.triggerEclipse === 'number') {
       triggerEclipseAction({ instant: true, amount: vista.triggerEclipse, peak: 0.96, duration: 38.0 });
@@ -644,12 +654,11 @@ function init() {
     hud?.setAudioState(true);
   };
 
-  let featured = null;
   let pendingFeature = null;
   hud = new HudController({
     biomes: BIOMES,
     onFeature: (kind) => {
-      if (featured !== kind) pendingFeature = kind;
+      pendingFeature = kind;
     },
     onEnterManual: (sound) => {
       if (sound) unlockAudioAndSync();
@@ -826,7 +835,7 @@ function init() {
               baseY + dy + flight.worldOffset.y,
               baseZ + dz + flight.worldOffset.z
             );
-            const d = sampleCloudAt(_cloudProbePos, biome, elapsed, settings.windMultiplier, effStorm);
+            const d = sampleCloudAt(_cloudProbePos, biome, effStorm);
             if (wantClear ? d < bestScore : d > bestScore) {
               bestScore = d;
               bestX = baseX + dx;
@@ -864,7 +873,7 @@ function init() {
               cy + flight.worldOffset.y,
               cz + flight.worldOffset.z
             );
-            const d = sampleCloudAt(_cloudProbePos, biome, elapsed, settings.windMultiplier, effStorm);
+            const d = sampleCloudAt(_cloudProbePos, biome, effStorm);
             if (d >= 0.25 && d <= 0.48) {
               entryX = cx;
               entryY = cy;
@@ -892,13 +901,7 @@ function init() {
 
       flight.setAutopilot(false);
       hud.setAutopilotState(false);
-      cameraCloudDensity = sampleCloudAt(
-        flight.worldPosition,
-        biome,
-        elapsed,
-        settings.windMultiplier,
-        effStorm
-      );
+      cameraCloudDensity = sampleCloudAt(flight.worldPosition, biome, effStorm);
       pipeline.resetHistory?.();
       return {
         mode,
@@ -938,6 +941,7 @@ function init() {
     focusSpecimen(kind = 'crown') {
       const spec = scenarioMenagerie.getSpecimenPose(kind);
       if (!spec) return null;
+      encounters.feature(scenarioMenagerie.getSpecimen(kind));
       const [px, py, pz] = spec.pos;
       const [fx, fy, fz] = spec.forward;
       const fwd = new THREE.Vector3(fx, fy, fz).normalize();
@@ -1060,8 +1064,8 @@ function init() {
     elapsed += dt;
 
     try {
-      // 1. Query showcase target from ecosystem for graceful Autopilot Cruise framing
-      const showcaseTarget = flight.autopilot ? ecosystem.getShowcaseTarget(camera.position) : null;
+      // Steer only towards an established silhouette in the previous frame.
+      const showcaseTarget = flight.autopilot ? encounters.showcaseTarget : null;
 
       // 2. Sample cyclonic vortex wind force & update 6DoF flight & world position
       const prevEffectiveStorm = computeEffectiveStorm(
@@ -1087,13 +1091,7 @@ function init() {
       const eclipseAmount = updateEclipseState(dt, elapsed, biome);
       const effectiveStorm = computeEffectiveStorm(settings.stormSlider, biome.stormChance);
       weather.update(dt, flight.worldPosition, biome, effectiveStorm, settings);
-      const rawCloudDensity = sampleCloudAt(
-        flight.worldPosition,
-        biome,
-        elapsed,
-        settings.windMultiplier,
-        effectiveStorm
-      );
+      const rawCloudDensity = sampleCloudAt(flight.worldPosition, biome, effectiveStorm);
       cameraCloudDensity += (rawCloudDensity - cameraCloudDensity) * (1.0 - Math.exp(-dt * 4.5));
 
       // 4. Update atmospheric storms, meteor bolides, sprites/jets, diamond rain, virga, vapor wisps, sonar & particles
@@ -1151,7 +1149,6 @@ function init() {
 
       if (pendingFeature && scenarioMenagerie.crowns[0]?.worldPos.lengthSq() > 0) {
         encounters.feature(scenarioMenagerie.stageFeatured(pendingFeature, camera));
-        featured = pendingFeature;
         pendingFeature = null;
         pipeline.resetHistory();
       }
@@ -1164,7 +1161,8 @@ function init() {
         effectiveStorm,
         settings.biolumMultiplier,
         lastStormResult.activeBolts,
-        altitudeY
+        altitudeY,
+        weather
       ) || lastMenagerieResult;
 
       if (pendingSpecimenFocus) {
@@ -1202,7 +1200,7 @@ function init() {
         flight.forward,
         weather
       ) || lastHuntResult;
-      encounters.update(camera, dt, effectiveStorm);
+      encounters.update(camera, dt, effectiveStorm, eclipseAmount, lastStormResult.sonar?.active);
 
       if (lastHuntResult.huntStrikeEvent) {
         const { distance, pan } = computeSpatialPanAndDist(lastHuntResult.huntStrikeEvent.pos, camera);
@@ -1237,8 +1235,8 @@ function init() {
       if (lastEcoResult.sonarResponse) {
         const { distance, pan } = computeSpatialPanAndDist(lastEcoResult.nearestCreaturePos, camera);
         audio.playResonance({ pan, distance, sizeScale: 1.15, manual: false });
-      } else if (elapsed >= nextAmbientSignalTime && lastEcoResult.nearestCreaturePos) {
-        const { distance, pan } = computeSpatialPanAndDist(lastEcoResult.nearestCreaturePos, camera);
+      } else if (elapsed >= nextAmbientSignalTime && encounters.showcaseTarget) {
+        const { distance, pan } = computeSpatialPanAndDist(encounters.showcaseTarget, camera);
         if (distance < 380) {
           audio.playResonance({
             pan,
@@ -1290,6 +1288,7 @@ function init() {
         effectiveStorm,
         cameraCloudDensity,
         activeBolts: lastStormResult.activeBolts || [],
+        boltLightVolume: stormSystem.boltLightVolume,
         sonar: lastStormResult.sonar || { origin: camera.position, radius: 0, strength: 0 },
         exposure: settings.exposure,
         bloomStrength: settings.bloomStrength,
@@ -1350,13 +1349,7 @@ function init() {
       const eclipseAmount = updateEclipseState(dt, elapsed, biome);
       const effectiveStorm = computeEffectiveStorm(settings.stormSlider, biome.stormChance);
       weather.update(dt, flight.worldPosition, biome, effectiveStorm, settings);
-      const rawCloudDensity = sampleCloudAt(
-        flight.worldPosition,
-        biome,
-        elapsed,
-        settings.windMultiplier,
-        effectiveStorm
-      );
+      const rawCloudDensity = sampleCloudAt(flight.worldPosition, biome, effectiveStorm);
       cameraCloudDensity += (rawCloudDensity - cameraCloudDensity) * (1.0 - Math.exp(-dt * 4.5));
 
       lastStormResult = stormSystem.update(
@@ -1410,7 +1403,8 @@ function init() {
         effectiveStorm,
         settings.biolumMultiplier,
         lastStormResult.activeBolts,
-        altitudeY
+        altitudeY,
+        weather
       ) || lastMenagerieResult;
 
       lastHuntResult = huntersAndPrey.update(
@@ -1425,7 +1419,7 @@ function init() {
         flight.forward,
         weather
       ) || lastHuntResult;
-      encounters.update(camera, dt, effectiveStorm);
+      encounters.update(camera, dt, effectiveStorm, eclipseAmount, lastStormResult.sonar?.active);
 
       syncSceneLights(biome, effectiveStorm, lastStormResult.activeBolts, auroraPulse, altitudeY, eclipseAmount);
       camera.updateMatrixWorld();
@@ -1445,6 +1439,7 @@ function init() {
         effectiveStorm,
         cameraCloudDensity,
         activeBolts: lastStormResult.activeBolts || [],
+        boltLightVolume: stormSystem.boltLightVolume,
         sonar: lastStormResult.sonar || { origin: camera.position, radius: 0, strength: 0 },
         exposure: settings.exposure,
         bloomStrength: settings.bloomStrength,
@@ -1533,7 +1528,7 @@ function init() {
       sampleCloud(pos, biomeIdx = 0) {
         const b = BIOMES[biomeIdx] || biomeDirector.current;
         _cloudProbePos.set(pos[0], pos[1], pos[2]);
-        return sampleCloudAt(_cloudProbePos, b, elapsed, settings.windMultiplier, computeEffectiveStorm(settings.stormSlider, b.stormChance));
+        return sampleCloudAt(_cloudProbePos, b, computeEffectiveStorm(settings.stormSlider, b.stormChance));
       },
       findClearCorridor(startPos, endPos, biomeIdx = 0) {
         const b = BIOMES[biomeIdx] || biomeDirector.current;
@@ -1551,7 +1546,7 @@ function init() {
                 startPos[1] + (endPos[1] - startPos[1]) * u,
                 startPos[2] + (endPos[2] - startPos[2]) * u + dz
               );
-              const d = sampleCloudAt(_cloudProbePos, b, elapsed, settings.windMultiplier, effStorm);
+              const d = sampleCloudAt(_cloudProbePos, b, effStorm);
               score += d * d;
             }
             if (score < bestScore) {
@@ -1567,7 +1562,8 @@ function init() {
         return scenarioMenagerie.stageProbeVista(camera.position, flight.forward);
       },
       stageAlienVista() {
-        scenarioMenagerie.stageAlienVista(camera.position, flight.forward);
+        encounters.vista(true);
+        scenarioMenagerie.stageAlienVista(camera.position, flight.forward, camera.aspect);
       },
       stageLeviathanAt(posArr, yawRad = 0) {
         if (!scenarioMenagerie.crowns.length) return false;

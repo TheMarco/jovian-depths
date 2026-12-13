@@ -4,6 +4,7 @@ import * as THREE from 'three';
  * High-speed seamless 3D volumetric cloud & smoke texture synthesizer (WebGL2 Data3DTexture):
  * - shapeTex (64^3 RGBA): Nubis Perlin-Worley macro mass (R), multi-octave turbulent ridged/billowed
  *   smoke FBM (G), anisotropic fibrous cirrus/stratus sheet noise (B), macro canyon/vortex flow (A).
+ * - billowTex (64^3 RGBA): outward density gradient (RGB) and rounded turrets (A).
  * - detailTex (64^3 RGBA): Crisp Worley cauliflower florets (R), multi-octave turbulent smoke FBM (G),
  *   ultra-fine fibrous wispy smoke filaments (B), ridged turbulent smoke creases/veins (A).
  * - curlTex (48^3 RGBA): Analytical finite-difference divergence-free 3D Curl vector field (RGB, 0.5 = 0)
@@ -201,6 +202,30 @@ function remap01(v, lo, hi) {
 function toByte(v) {
   const c = v < 0 ? 0 : v > 1 ? 1 : v;
   return (c * 255 + 0.5) | 0;
+}
+
+// Precompute the local slope of the same lobes used to carve the cloud.
+// Wrap the stencil too, so the shading stays continuous across tile seams.
+// Leave the gradient unnormalised so that flat regions catch little relief.
+function buildBillows(detail, size) {
+  const data = new Uint8Array(detail.length);
+  for (let i = 0; i < data.length; i += 4) {
+    const cell = (0.84 * detail[i] + 0.16 * detail[i + 1]) / 255;
+    data[i + 3] = toByte(remap01(cell, 0.20, 0.90));
+  }
+  for (let axis = 0, stride = 4; axis < 3; axis++, stride *= size) {
+    for (let i = 0; i < data.length; i += 4) {
+      const coord = Math.floor(i / stride) % size;
+      const lo = i + (coord === 0 ? size - 1 : -1) * stride;
+      const hi = i + (coord === size - 1 ? 1 - size : 1) * stride;
+      data[i + axis] = toByte(0.5 + (data[lo + 3] - data[hi + 3]) * (1.6 / 255));
+    }
+  }
+  const tex = new THREE.Data3DTexture(data, size, size, size);
+  tex.minFilter = tex.magFilter = THREE.LinearFilter;
+  tex.wrapS = tex.wrapT = tex.wrapR = THREE.RepeatWrapping;
+  tex.needsUpdate = true;
+  return tex;
 }
 
 export function createCloudVolumeTextures() {
@@ -672,5 +697,6 @@ export function createCloudVolumeTextures() {
   weatherTex.wrapT = THREE.RepeatWrapping;
   weatherTex.needsUpdate = true;
 
-  return { shapeTex, detailTex, curlTex, weatherTex, weatherData: wData, weatherSize: wSize };
+  const billowTex = buildBillows(dData, dSize);
+  return { shapeTex, billowTex, detailTex, curlTex, weatherTex, weatherData: wData, weatherSize: wSize };
 }

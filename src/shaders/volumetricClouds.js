@@ -1,7 +1,7 @@
 /**
  * Infinite 3D Jovian Volumetric Cloudscape & True Vertical Strata Shader (GLSL3 / WebGL2 MRT — V8)
  *
- * V8 Planetary Cloud Morphologies & Live Galilean Moon Eclipse (ZERO extra 3D texture reads!):
+ * Planetary cloud morphologies and Galilean moon eclipses
  * - 3 Brand-New Real Planetary Cloud Types organically integrated into the 2D Weather Atlas + 3D detail:
  *     F) Lenticular Stacked Wave-Disc Clouds (uLenticularStrength): sleek aerodynamic multi-tier saucer
  *        stacks hovering above ridges/peaks (+110m..+460m) with silky wind-carved cores & silver rims.
@@ -31,6 +31,9 @@
  * - Strict Apple Metal HalfFloat NaN/Inf safety throughout.
  */
 
+import { CLOUD_TIME_SCALE } from '../world/weatherField.js';
+import { BOLT_VOLUME_SPAN } from '../world/boltLightVolume.js';
+
 export const FULLSCREEN_VERT = /* glsl */ `
 out vec2 vUv;
 void main() {
@@ -39,20 +42,20 @@ void main() {
 }
 `;
 
+// Shared with the flight and audio density probe. Units are cycles per metre.
+export const CLOUD_SHAPE_FREQUENCY = [0.00078, 0.00085, 0.00078];
+
 const CLOUD_FIELD = /* glsl */ `
 precision highp float;
 precision highp sampler3D;
 
-in vec2 vUv;
-layout(location = 0) out vec4 fragColor;
-
 uniform sampler3D uShapeTex;
+uniform sampler3D uBillowTex;
 uniform sampler3D uDetailTex;
 uniform sampler3D uCurlTex;
 uniform sampler2D uWeatherTex;
 uniform sampler2D uSceneDepth;
 
-uniform float uSamplePhase;
 uniform float uTime;
 uniform int uMaxSteps;
 uniform int uLightSteps;
@@ -95,6 +98,7 @@ uniform float uHazeAmount;
 uniform float uFogBankDensity;
 uniform float uFlowTime;
 uniform vec4 uFlow; // shear, lift, local front strength, turbulent energy
+uniform vec4 uCloudProfile; // convection, shear, precipitation, ice
 uniform float uRainVeil;
 uniform float uStormIntensity;
 uniform float uMoonVisibility;
@@ -136,6 +140,8 @@ uniform float uSonarStrength;
 
 const float PI = 3.14159265359;
 const float WEATHER_INV_SCALE = 0.0001388889; // 1 / 7200m seamless planetary weather tile
+
+float cloudTime() { return uFlowTime * ${CLOUD_TIME_SCALE}; }
 
 float linearizeDepth(float d) {
   float z = d * 2.0 - 1.0;
@@ -228,9 +234,10 @@ float evalMacroCloudMask(
   out float bandTintCue,
   out float anvilCue,
   out vec4 morphCue,
-  out float waveCue
+  out float waveCue,
+  out vec3 layers
 ) {
-  float cirrusMode = smoothstep(0.65, 1.38, uCirrusStreaks);
+  layers = vec3(0.0);
   float openFactor = clamp(uCavernOpenness, 0.22, 0.96);
   float swirlExcess = max(0.0, uVortexStrength - 0.85);
 
@@ -251,9 +258,11 @@ float evalMacroCloudMask(
     upperSpaceCut *= mix(1.0, cutMask, twilightMode * 0.96);
     float rightWall = smoothstep(-20.0, 420.0, wp.x + sin(wp.z * 0.0014) * 140.0);
     twilightCliffBias = rightWall * cutMask * twilightMode;
-  } else if (auroraOpenMode > 0.01) {
+  }
+  if (auroraOpenMode > 0.01) {
+    // Keep the ceiling continuous when a polar sky blends into twilight.
     float polarCut = 1.0 - smoothstep(185.0, 340.0, wp.y);
-    upperSpaceCut *= mix(1.0, polarCut, auroraOpenMode * 0.82);
+    upperSpaceCut *= mix(1.0, polarCut, auroraOpenMode * 0.82 * (1.0 - twilightMode));
   }
 
   if (upperSpaceCut <= 0.005) {
@@ -283,34 +292,62 @@ float evalMacroCloudMask(
   float deckHi = mix(-0.42, -0.84, openFactor);
   float deckEnvelope = 1.0 - smoothstep(deckHi, deckLo, deckCos);
 
-  // When flying in the upper stratosphere looking down, ensure a continuous rich sunlit Juno cloud-top sea!
-  float upperSeaFloor = smoothstep(-240.0, 220.0, wp.y + topoY * 0.5)
-                      * (1.0 - smoothstep(320.0, 520.0, wp.y + topoY * 0.35))
-                      * smoothstep(320.0, 700.0, uAltitudeY);
+  // Form overlapping layers at the altitude of the air parcel. The field
+  // stays put when the observer climbs above it or dives through it.
+  float convection = uCloudProfile.x;
+  float shear = uCloudProfile.y;
+  float moisture = smoothstep(0.28, 0.72, dot(weather.rb, vec2(0.54, 0.46)));
+
+  // Nimbostratus joins the lower banks in wet weather. Broken altocumulus
+  // sits higher in stable air, leaving space for rising convective towers.
+  layers.x = (1.0 - smoothstep(105.0, 340.0, abs(yLocal + 180.0)))
+           * uCloudProfile.z * (0.32 + 0.68 * moisture);
+  float midHeight = wp.y + topoY * 0.60 - lift;
+  float midDeck = smoothstep(65.0, 230.0, midHeight) * (1.0 - smoothstep(318.0, 512.0, midHeight));
+  layers.y = midDeck * (0.71 + 0.29 * smoothstep(0.22, 0.74, weather.b))
+           * (1.0 - 0.56 * convection) * (1.0 - 0.55 * uCloudProfile.w);
+
+  // Wispy fall streaks in the high, cold belt. Wind pulls parallel
+  // streamers off the tops, while local ice supply breaks up the rows.
+  float iceHeight = wp.y - 545.0 + topoY * 0.46 - lift;
+  float iceZone = 1.0 - smoothstep(32.0, 183.0, abs(iceHeight));
+  if (iceZone > 0.0) {
+    float feather = sin(p.z * 0.015 + p.x * 0.003 + weather.g * 5.5
+                      + shear * clamp(iceHeight * 0.013, -1.6, 1.6));
+    float iceSupply = smoothstep(0.24, 0.74, weather.a * 0.56 + weather.g * 0.44);
+    layers.z = iceZone * iceSupply * (0.55 + 0.47 * uCloudProfile.w + 0.19 * shear)
+             * (0.84 + 0.26 * feather);
+  }
+  float cirrusMode = min(1.0, layers.z + uCloudProfile.w * smoothstep(-40.0, 470.0, wp.y) * 0.52);
+  layers.z = cirrusMode;
   if (twilightMode > 0.01) {
     float twilightFloor = 1.0 - smoothstep(-145.0, -45.0, wp.y + (weather.a - 0.5) * 55.0);
     deckEnvelope = max(deckEnvelope, twilightFloor * twilightMode);
   }
-  deckEnvelope = max(deckEnvelope, upperSeaFloor * 0.92);
 
   // Wide sunlit basins & plunging planetary chasms carved non-periodically by weather.b!
   float basinWindow = smoothstep(mix(0.18, 0.44, openFactor), mix(0.56, 0.80, openFactor), weather.b);
-  float cumulusSeaMask = deckEnvelope * mix(0.20, 0.96, max(basinWindow, max(twilightMode * 0.65, upperSeaFloor * 0.72)))
-                       * (1.0 - cirrusMode * 0.76);
+  // Rolling banks below the flight corridor coalesce into a lower deck,
+  // with clear shafts left in the quieter regions of the weather map.
+  float lowerBank = smoothstep(150.0, 375.0, -yLocal)
+                  * (0.72 + 0.28 * smoothstep(0.15, 0.60, weather.b));
+  float seaCover = max(max(basinWindow, lowerBank * 0.93), twilightMode * 0.65);
+  float cumulusSeaMask = deckEnvelope * mix(0.24, 1.04, seaCover) * (1.0 - cirrusMode * 0.67);
 
   // TYPE B: Asymmetric Convective Cumulonimbus Thunderheads & Flared Anvil Crowns!
   // Real Nubis vertical convective profile: flat dark condensation base -> steep rocky cauliflower tower -> flared anvil cap!
   float baseAlt = -215.0 + (weather.a - 0.5) * 140.0 - abyssZone * 280.0;
-  float towerH = 365.0 + weather.r * 340.0 + weather.a * 110.0 + 2.4 * lift + 29.0 * uFlow.y;
+  float towerH = 300.0 + weather.r * 340.0 + weather.a * 110.0 + 2.4 * lift + 29.0 * uFlow.y
+               + convection * (108.0 + 170.0 * weather.r);
   float hFrac = clamp((wp.y - baseAlt) / max(180.0, towerH), -0.1, 1.15);
   // Sharp flat condensation base, solid waist, tapered crown, plus flared wind-sheared anvil at hFrac 0.76..0.98!
   float flatBase = smoothstep(-0.02, 0.14, hFrac);
   float crownTaper = 1.0 - smoothstep(0.68, 1.04, hFrac);
   float anvilBand = smoothstep(0.66, 0.84, hFrac) * (1.0 - smoothstep(0.90, 1.06, hFrac));
-  float towerCell = smoothstep(mix(0.46, 0.62, openFactor), 0.88, weather.r);
+  float towerCell = smoothstep(mix(0.46, 0.62, openFactor), 0.88, weather.r + 0.10 * convection);
   float anvilCell = smoothstep(mix(0.34, 0.50, openFactor), 0.80,
       weather.r + weather.a * 0.18 + anvilBand * uFlow.x * (weather.g - 0.28) * 0.26);
-  float castleTowerMask = max(towerCell * flatBase * crownTaper, anvilCell * anvilBand * 0.82)
+  float castleTowerMask = max(towerCell * flatBase * crownTaper, anvilCell * anvilBand * (0.57 + 0.44 * convection + 0.16 * shear))
                         * clamp(uCastleTowerStrength * 0.92, 0.0, 1.32)
                         * (1.0 - cirrusMode * 0.85);
   anvilCue = clamp(anvilBand * anvilCell, 0.0, 1.0);
@@ -326,7 +363,7 @@ float evalMacroCloudMask(
       float foldedY = wp.y - lift + (weather.b - 0.5) * (22.0 + 23.0 * swirlExcess);
       float striaWave = 0.5 + 0.5 * sin(foldedY * (0.028 + swirlExcess * 0.012) + weather.g * 9.5 + weather.a * 4.8);
       cliffStriation = smoothstep(0.18, 0.82, striaWave);
-      canyonCliffMask = wallRaw * (0.68 + 0.32 * cliffStriation)
+      canyonCliffMask = wallRaw * (0.80 + 0.16 * cliffStriation)
                       * clamp(uCanyonWallStrength * 0.90, 0.0, 1.35)
                       * (1.0 - cirrusMode * 0.80);
     }
@@ -348,11 +385,10 @@ float evalMacroCloudMask(
   float shelfCell = smoothstep(0.54, 0.88, weather.r * 0.58 + weather.b * 0.42);
   float midCanyonBank = shelfCell * shelfVert * (1.0 - cirrusMode * 0.66) * (1.0 - abyssZone * 0.25);
 
-  // TYPE F: Lenticular Stacked Wave-Disc Clouds (+110m..+460m hovering over turbulent canyon ridges!)
-  // Soft thick aerodynamic dual-tier lenses (half-height >= 52m) + distance fade 1100m..1850m -> ZERO comb-striping!
+  // TYPE F: Lifted lenticular caps with rounded, shadowed undersides.
   float lenticularMask = 0.0;
   float lenticularCue = 0.0;
-  if (includeFineMorph && uLenticularStrength > 0.04 && distToCam < 1850.0 && wp.y > 70.0 && wp.y < 560.0) {
+  if (includeFineMorph && uLenticularStrength > 0.04 && distToCam < 1850.0 && wp.y > 0.0 && wp.y < 640.0) {
     float lentDistFade = 1.0 - smoothstep(1100.0, 1850.0, distToCam);
     float ridgePresence = smoothstep(0.36, 0.72, weather.r * 0.56 + weather.a * 0.44);
     if (ridgePresence > 0.01 && lentDistFade > 0.005) {
@@ -374,9 +410,9 @@ float evalMacroCloudMask(
         float r2 = dot(lensCoord, lensCoord);
         if (r2 < 1.04) {
           float r = sqrt(max(0.0, r2));
-          // Lower aerodynamic saucer disc (soft vertical half-height 56m..70m)
+          // The windward shoulder thickens with lift.
           float disc1Y = 172.0 + cellRnd2 * 126.0 + (weather.a - 0.5) * 62.0 + dr.x * 48.0 * uFlow.x;
-          float halfH1 = 56.0 + cellRnd * 14.0;
+          float halfH1 = 88.0 + cellRnd * 29.0;
           float lens1 = max(0.0, 1.0 - r * r);
           float saucer1 = 0.0;
           if (lens1 > 0.0) {
@@ -385,21 +421,19 @@ float evalMacroCloudMask(
             float d1 = abs(wp.y - (disc1Y + dome1)) / vHalf1;
             saucer1 = (1.0 - smoothstep(0.16, 1.0, d1)) * (1.0 - smoothstep(0.55, 1.0, r));
           }
-          // Upper smaller stacked wave-cap saucer perched smoothly above (soft half-height 52m..62m)
+          // Upper cap
           float rad2 = r / 0.68;
           float lens2 = max(0.0, 1.0 - rad2 * rad2);
           float saucer2 = 0.0;
           if (lens2 > 0.0) {
-            float disc2Y = disc1Y + 112.0 + cellRnd * 20.0;
-            float halfH2 = 52.0 + cellRnd2 * 10.0;
+            float disc2Y = disc1Y + 151.0 + cellRnd * 26.0;
+            float halfH2 = 73.0 + cellRnd2 * 19.0;
             float dome2 = lens2 * 18.0;
             float vHalf2 = max(34.0, halfH2 * sqrt(max(1e-5, lens2)));
             float d2 = abs(wp.y - (disc2Y + dome2)) / vHalf2;
             saucer2 = (1.0 - smoothstep(0.16, 1.0, d2)) * (1.0 - smoothstep(0.55, 1.0, rad2));
           }
-          // A thin pressure lamina splits the windward side of each lens.
-          float seam = smoothstep(0.25, 0.84, r) * sin((wp.y - disc1Y) * 0.092 + r2 * 5.5);
-          float discMask = max(saucer1, saucer2 * 0.92) * (1.0 + 0.24 * seam);
+          float discMask = max(saucer1, saucer2 * 0.92);
           lenticularMask = discMask * siteActive * clamp(uLenticularStrength * 1.05, 0.0, 1.38);
           lenticularCue = clamp(lenticularMask * 1.45, 0.0, 1.0);
         }
@@ -435,9 +469,9 @@ float evalMacroCloudMask(
                  * (1.0 - smoothstep(285.0, 440.0, wp.y));
     if (khBand > 0.01) {
       float shearY = 82.0 + (weather.a - 0.5) * 140.0 + sin(p.z * 0.0011) * 52.0;
-      float dy = (wp.y - shearY) / 64.0;
+      float dy = (wp.y - shearY) / (80.0 + 34.0 * weather.r);
       if (abs(dy) < 1.65) {
-        float along = p.x * 0.0125 + p.z * 0.0038 + weather.g * 4.5 - uFlowTime * 0.115;
+        float along = p.x * 0.0125 + p.z * 0.0038 + weather.g * 4.5 - cloudTime() * 0.115;
         // Asymmetric Gerstner shear lean: upper crests lean forward & curl over like breaking surf!
         float leanPhase = along - clamp(dy, -1.0, 1.2) * (1.08 + 0.62 * uFlow.x);
         float breakWave = sin(leanPhase + sin(leanPhase) * 0.58);
@@ -452,16 +486,16 @@ float evalMacroCloudMask(
       }
     }
 
-    // 2) Parallel Undulating Stratospheric Gravity-Wave Cloud Streets (+45m..+410m, soft 54m half-height!)
+    // 2) Gravity-wave streets with deeper, rising crests.
     float gwAlt = smoothstep(35.0, 125.0, wp.y) * (1.0 - smoothstep(300.0, 430.0, wp.y));
     float gwZone = smoothstep(0.30, 0.78, weather.b * 0.55 + weather.g * 0.45) * gwAlt;
     if (gwZone > 0.01) {
       float gwCoord = (p.x * 0.62 - p.z * 0.78) * 0.0185
-                    + weather.g * 5.8 - uFlowTime * 0.075
+                    + weather.g * 5.8 - cloudTime() * 0.075
                     + sin((p.x * 0.78 + p.z * 0.62) * 0.0016) * 2.4;
       float gwRib = smoothstep(0.18, 0.88, 0.5 + 0.5 * sin(gwCoord));
-      float gwSheetY = 185.0 + (weather.a - 0.5) * 110.0 + sin(gwCoord) * 24.0;
-      float gwD = (wp.y - gwSheetY) / 54.0;
+      float gwCenterY = 185.0 + (weather.a - 0.5) * 110.0 + sin(gwCoord) * 24.0;
+      float gwD = (wp.y - gwCenterY) / (64.0 + 38.0 * gwRib);
       float gwThick = exp(-(gwD * gwD));
       float gwMask = gwRib * gwThick * gwZone * 0.82;
       waveBillowMask = max(waveBillowMask, gwMask);
@@ -469,12 +503,13 @@ float evalMacroCloudMask(
     }
 
     float wScale = clamp(uWaveBillowStrength, 0.0, 1.45) * waveDistFade;
-    waveBillowMask *= wScale;
+    waveBillowMask *= wScale * (0.76 + 0.48 * shear);
     waveCue = clamp(waveCue * wScale * 1.25, 0.0, 1.0);
   }
 
   float macroMask = clamp(
     cumulusSeaMask
+    + layers.x * 0.94 + layers.y * 0.92 + layers.z * iceZone * 0.89
     + canyonCliffMask * 0.92
     + castleTowerMask * 0.96
     + shearRibbonMask * 0.82
@@ -500,7 +535,8 @@ float evalMacroCloudMask(
   bandTintCue = clamp(mix(zonalBand, cliffStriation, clamp(canyonCliffMask * 0.88, 0.0, 0.85)), 0.0, 1.0);
   morphCue = vec4(
     clamp(canyonCliffMask * 1.15, 0.0, 1.0),
-    clamp((castleTowerMask + cumulusSeaMask * 0.72) * (1.0 - shearRibbonMask * 0.70 - anvilCue * 0.45 - lenticularCue * 0.75), 0.0, 1.0),
+    clamp((castleTowerMask + cumulusSeaMask * 0.72 + layers.y * 0.72)
+        * (1.0 - shearRibbonMask * 0.55 - anvilCue * 0.32 - lenticularCue * 0.75), 0.0, 1.0),
     lenticularCue,
     mammatusCue
   );
@@ -508,12 +544,12 @@ float evalMacroCloudMask(
 }
 
 // ============================================================================
-// V8 Lean High-Fidelity 3D Volumetric Density (ZERO extra 3D reads vs V7!)
+// Shared cloud motion, shape and density for view and shadow rays
 // ============================================================================
 // Advect density and its shadow through the same counterflowing belts.
 // The oscillating displacement is bounded even after a long flight.
 vec3 advectCloud(vec3 wp) {
-  float phase = uFlowTime;
+  float phase = cloudTime();
   float shear = sin(wp.y * 0.0053 + wp.z * 0.00082 + 0.14 * sin(phase * 0.16));
   float roll = sin(wp.x * 0.0034 + wp.z * 0.0021 - phase * 0.43
                  + 0.82 * sin(wp.y * 0.009 - wp.z * 0.0031 + phase * 0.58));
@@ -521,6 +557,44 @@ vec3 advectCloud(vec3 wp) {
   return wp + vec3(-phase * 1.8 + shear * (22.0 + roll * 12.0) * shearAmp,
                    -roll * uFlow.y * uTurbulenceMult * 12.0,
                    -phase * 0.44 - roll * 11.0 * shearAmp);
+}
+
+// View and light rays must meet the same billows. Scaling world coordinates
+// by local weather or camera distance folds the field more with every km
+// flown. Keep a fixed lattice and bound the wind displacement in metres.
+const vec3 SHAPE_FREQUENCY = vec3(${CLOUD_SHAPE_FREQUENCY.join(', ')});
+vec3 cloudShapePosition(vec3 p, vec4 weather, float anvil, float cirrus) {
+  vec3 q = p + (weather.gab - 0.5) * vec3(1.0, 0.38, 1.0)
+             * (48.0 + 25.0 * uVortexStrength);
+  q.x -= smoothstep(40.0, 345.0, p.y) * (anvil * 38.0 + cirrus * 72.0) * uFlow.x;
+  return q;
+}
+
+float cloudBody(vec4 shape, vec3 layers, float anvil, vec4 morph) {
+  // R contains round Perlin-Worley cells. G is ridged noise, whose
+  // maxima form thin membranes. Use it for texture on the cell surface.
+  float cell = mix(shape.r, shape.g, clamp(0.32 - 0.12 * uBillowSharpness, 0.12, 0.30));
+  // The same cell joins a broad rain deck below or separates into a
+  // group of smaller domes in the middle of the atmosphere.
+  cell = mix(cell, 0.48 + shape.a * 0.26, 0.66 * layers.x);
+  cell = mix(cell, smoothstep(0.26, 0.78, shape.r), layers.y * 0.55);
+  float body = mix(cell, shape.b, 0.64 * layers.z + 0.18 * anvil);
+  float lens = 0.55 + 0.26 * shape.r + 0.19 * shape.a;
+  body = mix(body, lens, morph.z * 0.67);
+  if (morph.w > 0.0) {
+    float lobe = smoothstep(0.24, 0.78, shape.r);
+    float pocket = smoothstep(0.29, 0.76, shape.a * 0.58 + shape.g * 0.42);
+    body = mix(body, clamp(lobe + (pocket - 0.5) * 0.32, 0.0, 1.0), morph.w * 0.62);
+  }
+  return body;
+}
+
+float bodyDensity(float body, float mask, float cirrus, float lens) {
+  float openFactor = clamp(uCavernOpenness, 0.22, 0.96);
+  float coverage = mix(0.86, 0.66, openFactor) + uStormIntensity * 0.10
+                 - cirrus * 0.10 + lens * 0.14;
+  float fill = min(mask * coverage, 0.96);
+  return (body + fill - 1.0) / max(0.24, fill);
 }
 
 // Three nested world-aligned 48³ grids. Each Z slice is a 48² tile,
@@ -534,6 +608,7 @@ vec3 gridOrigin(float pitch) {
 export const SHADOW_ATLAS_SIZE = [384, 864];
 export const CLOUD_SHADOW_FRAG = /* glsl */ `
 ${CLOUD_FIELD}
+layout(location = 0) out vec4 fragColor;
 // ============================================================================
 // Ultra-Lean 2-Tap Macro Density (1 2D Weather + 1 3D Shape) for Sun Shadows
 // ============================================================================
@@ -543,21 +618,18 @@ float sampleCloudMacroFast(vec3 wp) {
   vec4 weather = sampleWeather(p);
   float ds, db, da, dw;
   vec4 dm;
-  // Skip fine lenticular/mammatus/waveBillow ALU in coarse sun-march shadows (faster + prevents self-shadow comb artifacts!)
-  float macroMask = evalMacroCloudMask(wp, p, weather, 2000.0, false, ds, db, da, dm, dw);
-  if (macroMask <= 0.02) return 0.0;
+  // Nearby wave caps and hanging lobes also block the sun. Evaluate
+  // their profile here in the shared atlas, once per grid point.
+  float dist = length(wp - (uCameraPos + uWorldOffset));
+  vec3 layers;
+  float macroMask = evalMacroCloudMask(wp, p, weather, dist, dist < 1900.0, ds, db, da, dm, dw, layers);
+  if (macroMask <= 0.08) return 0.0;
 
-  float cirrusMode = smoothstep(0.65, 1.38, uCirrusStreaks);
-  float openFactor = clamp(uCavernOpenness, 0.22, 0.96);
-  vec4 shapeSample = texture(uShapeTex, vec3(p.x * 0.00068, p.y * (0.00112 + cirrusMode * 0.0012), p.z * 0.00068));
-  float billowMix = clamp(uBillowSharpness * 0.66, 0.16, 0.88);
-  float smokeBase = mix(shapeSample.g * 0.58 + shapeSample.r * 0.42, shapeSample.r * 0.60 + shapeSample.g * 0.40, billowMix);
-  float baseShape = mix(smokeBase, shapeSample.b * 0.72 + shapeSample.g * 0.28, clamp(cirrusMode * 0.54 + da * 0.55, 0.0, 0.88));
-
-  float baseCov = mix(0.86, 0.66, openFactor);
-  float coverage = clamp(macroMask * (baseCov + uStormIntensity * 0.10 - cirrusMode * 0.10), 0.0, 0.95);
-  float d = (baseShape - (1.0 - coverage)) / max(0.24, coverage);
-  return max(0.0, d) * 1.24 * uDensityScale;
+  vec3 q = cloudShapePosition(p, weather, da, layers.z);
+  vec4 shape = texture(uShapeTex, q * SHAPE_FREQUENCY);
+  float d = bodyDensity(cloudBody(shape, layers, da, dm), macroMask, layers.z, dm.z);
+  // Approximate the mean erosion of the view pass without detail lookups.
+  return max(0.0, d - 0.12) * 1.42 * uDensityScale;
 }
 
 // ============================================================================
@@ -565,18 +637,18 @@ float sampleCloudMacroFast(vec3 wp) {
 // Checks at +520m & +1,280m along uSunDir using ONLY coarse storm massifs/cliffs/cloud sea!
 // ============================================================================
 float sampleMacroWeatherShadow(vec3 wp, vec3 sunDir) {
-  float t = uFlowTime * 0.018;
-  vec3 windBase = vec3(-t * 100.0, 0.0, -t * 24.44);
+  vec3 windBase = -cloudTime() * vec3(1.8, 0.0, 0.44);
 
   vec3 p1 = wp + sunDir * 520.0;
   vec4 w1 = sampleWeather(p1 + windBase);
   float ds, db, da, dw;
   vec4 dm;
-  float m1 = evalMacroCloudMask(p1, p1 + windBase, w1, 2000.0, false, ds, db, da, dm, dw);
+  vec3 layers;
+  float m1 = evalMacroCloudMask(p1, p1 + windBase, w1, 2000.0, false, ds, db, da, dm, dw, layers);
 
   vec3 p2 = wp + sunDir * 1280.0;
   vec4 w2 = sampleWeather(p2 + windBase);
-  float m2 = evalMacroCloudMask(p2, p2 + windBase, w2, 2000.0, false, ds, db, da, dm, dw);
+  float m2 = evalMacroCloudMask(p2, p2 + windBase, w2, 2000.0, false, ds, db, da, dm, dw, layers);
 
   return clamp(m1 * 0.72 + m2 * 0.56, 0.0, 1.35);
 }
@@ -624,16 +696,17 @@ void main() {
 
   float midDensity;
   float tau = marchSunOpticalDepth(wp, uSunDir, midDensity);
-  fragColor = vec4(tau, midDensity, sampleMacroWeatherShadow(wp, uSunDir), 1.0);
+  // Sunlight and skylight enter from different directions. Store the
+  // overhead blocker in the spare channel of the existing shadow grid.
+  float overhead = sampleCloudMacroFast(wp + vec3(0.0, 42.0, 0.0));
+  fragColor = vec4(tau, midDensity, sampleMacroWeatherShadow(wp, uSunDir), overhead);
 }
 `;
 
-export const VOLUMETRIC_CLOUDS_FRAG = /* glsl */ `
-${CLOUD_FIELD}
-layout(location = 1) out vec4 fragMeta;
+const SHADOW_LOOKUP = /* glsl */ `
 uniform sampler2D uShadowAtlas;
 
-vec3 sampleShadowLevel(vec3 wp, int level) {
+vec4 sampleShadowLevel(vec3 wp, int level) {
   float pitch = CELL_METRES[level];
   vec3 p = clamp(wp / pitch - gridOrigin(pitch), 0.0, 47.0);
   // Sample inside the texel centers so bilinear filtering never crosses tiles.
@@ -641,33 +714,40 @@ vec3 sampleShadowLevel(vec3 wp, int level) {
   float z = min(floor(p.z), 46.0);
   vec2 a = vec2(mod(z, 8.0), floor(z / 8.0));
   vec2 b = vec2(mod(z + 1.0, 8.0), floor((z + 1.0) / 8.0));
-  return mix(texture(uShadowAtlas, (uv + a) / vec2(8.0, 18.0)).rgb,
-             texture(uShadowAtlas, (uv + b) / vec2(8.0, 18.0)).rgb, p.z - z);
+  return mix(texture(uShadowAtlas, (uv + a) / vec2(8.0, 18.0)),
+             texture(uShadowAtlas, (uv + b) / vec2(8.0, 18.0)), p.z - z);
 }
 
-vec3 cloudShadow(vec3 wp, float distanceAlongRay) {
+vec4 cloudShadow(vec3 wp, float distanceAlongRay) {
   // Blend before reaching the edge, even for an axial ray just before
   // the camera crosses a grid cell. Snapped origins keep the light stable.
   if (distanceAlongRay >= 22.0 * CELL_METRES.y) return sampleShadowLevel(wp, 2);
   int level = distanceAlongRay < 22.0 * CELL_METRES.x ? 0 : 1;
-  vec3 shadow = sampleShadowLevel(wp, level);
+  vec4 shadow = sampleShadowLevel(wp, level);
   float fade = smoothstep(17.0, 22.0, distanceAlongRay / CELL_METRES[level]);
   if (fade > 0.0) shadow = mix(shadow, sampleShadowLevel(wp, level + 1), fade);
   return shadow;
 }
 
+`;
+
+const CLOUD_DENSITY = /* glsl */ `
 float sampleCloudDensity(
   vec3 wp,
   float distToCam,
   bool highDetail,
   out float strataFactor,
   out float bandTintCue,
+  out float upperBank,
   out float detailAO,
+  out float sunSlope,
   out float wispCue,
   out vec4 morphCue,
   out vec4 outWeather
 ) {
-  float t = uFlowTime * 0.018;
+  // Billows turn more slowly than airborne mist. Never scale time by
+  // distance: the noise would slide across the cloud as the camera moves.
+  float t = uFlowTime * (0.018 / 8.0);
   float turbBoost = clamp(uTurbulenceMult, 0.3, 2.2);
   float turbFreq = uTurbulenceFreq * (0.76 + 0.24 * turbBoost);
   float curlStrength = uWispCurl * (0.55 + 0.45 * turbBoost);
@@ -680,61 +760,26 @@ float sampleCloudDensity(
 
   float anvilCue = 0.0;
   float waveCue = 0.0;
-  float macroMask = evalMacroCloudMask(wp, p, weather, distToCam, true, strataFactor, bandTintCue, anvilCue, morphCue, waveCue);
+  vec3 layers;
+  float macroMask = evalMacroCloudMask(wp, p, weather, distToCam, true, strataFactor, bandTintCue, anvilCue, morphCue, waveCue, layers);
 
+  upperBank = 0.0;
   detailAO = 1.0;
+  sunSlope = 0.0;
   wispCue = 0.5;
-  if (macroMask <= 0.015) return 0.0;
+  if (macroMask <= 0.08) return 0.0;
 
   float lenticularCue = morphCue.z;
   float mammatusCue = morphCue.w;
 
-  float cirrusMode = smoothstep(0.65, 1.38, uCirrusStreaks);
-  float openFactor = clamp(uCavernOpenness, 0.22, 0.96);
-
-  // Subtle macro flow displacement driven by weather channels (zero extra 3D texture read!)
-  // Damp turbulent macro warp on sleek laminar lenticular discs so their aerodynamic lens curve stays razor-clean!
-  float warpAmp = (62.0 + 44.0 * uVortexStrength) * (1.0 - lenticularCue * 0.72);
-  vec3 q = p + vec3(
-    (weather.g - 0.5) * warpAmp,
-    (weather.a - 0.5) * warpAmp * 0.30,
-    (weather.b - 0.5) * warpAmp
-  );
-
-  // 2. Single Distance-Anti-Aliased Primary 3D Shape Lookup (reused across all 8 cloud morphologies!)
+  float cirrusMode = layers.z;
   float pillowLod = 1.0 - smoothstep(550.0, 1850.0, distToCam);
-  // Stretch the upper wisps into the wind, keeping lower towers compact.
-  q.x -= smoothstep(40.0, 345.0, wp.y) * (anvilCue * 90.0 + cirrusMode * 72.0) * uFlow.x;
-  float shapeScaleXZ = mix(0.00050, 0.00105, clamp(morphCue.y * 0.68 + mammatusCue * 0.46, 0.0, 0.76) * pillowLod);
-  float shapeScaleY = mix(0.00118, 0.00235, clamp(cirrusMode + anvilCue * 0.72 + lenticularCue * 0.65 + waveCue * 0.55, 0.0, 1.0));
-  vec4 shapeSample = texture(uShapeTex, vec3(q.x * shapeScaleXZ, q.y * shapeScaleY, q.z * shapeScaleXZ));
+  vec3 q = cloudShapePosition(p, weather, anvilCue, cirrusMode);
+  vec4 shapeSample = texture(uShapeTex, q * SHAPE_FREQUENCY);
+  float baseShape = cloudBody(shapeSample, layers, anvilCue, morphCue);
 
-  float billowMix = clamp(uBillowSharpness * 0.68, 0.16, 0.90);
-  float smokeBase = mix(shapeSample.g * 0.58 + shapeSample.r * 0.42, shapeSample.r * 0.62 + shapeSample.g * 0.38, billowMix);
-  float cliffShaped = mix(smokeBase, smokeBase * 0.68 + bandTintCue * 0.32, clamp(morphCue.x * 0.80, 0.0, 0.74));
-  float baseShape = mix(cliffShaped, shapeSample.b * 0.74 + shapeSample.g * 0.26, clamp(cirrusMode * 0.55 + anvilCue * 0.62 + waveCue * 0.48, 0.0, 0.90));
+  float d = bodyDensity(baseShape, macroMask, cirrusMode, lenticularCue);
 
-  // V8 Cloud Morphology Sculpting (ZERO extra 3D texture reads!):
-  // - Lenticular wave-discs: smooth laminar wind-carved core (less jagged cauliflower chop!)
-  if (lenticularCue > 0.04) {
-    float laminarCore = 0.74 + 0.26 * (shapeSample.b * 0.64 + shapeSample.a * 0.36);
-    baseShape = mix(baseShape, laminarCore, clamp(lenticularCue * 0.78, 0.0, 0.78));
-  }
-  // - Mammatus storm pouches: plump rounded Worley hanging lobes sagging beneath dark storm ceilings
-  if (mammatusCue > 0.04) {
-    float pouchMacro = smoothstep(0.24, 0.78, shapeSample.r);
-    float pocket = smoothstep(0.29, 0.76, shapeSample.a * 0.58 + shapeSample.g * 0.42);
-    pouchMacro = clamp(pouchMacro + (pocket - 0.5) * 0.39, 0.0, 1.0);
-    float pouchSculpt = pow(max(1e-5, pouchMacro), 0.76);
-    baseShape = mix(baseShape, pouchSculpt * 0.88 + shapeSample.g * 0.12, clamp(mammatusCue * 0.74, 0.0, 0.74));
-  }
-
-  float baseCov = mix(0.86, 0.66, openFactor);
-  float coverage = clamp(macroMask * (baseCov + uStormIntensity * 0.10 - cirrusMode * 0.10 + lenticularCue * 0.14), 0.0, 0.96);
-  float threshold = 1.0 - coverage;
-  float d = (baseShape - threshold) / max(0.24, coverage);
-
-  detailAO = mix(0.48, 1.18, shapeSample.g * 0.56 + shapeSample.r * 0.44);
   wispCue = clamp(
     cirrusMode * 0.55
     + anvilCue * 0.62
@@ -746,98 +791,125 @@ float sampleCloudDensity(
   );
   morphCue.y *= pillowLod;
 
-  if (d <= 0.001) return 0.0;
-  d = clamp(d, 0.0, 1.28);
-
-  // 3. Lean Multi-Scale 3D Curl-Advected Smoke & Cauliflower Floret Erosion (2–3 reads max!)
-  if (highDetail) {
-    vec3 tFlow = vec3(t * 0.46, t * 0.09, -t * 0.24);
-
-    // Single divergence-free 3D curl fetch reused cleanly across both detail octaves!
-    // Damp curl turbulence on sleek lenticular cores & heavy velvety mammatus pouches; amplify on KH wave crests!
-    float localCurlGain = (1.0 - lenticularCue * 0.72) * (1.0 - mammatusCue * 0.44) * (1.0 + waveCue * 0.32);
-    vec4 curlSample1 = texture(uCurlTex, p * (0.00175 * turbFreq) + tFlow * 0.32);
-    vec3 curl1 = (curlSample1.rgb - 0.5) * 2.0;
-    float vorticity1 = curlSample1.a;
-    float gustGain = mix(1.0, 1.0 + uFlow.w * 0.31, 1.0 - smoothstep(80.0, 640.0, distToCam));
-    vec3 pCurl1 = p + curl1 * (26.0 * curlStrength * localCurlGain * gustGain);
-
-    float shearAniso = clamp(
-      cirrusMode * 0.85 + anvilCue * 0.76 + morphCue.x * 0.38 + lenticularCue * 0.88 + waveCue * 0.72,
-      0.0,
-      0.95
-    );
-    vec3 detailAniso = mix(vec3(1.0), vec3(0.56, 1.88, 0.70), shearAniso);
-
-    // Medium cauliflower florets + turbulent smoke wisps (+ Mammatus bulbous Worley lobes via det1.r!)
-    vec4 det1 = texture(uDetailTex, (pCurl1 * detailAniso) * (0.0054 * turbFreq) + tFlow * 0.66);
-    float midWisp = det1.g * 0.44 + det1.b * 0.32 + det1.a * 0.24;
-    float fineSmoke = midWisp;
-    float fineCrease = det1.a;
-    float microFloret = det1.r;
-
-    // Fine close-range torn smoky wisps & crisp cauliflower edges (< 560m, reuses curl1 -> zero extra curl fetch!)
-    if (distToCam < 560.0) {
-      float nearFade = 1.0 - smoothstep(220.0, 560.0, distToCam);
-      vec3 pCurl2 = pCurl1 + curl1 * (8.5 * curlStrength * localCurlGain);
-      vec4 det2 = texture(uDetailTex, (pCurl2 * detailAniso) * (0.0195 * turbFreq) + tFlow * 1.24);
-      float w2 = det2.g * 0.34 + det2.b * 0.40 + det2.a * 0.26;
-      fineSmoke = mix(midWisp, w2, 0.64 * nearFade);
-      fineCrease = mix(det1.a, det1.a * 0.42 + det2.a * 0.58, nearFade);
-      microFloret = mix(det1.r, det1.r * 0.48 + det2.r * 0.52, nearFade);
+  // One coherent field for the near and distant marches. Fade out the small
+  // turrets first, then the larger shoulders. Keep the mean erosion at range.
+  float nearWeight = 1.0 - smoothstep(390.0, 880.0, distToCam);
+  float mediumWeight = 1.0 - smoothstep(990.0, 1750.0, distToCam);
+  float silky = clamp(cirrusMode * 0.70 + lenticularCue * 0.74 + 0.26 * anvilCue + 0.65 * layers.x, 0.0, 1.0);
+  // Keep a narrow shell outside the nominal boundary for detached tufts.
+  // Ice, rain decks and lenses retain their smoother contours.
+  upperBank = smoothstep(125.0, 315.0, wp.y) * (1.0 - silky) * mediumWeight;
+  float fringe = (0.155 + 0.025 * upperBank) * mediumWeight * (1.0 - 0.88 * silky);
+  if (d <= -fringe) return 0.0;
+  float cellStrength = mix(0.74, 1.14, clamp(0.48 * uBillowSharpness + 0.62 * morphCue.y
+                           + 0.42 * mammatusCue, 0.0, 1.0)) * (1.0 - 0.64 * silky);
+  vec4 detail = vec4(0.0);
+  if (mediumWeight > 0.0) {
+    vec3 flow = vec3(0.24, 0.06, -0.12) * t;
+    vec3 warp = vec3(0.0);
+    if (highDetail) {
+      vec4 eddy = texture(uCurlTex, p * 0.00145 + flow * 0.34);
+      float roll = curlStrength * (1.0 + waveCue * 0.42)
+                 * (1.0 - 0.72 * silky) * nearWeight;
+      warp = (eddy.rgb - 0.5) * (21.0 * roll);
+      wispCue += eddy.a * 0.23 * nearWeight;
     }
 
-    float castleSharp = clamp((uBillowSharpness * 0.70 + morphCue.y * 0.26) * (1.0 - cirrusMode * 0.82 - anvilCue * 0.45 - lenticularCue * 0.75), 0.08, 0.95);
-    float billowCore = mix(det1.g * 0.40 + fineCrease * 0.60, microFloret * 0.62 + fineCrease * 0.38, castleSharp);
-    float coreMask = smoothstep(0.08, 0.60, d);
-    float smokeComposite = mix(fineSmoke, billowCore * 0.66 + fineSmoke * 0.34, coreMask);
-
-    // Sculpt sleek aerodynamic laminar grain on Lenticular saucers & plump cellular pouches on Mammatus undersides!
-    if (lenticularCue > 0.04) {
-      float silkyGrain = 0.66 + 0.34 * (det1.b * 0.65 + det1.g * 0.35);
-      smokeComposite = mix(smokeComposite, silkyGrain, clamp(lenticularCue * 0.74, 0.0, 0.74));
+    // Rounded lobes about 75 m across with smaller heads growing on them.
+    // The texture stores the outward slope alongside each density sample.
+    vec3 pos = p + warp;
+    vec4 heads = texture(uBillowTex, pos * 0.00335 + flow * 0.58);
+    detail = heads * 2.0 - 1.0;
+    if (highDetail) {
+      vec4 tips = texture(uBillowTex, (pos.zxy + 0.35 * warp.zxy) * 0.0104 + flow.zxy * 1.42);
+      vec4 tip = tips.yzxw * 2.0 - 1.0;
+      detail.xyz += tip.xyz * nearWeight * 0.97;
+      detail.w += tip.w * nearWeight * (0.61 + 0.13 * turbFreq);
+      // A gust at the camera can ruffle nearby filaments, never the wall
+      // behind them. Fade the displacement, keeping the noise phase fixed.
+      if (distToCam < 540.0 && d < 0.55) {
+        float edge = (1.0 - smoothstep(190.0, 540.0, distToCam)) * (1.0 - smoothstep(0.22, 0.55, d));
+        float gust = (1.0 - smoothstep(18.0, 140.0, distToCam)) * min(uFlow.w, 1.6);
+        vec3 loose = pos + warp * (0.21 * gust);
+        vec4 tuft = texture(uBillowTex, loose * 0.024 + flow * 2.7) * 2.0 - 1.0;
+        detail += tuft * vec4(0.61, 0.61, 0.61, 0.38) * edge;
+      }
     }
-    if (mammatusCue > 0.04) {
-      float lobeBump = smoothstep(0.22, 0.78, microFloret);
-      smokeComposite = mix(smokeComposite, lobeBump * 0.82 + fineCrease * 0.18, clamp(mammatusCue * 0.72, 0.0, 0.72));
+    // Fill the gap between 75 m heads and 24 m tips on upper banks.
+    // These lobes are wider than they are tall so grazing rays keep
+    // resolving them after the fine tips have faded.
+    float crest = upperBank * (1.0 - 0.7 * nearWeight) * (1.0 - smoothstep(0.22, 0.59, d));
+    if (crest > 0.0) {
+      vec3 uvw = pos.yzx * vec3(0.0084, 0.0054, 0.0054) + flow.yzx;
+      vec4 lobe = texture(uBillowTex, uvw).zxyw * 2.0 - 1.0;
+      detail += lobe * vec4(0.91, 1.28, 0.91, 0.56) * crest;
     }
-
-    float edgeWeight = 1.0 - smoothstep(0.0, 0.78, d);
-    float lentSmoothErode = 1.0 - lenticularCue * 0.64;
-    float erodeStrength = (0.70 + 0.24 * curlStrength + 0.14 * vorticity1) * (0.28 + 0.72 * edgeWeight) * lentSmoothErode;
-    d = d - (1.0 - smokeComposite) * erodeStrength;
-
-    float internalMod = mix(0.52, 1.48, smokeComposite * 0.50 + fineCrease * 0.50);
-    d *= mix(1.0, internalMod, 0.66 * (1.0 - lenticularCue * 0.48));
-
-    detailAO = mix(0.28, 1.38, smokeComposite * 0.46 + fineCrease * 0.54);
-    if (mammatusCue > 0.04) {
-      // Deep dark clefts between plump hanging velvety storm pouches!
-      float lobeCrevice = smoothstep(0.08, 0.44, microFloret);
-      detailAO = mix(detailAO, mix(0.16, 1.24, lobeCrevice), clamp(mammatusCue * 0.74, 0.0, 0.74));
-    } else if (lenticularCue > 0.04) {
-      detailAO = mix(detailAO, mix(0.76, 1.26, det1.b), clamp(lenticularCue * 0.65, 0.0, 0.65));
+    // Wind-combed ice fibres stay anchored even as shear varies.
+    if (cirrusMode > 0.1) {
+      vec3 ice = vec3(p.x, p.y, p.z + 0.20 * p.x) * vec3(0.00095, 0.0048, 0.0056);
+      float fibre = texture(uDetailTex, ice + flow * 0.38).b;
+      detail.w += (fibre - 0.58) * 2.4 * smoothstep(0.1, 0.8, cirrusMode);
     }
-    wispCue = clamp(
-      (1.0 - smoothstep(0.01, 0.28, d)) * 0.78
-      + vorticity1 * 0.34
-      + cirrusMode * 0.45
-      + anvilCue * 0.48
-      + lenticularCue * 0.42
-      + waveCue * 0.38,
-      0.0,
-      1.0
-    );
-  } else if (distToCam < 1700.0) {
-    float farFade = 1.0 - smoothstep(950.0, 1700.0, distToCam);
-    vec4 midDet = texture(uDetailTex, q * 0.0034);
-    float farGran = mix(midDet.g * 0.5 + midDet.a * 0.5, midDet.r * 0.55 + midDet.a * 0.45, clamp(morphCue.y * 0.75 + mammatusCue * 0.55, 0.0, 1.0));
-    d = d - (1.0 - farGran) * 0.28 * farFade * (1.0 - smoothstep(0.0, 0.75, d)) * (1.0 - lenticularCue * 0.60);
-    detailAO = mix(0.52, 1.18, mix(0.65, farGran, farFade));
+    detail *= mediumWeight * cellStrength;
   }
+
+  // Let bright lobes push out of the body while the valleys recede.
+  // Roll the outer density down gently so the last wisps transmit light.
+  float edgeWeight = 1.0 - smoothstep(0.13, 0.57, d);
+  float erosion = (0.16 - 0.39 * detail.w) * (0.28 + 0.72 * edgeWeight)
+                * (1.0 - 0.58 * lenticularCue);
+  float tuftGrowth = fringe * smoothstep(0.12, 0.72, detail.w);
+  d += edgeWeight * tuftGrowth - max(0.012, erosion);
+  d *= smoothstep(0.0, 0.14, d);
+  d *= 1.0 + edgeWeight * (0.42 + 0.36 * detail.w) * cellStrength;
+
+  sunSlope = clamp(dot(detail.xyz, uSunDir) * 1.68, -0.92, 0.92);
+  detailAO = clamp(0.87 + 0.72 * detail.w + 0.59 * detail.y, 0.24, 1.56);
+  wispCue = clamp(wispCue + (1.0 - smoothstep(0.02, 0.22, d)) * 0.33, 0.0, 1.0);
 
   return max(0.0, d) * 1.42 * uDensityScale;
 }
+
+float cloudExtinction(float density, float distanceAlongRay) {
+  return density * 0.058 * mix(1.0, 0.76, smoothstep(800.0, 2400.0, distanceAlongRay));
+}
+`;
+
+// Evaluate the same advected cloud field at ribbon endpoints. Stopping at
+// the actual channel keeps a clear strike visible against a cloudy sky.
+export const LIGHTNING_OCCLUSION_VERT = /* glsl */ `
+${CLOUD_FIELD}
+${CLOUD_DENSITY}
+float boltOpticalDepth(vec3 endpoint) {
+  vec3 ray = endpoint - uCameraPos;
+  float range = length(ray);
+  float stepSize = range / 28.0;
+  float tau = 0.0;
+  // Fixed fractions keep neighbouring endpoints and shared joints coherent.
+  for (int i = 0; i < 28; ++i) {
+    float f = (float(i) + 0.5) / 28.0;
+    float t = f * range;
+    vec3 wp = uCameraPos + uWorldOffset + ray * f;
+    float strata, band, upper, ao, slope, wisp;
+    vec4 morph, weather;
+    float d = sampleCloudDensity(wp, t, t < 880.0, strata, band, upper, ao, slope, wisp, morph, weather);
+    tau += cloudExtinction(d, t) * smoothstep(0.6, 5.5, t) * stepSize;
+    if (tau >= 9.0) return 9.0;
+  }
+  return tau;
+}
+`;
+
+export const VOLUMETRIC_CLOUDS_FRAG = /* glsl */ `
+${CLOUD_FIELD}
+${CLOUD_DENSITY}
+${SHADOW_LOOKUP}
+uniform sampler3D uBoltLightTex;
+uniform int uLightningCount;
+uniform ivec4 uBoltChannels;
+in vec2 vUv;
+layout(location = 0) out vec4 fragColor;
+layout(location = 1) out vec4 fragMeta;
 
 // ============================================================================
 // Layered 3D Curl-Textured Valley Mist Banks (1–2 reads, skipped in high stratosphere!)
@@ -846,7 +918,7 @@ float sampleVolumetricFogBank(vec3 wp, float distToCam, out float fogWispCue) {
   fogWispCue = 0.5;
   float effFog = uFogBankDensity * (0.40 + 0.60 * clamp(uFxMult, 0.0, 1.8));
   float stratCut = 1.0 - smoothstep(260.0, 560.0, wp.y);
-  if (effFog <= 0.14 || stratCut <= 0.02 || distToCam < 14.0 || distToCam > 1100.0) return 0.0;
+  if (effFog <= 0.14 || stratCut <= 0.02 || distToCam > 1100.0) return 0.0;
 
   float t = uFlowTime * 0.022;
   vec3 fp = wp + vec3(-t * 153.0, t * 4.2, -t * 36.0);
@@ -856,30 +928,23 @@ float sampleVolumetricFogBank(vec3 wp, float distToCam, out float fogWispCue) {
   float layerMask = smoothstep(0.28, 0.88, valleyWave);
   if (layerMask <= 0.01) return 0.0;
 
-  vec4 fMacro = texture(uShapeTex, vec3(fp.x * 0.00054, fp.y * 0.00168, fp.z * 0.00054));
-  float bankShape = fMacro.g * 0.54 + fMacro.b * 0.46;
+  vec4 fMacro = texture(uShapeTex, fp * vec3(0.00064, 0.00084, 0.00064));
+  float bankShape = fMacro.r * 0.64 + fMacro.g * 0.24 + fMacro.b * 0.12;
   float bankDensity = smoothstep(0.40, 0.84, bankShape) * layerMask;
   if (bankDensity <= 0.002) return 0.0;
 
+  // Advect the near wisps through the bank in 3D. They share its lighting,
+  // depth cutoff and wind. Only occupied foreground samples need detail.
   fogWispCue = bankShape;
-  float distEnv = smoothstep(14.0, 62.0, distToCam) * (1.0 - smoothstep(780.0, 1100.0, distToCam));
+  if (distToCam < 156.0) {
+    float close = 1.0 - smoothstep(48.0, 156.0, distToCam);
+    vec4 vapour = texture(uDetailTex, fp * 0.006 + t * vec3(-0.41, 0.19, 0.26));
+    float tuft = smoothstep(0.25, 0.79, dot(vapour.rga, vec3(0.58, 0.24, 0.18)));
+    bankDensity *= mix(1.0, 0.35 + 2.1 * tuft, close);
+    fogWispCue = mix(bankShape, tuft, close * 0.56);
+  }
+  float distEnv = smoothstep(2.0, 18.0, distToCam) * (1.0 - smoothstep(780.0, 1100.0, distToCam));
   return bankDensity * effFog * distEnv * stratCut;
-}
-
-// ============================================================================
-// Lean Multi-Scale Light March toward Sun (ZERO Full-Detail Re-Evaluation!)
-// - Step 0: Fast directional detail derivative for crisp cauliflower sun-facing relief
-// - Steps 1..N: Lean 2-tap macro self-shadowing
-// - Far Shadow: Mile-wide 2D macro weather shadow cast from distant 1.3km thunderheads!
-// ============================================================================
-// The local gradient needs a fresh sample at every cloud step. The longer
-// light ray can be shared by nearby steps without flattening fine relief.
-float microRelief(vec3 wp, float distToCam, float density) {
-  if (distToCam >= 720.0) return density;
-  vec3 flow = vec3(0.46, 0.09, -0.24) * (uFlowTime * 0.018);
-  float freq = uTurbulenceFreq * (0.76 + 0.24 * clamp(uTurbulenceMult, 0.3, 2.2));
-  vec4 tap = texture(uDetailTex, (wp + uSunDir * 10.5) * (0.0068 * freq) + flow * 0.66);
-  return density * mix(0.42, 1.48, tap.r * 0.52 + tap.a * 0.48);
 }
 
 // ============================================================================
@@ -973,7 +1038,12 @@ vec3 sampleIceHalo(vec3 rd, float sunAtten) {
   float eP = elevY / 0.018;
   float parhelic = exp(-(eP * eP)) * smoothstep(0.78, 0.96, cosGamma) * 0.14;
 
-  float mistMod = 0.78 + 0.22 * texture(uShapeTex, vec3(rd.x * 2.2, rd.y * 3.8, rd.z * 2.2)).b;
+  // The refraction angle stays fixed, but the crystal layer drifts through
+  // the sightline. Break the ring into arcs wherever the ice thins out.
+  vec3 sheet = rd * vec3(0.85, 1.45, 0.85) + vec3(-0.008, 0.001, 0.003) * cloudTime();
+  vec4 ice = texture(uShapeTex, sheet);
+  float cover = smoothstep(0.28, 0.74, mix(ice.b, ice.a, 0.38));
+  float mistMod = mix(0.16, 1.02, cover) * (1.0 - 0.32 * min(uRainVeil, 1.0));
   vec3 sunTint = mix(vec3(1.0), normalize(max(uSunColor, vec3(0.01))) * 1.4, 0.45);
   return (halo22 + sunDogs + upperArc + vec3(parhelic)) * sunTint * mistMod * strength;
 }
@@ -1174,14 +1244,16 @@ vec3 sampleAtmosphericBackdrop(vec3 rd, float jitter, float frontAlign, float st
   float clearSpaceMask = (1.0 - max(smoothstep(0.45, 1.15, uAuroraStrength) * 0.72, twilightSharp * 0.96)) * (1.0 - abyssDepth * 0.85);
   if (clearSpaceMask > 0.03 && up > -0.05) {
     vec3 cirrusCoord = vec3(
-      (rd.x * 0.84 + rd.z * 0.54) * 1.75 + sin(rd.y * 5.2 + uTime * 0.012) * 0.34 + uTime * 0.0020,
+      (rd.x * 0.84 + rd.z * 0.54) * 1.75 + sin(rd.y * 5.2 + cloudTime() * 0.012) * 0.34 + cloudTime() * 0.0020,
       rd.y * 3.8,
-      (-rd.x * 0.54 + rd.z * 0.84) * 2.15 - uTime * 0.0012
+      (-rd.x * 0.54 + rd.z * 0.84) * 2.15 - cloudTime() * 0.0012
     );
     vec4 farSample = texture(uShapeTex, cirrusCoord);
     float fineCirrus = texture(uDetailTex, cirrusCoord * 2.8).b;
-    float cirrusWeight = (0.22 + 0.42 * clamp(uCirrusStreaks + uRibbonShearStrength * 0.30, 0.0, 1.5)) * clearSpaceMask;
-    float cirrusStreak = smoothstep(0.44, 0.86, farSample.b * 0.60 + fineCirrus * 0.40) * smoothstep(-0.02, 0.36, up);
+    // Break up the high veil into separated wisps above the banks.
+    float cirrusWeight = (0.14 + 0.34 * clamp(uCirrusStreaks + uRibbonShearStrength * 0.30, 0.0, 1.5)) * clearSpaceMask;
+    float cirrusStreak = smoothstep(0.39, 0.88, farSample.b * 0.42 + fineCirrus * 0.26 + farSample.a * 0.32)
+                       * smoothstep(0.02, 0.42, up);
     vec3 cirrusCol = mix(effHorizon * 0.94, uCloudLit * 1.14, 0.68);
     sky = mix(sky, cirrusCol, clamp(cirrusStreak * cirrusWeight * (1.0 - uStormIntensity * 0.36), 0.0, 0.68));
   }
@@ -1189,7 +1261,7 @@ vec3 sampleAtmosphericBackdrop(vec3 rd, float jitter, float frontAlign, float st
   // Distant painted NASA Juno cloud belts stretching to the horizon
   float beltUpperFade = (1.0 - smoothstep(mix(0.14, -0.01, twilightSharp), mix(0.54, 0.06, twilightSharp), up)) * (1.0 - abyssDepth * 0.72);
   if (beltUpperFade > 0.01) {
-    vec4 beltSample = texture(uShapeTex, vec3(rd.x * 2.1 + uTime * 0.002, rd.y * 3.2, rd.z * 2.1));
+    vec4 beltSample = texture(uShapeTex, vec3(rd.x * 2.1 + cloudTime() * 0.002, rd.y * 3.2, rd.z * 2.1));
     float farBeltWave = 0.5 + 0.5 * sin(rd.y * 16.0 + beltSample.a * 4.0 + sin(rd.x * 3.5) * 0.85);
     float farBelt = smoothstep(0.24, 0.78, beltSample.g * 0.62 + farBeltWave * 0.38);
     vec3 beltCol = mix(uCloudShadow * 1.35, mix(uCloudMid * 0.88, uCloudLit * 0.92, farBeltWave), beltSample.g);
@@ -1203,24 +1275,23 @@ vec3 sampleAtmosphericBackdrop(vec3 rd, float jitter, float frontAlign, float st
   if (up < 0.01) {
     float abyssMask = 1.0 - smoothstep(mix(-0.62, -0.14, stratFactor), -0.004, up);
     vec2 floorProj = rd.xz / max(0.16, -up + 0.14);
-    vec2 camShift = (uCameraPos.xz + uWorldOffset.xz) * 0.000045;
-    vec4 floorWeather = texture(uWeatherTex, (floorProj * 0.24 + camShift) + vec2(uTime * 0.0008, 0.0));
-    vec3 eddyCurl = (texture(uCurlTex, vec3(floorProj.x * 0.24 + uTime * 0.003, 0.35, floorProj.y * 0.24)).rgb - 0.5) * 1.45;
-    vec2 fp = floorProj + eddyCurl.xz * 0.55;
-
-    float curvedBands = 0.5 + 0.5 * sin(fp.y * 4.6 + floorWeather.g * 6.5 + eddyCurl.y * 2.6 - uTime * 0.03);
-    float ovalEddy = smoothstep(0.56, 0.90, floorWeather.r);
-    float swirlSpiral = 0.5 + 0.5 * sin(length(fp * 2.8) * 5.0 + floorWeather.g * 8.0 + eddyCurl.x * 3.8);
-    float floorDetail = texture(uDetailTex, vec3(fp.x * 0.82, 0.5, fp.y * 0.82)).a;
-
-    // In High Stratosphere, the planetary floor below is bright sunlit NASA Juno cloud tops!
-    // In Deep Abyss, it turns into dark storm-indigo with faint deep geothermal amber-crimson underglow!
-    vec3 litJunoFloor = mix(uCloudMid * 0.95, uCloudLit * 1.06, smoothstep(0.18, 0.85, curvedBands * 0.62 + floorWeather.b * 0.38));
-    vec3 eddyTint = mix(uCloudMid * 0.86, mix(uAccentColor * 0.92, uCloudLit * 0.96, swirlSpiral), 0.35 + 0.45 * ovalEddy);
-    vec3 sunlitFloor = mix(litJunoFloor, eddyTint, clamp(ovalEddy * 0.72 + floorDetail * 0.22, 0.0, 0.82));
-
-    vec3 deepShadowFloor = mix(effAbyss * 0.90, mix(uCloudShadow * 1.15, uCloudMid * 0.46, curvedBands * floorDetail), 0.72);
-    vec3 floorCol = mix(deepShadowFloor, sunlitFloor, clamp(0.32 + stratFactor * 0.68, 0.0, 1.0));
+    // Beyond the end of the march, carry the same weather and billow
+    // shapes into the haze. Project the drift and camera motion together.
+    vec2 offset = uCameraPos.xz + uWorldOffset.xz - cloudTime() * vec2(1.8, 0.44);
+    vec2 deck = floorProj * (2700.0 + 0.55 * uAltitudeY) + offset;
+    vec4 floorWeather = texture(uWeatherTex, deck * WEATHER_INV_SCALE);
+    vec3 fp = vec3(deck.x, -1550.0, deck.y) * SHAPE_FREQUENCY;
+    fp.y += (floorWeather.a - 0.5) * 0.28;
+    vec4 billow = texture(uShapeTex, fp);
+    float sunSide = texture(uShapeTex, fp + uSunDir * 0.024).r;
+    float floorDetail = texture(uDetailTex, fp * 3.6).a;
+    float rise = smoothstep(0.26, 0.77, dot(billow.rg, vec2(0.52, 0.20)) + 0.28 * floorWeather.b);
+    float slope = clamp(0.47 + (billow.r - sunSide) * 2.2 + (floorDetail - 0.5) * 0.28, 0.0, 1.0);
+    vec3 trough = mix(effAbyss, uCloudShadow, 0.68);
+    vec3 sunlitFloor = mix(uCloudMid, uCloudLit, 0.32 * floorWeather.g + 0.64 * slope);
+    vec3 floorCol = mix(trough, sunlitFloor, (0.08 + 0.40 * rise + 0.52 * rise * slope)
+                       * mix(0.32, 1.0, stratFactor));
+    floorCol = mix(floorCol, effHorizon * 0.38, 0.18 * (1.0 - abyssDepth));
     if (eAmt > 0.005) {
       // Sweeping dark Galilean moon umbra shadow blotch + burnt-copper penumbra rim across planetary cloud ocean below!
       float eDirLen2 = dot(uEclipseDir, uEclipseDir);
@@ -1328,15 +1399,12 @@ void main() {
   float sunAltitudeAtten = mix(1.0, 0.05, abyssDepth);
   float lightningAbyssBoost = 1.0 + abyssDepth * 0.95;
 
-  // Vary the integration locations inside the ray, never the output color.
-  // An integer hash avoids a repeating texture or regular diagonal lattice.
-  uvec2 pixel = uvec2(gl_FragCoord.xy);
-  uint seed = pixel.x + pixel.y * 65536u;
-  seed = seed * 747796405u + 2891336453u;
-  uint word = ((seed >> ((seed >> 28u) + 4u)) ^ seed) * 277803737u;
-  word = (word >> 22u) ^ word;
-  float rayPhase = fract(float(word & 65535u) / 65536.0 + uSamplePhase);
-  float auroraJitter = fract(float(word >> 16u) / 65536.0 + uSamplePhase);
+  // A 2x2 footprint visits all four quarters of every interval. Keep
+  // these positions fixed across frames. CLOUD_TAA_FRAG reconstructs
+  // the four phases together before any temporal filtering.
+  ivec2 pixel = ivec2(gl_FragCoord.xy);
+  int quarter = ((pixel.x ^ pixel.y) & 1) * 2 + (pixel.y & 1);
+  float rayPhase = (float(quarter) + 0.5) * 0.25;
 
   float cosTheta = dot(rd, uSunDir);
   float hgSharp = min(hgPhase(cosTheta, 0.85), 1.75);
@@ -1364,7 +1432,7 @@ void main() {
     smoothstep(0.85, 1.38, uStarFieldStrength) * (1.0 - smoothstep(0.25, 0.75, uAuroraStrength)),
     stratFactor * 0.98
   );
-  float aerialStrength = (0.00013 + uHazeAmount * 0.00024) * (1.0 - twilightSkyClear * 0.78) * (1.0 + abyssDepth * 0.45);
+  float aerialStrength = (0.00022 + uHazeAmount * 0.00024) * (1.0 - twilightSkyClear * 0.78) * (1.0 + abyssDepth * 0.45);
   vec3 aerialBeta = vec3(0.82, 0.96, 1.26) * aerialStrength;
   vec3 horizonAerialCol = mix(uFogColor * 0.72, uSkyHorizon * 0.66, 0.42) * mix(1.0, 0.16, abyssDepth);
   if (uEclipseAmount > 0.005) {
@@ -1377,39 +1445,33 @@ void main() {
 
   float weightedDistSum = 0.0;
   float weightSum = 0.0;
+  float crestCoverage = 0.0;
   float nearCloudDensity = 0.0;
+  const float opacityCutoff = 0.018;
 
   // Fast stratospheric ray skip: if camera is high in space looking upward above cloud tops, skip empty march!
   bool skipSpaceRay = (uAltitudeY > 820.0 && rd.y > 0.02);
 
-  float t = 0.8 + rayPhase * 2.4;
-  float fineBaseStep = 7.8;
-  int emptyStreak = 0;
-  int farCloudSteps = 0;
+  // All rays share the same interval boundaries, independent of density.
+  // A wisp crossing a threshold must not move the rest of the samples.
+  // At 79 reference steps the coarsest preset still spans the full 4.6 km.
+  float start = 0.0;
+  float stride = 79.0 / float(uMaxSteps);
   float airPhase = 0.036 + 0.28 * min(hgPhase(cosTheta, 0.78), 1.65);
 
   vec3 globalStormTint = vec3(0.0);
-  for (int l = 0; l < 4; l++) {
+  for (int l = 0; l < uLightningCount; l++) {
     if (uLightningPos[l].w > 0.01) {
       globalStormTint += uLightningCol[l] * min(uLightningPos[l].w, 20.0) * (0.0012 * lightningAbyssBoost);
     }
   }
 
   for (int i = 0; i < 84; i++) {
-    if (skipSpaceRay || i >= uMaxSteps || t >= maxMarchDist || transmittance < 0.018) break;
-
-    float nearStep = mix(2.8, fineBaseStep, smoothstep(10.0, 38.0, t));
-    bool isEmptyAir = (emptyStreak >= 2);
-    // Tighten in-cloud step growth when grazing downward over stratospheric cloud tops -> ZERO horizontal terracing!
-    float grazingTight = (stratFactor > 0.15 && rd.y < -0.02 && !isEmptyAir) ? 0.56 : 1.0;
-    float farGrow = isEmptyAir
-      ? (1.0 + t * 0.0024 + max(0.0, t - 620.0) * 0.0060)
-      : (1.0 + t * 0.0014 * grazingTight + max(0.0, t - 1200.0) * 0.0034 * grazingTight);
-    float fineStep = nearStep * farGrow;
-    float stepMult = isEmptyAir ? mix(2.85, 3.65, smoothstep(3.0, 4.0, float(emptyStreak))) : 1.0;
-    float stepSize = min(fineStep * stepMult, maxMarchDist - t);
-    if (stepSize <= 0.2) break;
-
+    if (skipSpaceRay || i >= uMaxSteps || start >= maxMarchDist || transmittance < opacityCutoff) break;
+    float farDistance = max(0.0, start - 280.0);
+    float base = mix(3.8, 8.0, smoothstep(4.0, 34.0, start));
+    float stepSize = min((base + 0.030 * start + 0.000021 * farDistance * farDistance) * stride, maxMarchDist - start);
+    float t = start + rayPhase * stepSize;
     vec3 localPos = rd * t;
     vec3 worldPos = uCameraPos + uWorldOffset + localPos;
 
@@ -1418,35 +1480,19 @@ void main() {
 
     float strataFactor = 0.5;
     float bandTintCue = 0.5;
+    float upperBank;
     float detailAO = 1.0;
+    float sunSlope = 0.0;
     float wispCue = 0.5;
     vec4 morphCue = vec4(0.0);
     vec4 weatherSample = vec4(0.5);
-    bool useDetail = (t < 880.0 && !isEmptyAir);
     float density = sampleCloudDensity(
-      worldPos, t, useDetail,
-      strataFactor, bandTintCue, detailAO, wispCue, morphCue, weatherSample
+      worldPos, t, t < 880.0,
+      strataFactor, bandTintCue, upperBank, detailAO, sunSlope, wispCue, morphCue, weatherSample
     );
 
     if (t < 32.0 && density > 0.01) {
       nearCloudDensity = max(nearCloudDensity, clamp(density * 1.25 * (1.0 - t / 32.0), 0.0, 1.0));
-    }
-
-    if (t > 1800.0 && density > 0.003) {
-      farCloudSteps++;
-      if (farCloudSteps > 6) break;
-    }
-
-    if (density > 0.003 && isEmptyAir) {
-      t = max(0.8, t - stepSize * 0.72);
-      emptyStreak = 0;
-      continue;
-    }
-
-    if (density <= 0.0018) {
-      emptyStreak = min(emptyStreak + 1, 4);
-    } else {
-      emptyStreak = 0;
     }
 
     float nearFade = smoothstep(0.6, 5.5, t);
@@ -1477,8 +1523,7 @@ void main() {
     }
 
     float inCloudExtBoost = 1.0 + smoothstep(0.18, 0.78, nearCloudDensity) * 0.34 * (1.0 - smoothstep(18.0, 95.0, t));
-    float farExtAA = mix(1.0, 0.76, smoothstep(800.0, 2400.0, t));
-    float sigmaT = density * (0.058 * inCloudExtBoost * farExtAA) + fogBank * 0.0062 + ambientHaze * 0.014;
+    float sigmaT = cloudExtinction(density, t) * inCloudExtBoost + fogBank * 0.0062 + ambientHaze * 0.014;
 
     if (sigmaT > 0.000004) {
       float stepTrans = exp(-sigmaT * stepSize);
@@ -1493,15 +1538,28 @@ void main() {
       // Localized Glowing Storm-Lantern Illumination from Active HDR Lightning Superbolts
       vec3 lightningLight = vec3(0.0);
       float mamBoltBoost = 1.0 + morphCue.w * 1.48;
-      for (int l = 0; l < 4; l++) {
+      for (int l = 0; l < uLightningCount; l++) {
         float lInt = uLightningPos[l].w;
         if (lInt > 0.01) {
           vec3 toBolt = uLightningPos[l].xyz - localPos;
           float d2 = dot(toBolt, toBolt);
           float normInt = min(lInt, 22.0) * 0.056 * lightningAbyssBoost * mamBoltBoost;
-          float coreFlash = normInt * 2.35 / (1.0 + d2 * 0.000052);
-          float lantern = normInt * 0.68 / (1.0 + d2 * 0.0000088);
-          lightningLight += uLightningCol[l] * (coreFlash + lantern) * (0.09 + 1.50 * smoothstep(0.015, 0.34, density));
+          int channel = uBoltChannels[l];
+          if (channel >= 0) {
+            // Scatter at the cloud sample, not at the projected bolt. The
+            // view march naturally attenuates this through intervening banks.
+            if (density > 0.0022) {
+              vec3 uvw = 0.5 - toBolt / ${BOLT_VOLUME_SPAN.toFixed(1)};
+              float nearby = textureLod(uBoltLightTex, uvw, 0.0)[channel];
+              float scatter = 0.38 + 0.98 * smoothstep(0.004, 0.23, density);
+              lightningLight += uLightningCol[l] * normInt * nearby * scatter * 6.0;
+            }
+          } else {
+            // Sprites and bolides are still compact light sources.
+            float coreFlash = normInt * 2.35 / (1.0 + d2 * 0.000052);
+            float lantern = normInt * 0.68 / (1.0 + d2 * 0.0000088);
+            lightningLight += uLightningCol[l] * (coreFlash + lantern) * (0.09 + 1.50 * smoothstep(0.015, 0.34, density));
+          }
         }
       }
 
@@ -1518,30 +1576,28 @@ void main() {
       }
 
       bool needsShaft = cosTheta > 0.12 && t < 2100.0 && transmittance > 0.14 && sunAltitudeAtten > 0.08;
-      vec3 shadow = vec3(0.0);
+      vec4 shadow = vec4(0.0);
       if (density > 0.0022 || needsShaft) shadow = cloudShadow(worldPos, t);
       float farMacroShadow = shadow.b;
       vec3 localColor;
       if (density > 0.0022) {
-        float dSunMicro = microRelief(worldPos, t, density);
         float dSunMid = shadow.g;
-        float sunTau = (shadow.r + farMacroShadow * 28.0 + (t < 720.0 ? dSunMicro * 10.5 : 0.0)) * 0.050;
+        float dSunMicro = density * (1.0 - sunSlope * 0.72);
+        float sunTau = (shadow.r + farMacroShadow * 20.0 + dSunMicro * 10.5) * 0.043;
 
         // Per-sample altitude sun attenuation + Galilean Moon Eclipse umbra dimming (down to ~10%!)
         float sampleAbyss = 1.0 - smoothstep(-1180.0, -300.0, worldPos.y);
         float eclipseSunScale = mix(1.0, 0.10, eUmbra);
         float sampleSunVis = mix(1.0, 0.04, sampleAbyss) * (1.0 - uStormIntensity * 0.30) * eclipseSunScale;
 
-        // Smoothly damp high-frequency micro-slope beyond 500m..1350m to eliminate distant stippling
-        float microLod = 1.0 - smoothstep(480.0, 1380.0, t);
-        float granBoost = 1.0 + morphCue.y * 0.28 + morphCue.w * 0.34;
-        float microSlope = clamp((density - dSunMicro) * (2.65 * granBoost), -0.35, 1.0) * microLod;
+        float microSlope = sunSlope * smoothstep(0.01, 0.22, density);
         float macroSlope = clamp((density - dSunMid) * 1.55, -0.22, 1.0);
-        float reliefBoost = clamp(0.56 + 0.60 * microSlope + 0.38 * macroSlope, 0.22, 1.82);
+        float reliefBoost = clamp(0.62 + 0.86 * microSlope + 0.46 * macroSlope, 0.12, 1.85);
 
         // 4-Octave Chromatic Multiple Scattering (high-contrast NASA Juno / IMAX chiaroscuro!)
-        // Soften optical depth gently on translucent silky lenticular wave-lenses so they gleam rather than darken!
-        float effSunTau = mix(sunTau, sunTau * 0.54, clamp(morphCue.z * 0.80, 0.0, 0.80));
+        // Surface relief affects the first part of the light path. Distant
+        // blockers must still darken the face of a locally sunward lobe.
+        float effSunTau = (sunTau - min(1.75, sunTau) * 0.58 * microSlope) * (1.0 - morphCue.z * 0.16);
         float oct0 = exp(-effSunTau * 1.24);
         float oct1 = exp(-effSunTau * 0.42) * 0.44;
         float oct2 = exp(-effSunTau * 0.13) * 0.18;
@@ -1552,7 +1608,7 @@ void main() {
 
         // Blazing HDR silver-lining along thin sunlit cloud crests, anvil caps & gleaming lenticular disc rims!
         float rimThin = exp(-effSunTau * 0.68) * smoothstep(0.004, 0.24, density) * (0.60 + 0.74 * wispCue + 0.85 * morphCue.z);
-        float silverLining = rimThin * (pow(max(1e-5, cosTheta), 10.0) * (2.65 + morphCue.z * 2.55) + morphCue.z * 0.45);
+        float silverLining = rimThin * pow(max(1e-5, cosTheta), 10.0) * (2.35 + morphCue.z * 0.48);
 
         // Multi-band NASA Juno albedo: crisp ivory/ochre/terracotta strata on curved canyon walls!
         float albedoCue = clamp(
@@ -1585,7 +1641,7 @@ void main() {
         float litMix = smoothstep(0.06, 0.78, oct0 * reliefBoost + oct1 * 0.68 + morphCue.z * 0.24);
         vec3 shadowAlbedo = mix(uCloudShadow * 0.82, uCloudMid * 0.28, 0.18);
         if (morphCue.z > 0.06) {
-          shadowAlbedo = mix(shadowAlbedo, mix(uCloudMid * 0.74, uCloudLit * 0.66, 0.44), clamp(morphCue.z * 0.68, 0.0, 0.68));
+          shadowAlbedo = mix(shadowAlbedo, uCloudMid * 0.68, morphCue.z * 0.48);
         }
         vec3 cloudAlbedo = mix(shadowAlbedo, bandAlbedo, litMix);
 
@@ -1603,7 +1659,7 @@ void main() {
             cloudAlbedo * (oct0 * powderTerm * reliefBoost * directPhase * 1.54)
           + warmScatterCol * (oct1 * secondPhase * 0.94)
           + deepScatterCol * (oct2 * 0.36 + oct3 * 0.16)
-          + uCloudLit * silverLining
+          + uCloudLit * silverLining * (0.88 + 0.62 * microSlope)
         );
         if (ePenumbra > 0.01) {
           // Extra copper-rose eclipse rim glow along cloud silhouettes bordering the moving shadow cone
@@ -1622,8 +1678,12 @@ void main() {
           bottomBounce += vec3(0.56, 0.16, 0.05) * sampleAbyss * (1.0 - vertCue) * 0.48;
         }
         vec3 ambientLight = mix(bottomBounce, coolSkyCrevice * mix(0.88, 0.20, sampleAbyss), vertCue) * coreOcclusion * detailAO;
-        // Sky light reaches the shaded folds from above, opposite the warm forward scatter.
-        ambientLight += coolSkyCrevice * (1.0 - litMix) * detailAO * (1.0 - sampleAbyss) * 0.54;
+        // Keep the upward-facing shoulders legible on the night side of a
+        // bank, with diminishing sky bounce under overhangs and in the core.
+        float skyAccess = exp(-shadow.a * 5.2 - density * 1.25) * (0.82 + 0.48 * detailAO);
+        vec3 skyBounce = coolSkyCrevice * (1.0 - litMix) * detailAO * (1.0 - sampleAbyss);
+        ambientLight += skyBounce * (0.20 + 0.64 * skyAccess);
+        cloudAlbedo += vec3(0.028 + 0.15 * skyAccess) * (1.0 - litMix);
         if (uEclipseAmount > 0.005) {
           ambientLight *= mix(1.0, 0.30, eUmbra);
           ambientLight += vec3(0.32, 0.12, 0.06) * ePenumbra * (0.45 + 0.55 * vertCue) * (1.0 - sampleAbyss);
@@ -1696,19 +1756,25 @@ void main() {
       float stepWeight = transmittance * stepOpacity;
       weightedDistSum += t * stepWeight;
       weightSum += stepWeight;
+      // Only visible cloud contributes to the temporal filter, excluding haze.
+      crestCoverage += upperBank * stepWeight * smoothstep(0.0, 0.03, density);
 
       vec3 integScatter = localColor * stepOpacity;
       accumLight += transmittance * integScatter;
       transmittance *= stepTrans;
     }
 
-    t += stepSize;
+    start += stepSize;
   }
+
+  // A ray terminated inside an opaque bank still has a small integration
+  // residual. Letting it hit the HDR sun leaves a bright pinhole in the core.
+  transmittance *= smoothstep(opacityCutoff, 0.065, transmittance);
 
   // Composite infinite 3D Jovian atmospheric backdrop behind clouds for sky pixels
   float skyWeight = 0.0;
-  if (isSkyPixel) {
-    vec3 backdrop = sampleAtmosphericBackdrop(rd, auroraJitter, frontAlign, stratFactor, abyssDepth);
+  if (isSkyPixel && transmittance > 0.0) {
+    vec3 backdrop = sampleAtmosphericBackdrop(rd, rayPhase, frontAlign, stratFactor, abyssDepth);
     backdrop += globalStormTint;
     accumLight += transmittance * backdrop;
     skyWeight = transmittance;
@@ -1727,6 +1793,6 @@ void main() {
   fragColor = vec4(accumLight, transmittance);
   // Half floats cannot distinguish distant geometry from depth 1. Store
   // exact sky coverage so filtering this channel identifies silhouette edges.
-  fragMeta = vec4(clamp(weightedDist, 1.2, 4600.0), clamp(nearCloudDensity, 0.0, 1.0), isSkyPixel ? 1.0 : 0.0, 1.0);
+  fragMeta = vec4(clamp(weightedDist, 1.2, 4600.0), clamp(nearCloudDensity, 0.0, 1.0), isSkyPixel ? 1.0 : 0.0, crestCoverage);
 }
 `;
