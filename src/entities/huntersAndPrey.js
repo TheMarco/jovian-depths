@@ -1966,7 +1966,13 @@ export class HuntersAndPreySystem {
         _tmpMat4.compose(b.pos, _tmpQuat, _tmpScale);
         sh.instMesh.setMatrixAt(i, _tmpMat4);
 
-        sh.instMetaArray[i * 4 + 1] = b.alarm;
+        // A different pulse for each shoal, without changing the AI's alarm state.
+        const shimmerPhase = t * (s === 0 ? 4.5 : s === 1 ? 2.2 : 3.7) + b.phase * (s === 1 ? 1.0 : 2.0);
+        const shimmerAmp =
+          s === 0 ? 0.10 * b.alarm
+          : s === 1 ? 0.06 + 0.08 * b.alarm
+          : 0.05 * b.speedNorm + 0.10 * clamp(b.starburstTimer * 0.5, 0, 1);
+        sh.instMetaArray[i * 4 + 1] = clamp(b.alarm + Math.sin(shimmerPhase) * shimmerAmp, 0, 1.5);
         sh.instMetaArray[i * 4 + 2] = b.speedNorm;
 
         if (combinedFade > 0.15 && brx * brx + bry * bry + brz * brz < 540 * 540) {
@@ -2199,8 +2205,9 @@ export class HuntersAndPreySystem {
       const bu = d.bodyMat.uniforms;
       bu.uSpeedNorm.value = speedNorm;
       bu.uLungeFactor.value = d.lungeFactor;
-      bu.uStrikeFlash.value = d.strikeFlash;
-      bu.uTurnCurve.value = d.turnCurve;
+      // Let the light ebb, even during recovery.
+      bu.uStrikeFlash.value = d.strikeFlash * (1.0 + 0.10 * Math.sin(t * 9.0 + d.phase));
+      bu.uTurnCurve.value = d.turnCurve + Math.sin(t * 3.1 + d.phase) * (0.03 + d.lungeFactor * 0.05);
       bu.uPitchCurve.value = d.pitchCurve;
       bu.uSonarExcite.value = d.sonarExcite;
       bu.uScaleFade.value = d.edgeFade;
@@ -2211,7 +2218,8 @@ export class HuntersAndPreySystem {
       d.trailMat.uniforms.uBiomePresence.value = d.presence;
       _tmpBackDir.copy(d.dir).negate();
       _tmpTrailEmitter.copy(d.pos).addScaledVector(_tmpBackDir, renderScale * 0.34);
-      const trailEnergy = 0.38 + d.lungeFactor * 1.48 + d.strikeFlash * 1.35 + d.sonarExcite * 0.55;
+      const trailEnergy = (0.38 + d.lungeFactor * 1.48 + d.strikeFlash * 1.35 + d.sonarExcite * 0.55)
+        * (1.0 + d.lungeFactor * 0.12 * Math.sin(t * 6.0 + d.phase * 2.0));
       const trailWidthMult = 0.85 + d.lungeFactor * 0.78 + d.strikeFlash * 0.55;
       d.trail.pushSample(_tmpTrailEmitter, d.right, d.up, trailEnergy, trailWidthMult, safeDt, 0.042);
 
@@ -2468,8 +2476,9 @@ export class HuntersAndPreySystem {
         const bu = sr.bodyMat.uniforms;
         bu.uSpeedNorm.value = speedNorm;
         bu.uLungeFactor.value = sr.lungeFactor;
-        bu.uStrikeFlash.value = sr.strikeFlash;
-        bu.uBankAngle.value = sr.bankAngle;
+        bu.uStrikeFlash.value = sr.strikeFlash * (1.0 + 0.10 * Math.sin(t * 9.6 + sr.phase));
+        // The spiral tightens in small contractions during pursuit.
+        bu.uBankAngle.value = sr.bankAngle + Math.sin(t * 7.0 + sr.phase) * 0.045 * sr.lungeFactor;
         bu.uSonarExcite.value = sr.sonarExcite;
         bu.uScaleFade.value = sr.edgeFade;
         bu.uBiomePresence.value = sr.presence;

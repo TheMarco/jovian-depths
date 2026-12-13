@@ -123,6 +123,21 @@ function evalAffinity(weights, affinityArr) {
 // PROCEDURAL GEOMETRY BUILDER UTILITIES
 // ============================================================================
 
+// Chaikin subdivision of the meridian, including the deformation masks.
+// Splitting only around the circumference leaves steps visible in profile.
+function softenProfile(profile, passes = 2) {
+  for (let k = 0; k < passes; k++) {
+    const result = [profile[0]];
+    for (let j = 1; j < profile.length; j++) {
+      const a = profile[j - 1], b = profile[j];
+      result.push(a.map((v, i) => 0.75 * v + 0.25 * b[i]), a.map((v, i) => 0.25 * v + 0.75 * b[i]));
+    }
+    result.push(profile[profile.length - 1]);
+    profile = result;
+  }
+  return profile;
+}
+
 class MeshBuilder {
   constructor(extraAttrName, extraAttrSize) {
     this.positions = [];
@@ -155,13 +170,16 @@ class MeshBuilder {
 
   addTube(points, radii, radialSegs, extraFn) {
     const numPts = points.length;
+    const capSteps = 3;
+    radialSegs = Math.max(8, radialSegs);
     const baseVertex = this.vertexCount;
     const tangent = new THREE.Vector3();
     const uVec = new THREE.Vector3();
     const vVec = new THREE.Vector3();
     const fallbackUp = new THREE.Vector3(1, 0, 0);
 
-    for (let j = 0; j < numPts; j++) {
+    for (let ring = -capSteps; ring < numPts + capSteps; ring++) {
+      const j = clamp(ring, 0, numPts - 1);
       const p = points[j];
       if (j === 0) {
         tangent.subVectors(points[1], points[0]).normalize();
@@ -171,13 +189,20 @@ class MeshBuilder {
         tangent.subVectors(points[j + 1], points[j - 1]).normalize();
       }
 
-      if (Math.abs(tangent.x) > 0.9) fallbackUp.set(0, 0, 1);
-      else fallbackUp.set(1, 0, 0);
-
-      uVec.crossVectors(fallbackUp, tangent).normalize();
+      // Carry the previous cross section through the bend. Re-selecting a
+      // world axis mid-curve can flip the entire surface across one segment.
+      if (ring === -capSteps || Math.abs(uVec.dot(tangent)) > 0.999) {
+        if (Math.abs(tangent.x) > 0.9) fallbackUp.set(0, 0, 1);
+        else fallbackUp.set(1, 0, 0);
+        uVec.crossVectors(fallbackUp, tangent).normalize();
+      } else {
+        uVec.addScaledVector(tangent, -uVec.dot(tangent)).normalize();
+      }
       vVec.crossVectors(tangent, uVec).normalize();
 
-      const r = radii[j];
+      const cap = (ring - j) * Math.PI / (2 * capSteps);
+      const r = radii[j] * Math.cos(cap);
+      const along = radii[j] * Math.sin(cap);
       const vCoord = j / (numPts - 1);
       const ex = extraFn(vCoord, j);
 
@@ -186,15 +211,15 @@ class MeshBuilder {
         const angle = uCoord * TWO_PI;
         const cs = Math.cos(angle);
         const sn = Math.sin(angle);
-        const vx = p.x + (uVec.x * cs + vVec.x * sn) * r;
-        const vy = p.y + (uVec.y * cs + vVec.y * sn) * r;
-        const vz = p.z + (uVec.z * cs + vVec.z * sn) * r;
+        const vx = p.x + tangent.x * along + (uVec.x * cs + vVec.x * sn) * r;
+        const vy = p.y + tangent.y * along + (uVec.y * cs + vVec.y * sn) * r;
+        const vz = p.z + tangent.z * along + (uVec.z * cs + vVec.z * sn) * r;
         this.addVertex(vx, vy, vz, uCoord, vCoord, ex[0], ex[1], ex[2] || 0);
       }
     }
 
     const stride = radialSegs + 1;
-    for (let j = 0; j < numPts - 1; j++) {
+    for (let j = 0; j < numPts + 2 * capSteps - 1; j++) {
       for (let i = 0; i < radialSegs; i++) {
         const a = baseVertex + j * stride + i;
         this.addQuad(a, a + 1, a + stride, a + stride + 1);
@@ -233,11 +258,11 @@ function appendFloaterGillsAndRoots(b, yOffset, rScale, seedOffset) {
     { yTop: -0.560 + yOffset, rInner: 0.36 * rScale, rOuter: 0.535 * rScale, drop: 0.062, pleats: 54, phase: 0.92 },
   ];
 
-  const gillRadialSegs = 88;
+  const gillRadialSegs = 144;
   for (let tIdx = 0; tIdx < tiers.length; tIdx++) {
     const tier = tiers[tIdx];
     const ringBase = b.vertexCount;
-    const crossSec = [
+    const crossSec = softenProfile([
       [0.0, 0.010, 0.25],
       [0.45, 0.004, 0.58],
       [0.85, -0.016, 0.88],
@@ -245,7 +270,7 @@ function appendFloaterGillsAndRoots(b, yOffset, rScale, seedOffset) {
       [0.94, -0.062, 1.0],
       [0.58, -0.060, 0.72],
       [0.08, -0.048, 0.35],
-    ];
+    ], 1);
 
     for (let j = 0; j < crossSec.length; j++) {
       const [radialT, yOff, gillMask] = crossSec[j];
@@ -253,7 +278,7 @@ function appendFloaterGillsAndRoots(b, yOffset, rScale, seedOffset) {
       for (let i = 0; i <= gillRadialSegs; i++) {
         const u = i / gillRadialSegs;
         const theta = u * TWO_PI;
-        const pleat = Math.cos(theta * tier.pleats + tier.phase);
+        const pleat = Math.cos(theta * Math.round(tier.pleats / 3) + tier.phase);
         const macroRuffle = Math.sin(theta * 12.0 + tier.phase * 1.4);
         const rimFactor = radialT * radialT;
 
@@ -299,7 +324,7 @@ function appendFloaterGillsAndRoots(b, yOffset, rScale, seedOffset) {
 
 function createFloaterDomeGeometry(variantType = 'classic') {
   const b = new MeshBuilder('aPartMask', 3);
-  const radialSegs = 64;
+  const radialSegs = 144;
 
   let profile;
   let rScale = 1.0;
@@ -309,9 +334,9 @@ function createFloaterDomeGeometry(variantType = 'classic') {
     // Tall Fluted Cathedral Spire-Gasbag (regal elongated gothic dome!)
     rScale = 0.86;
     profile = [
-      [0.002, 1.28, 1.0, 0.0],
-      [0.055, 1.26, 0.9, 0.0],
-      [0.14, 1.18, 0.35, 0.0],
+      [0.0, 1.20, 1.0, 0.0],
+      [0.095, 1.20, 0.9, 0.0],
+      [0.18, 1.16, 0.35, 0.0],
       [0.26, 1.06, 0.0, 0.0],
       [0.40, 0.92, 0.0, 0.0],
       [0.54, 0.75, 0.0, 0.0],
@@ -376,6 +401,7 @@ function createFloaterDomeGeometry(variantType = 'classic') {
     ];
   }
 
+  profile = softenProfile(profile);
   const domeBase = b.vertexCount;
   for (let j = 0; j < profile.length; j++) {
     const [baseR, baseY, crownMask, waistMask] = profile[j];
@@ -389,16 +415,16 @@ function createFloaterDomeGeometry(variantType = 'classic') {
       let lobe;
       if (variantType === 'spire') {
         // 16 pronounced gothic cathedral flutes
-        lobe = 0.056 * Math.cos(theta * 16.0) * domeLobeAmp + 0.016 * Math.sin(theta * 8.0 + baseY * 2.0) * domeLobeAmp;
+        lobe = 0.034 * Math.cos(theta * 12.0) * domeLobeAmp + 0.016 * Math.sin(theta * 8.0 + baseY * 2.0) * domeLobeAmp;
       } else if (variantType === 'bellows') {
         // Stacked horizontal terraced bellows ribs + 10 armored radial plates
-        const bellowsRing = 0.055 * Math.sin(baseY * 26.0) * domeLobeAmp;
+        const bellowsRing = 0.036 * Math.sin(baseY * 18.0) * domeLobeAmp;
         lobe = bellowsRing + 0.036 * Math.cos(theta * 10.0) * domeLobeAmp;
       } else {
         lobe = 0.032 * Math.cos(theta * 12.0) * domeLobeAmp + 0.014 * Math.sin(theta * 5.0 + baseY * 2.2) * domeLobeAmp;
       }
 
-      const waistFolds = 0.034 * Math.cos(theta * 24.0) * waistMask;
+      const waistFolds = 0.021 * Math.cos(theta * 16.0) * waistMask;
       const r = baseR * (1.0 + lobe + waistFolds);
       const y = baseY + 0.010 * Math.cos(theta * 12.0) * waistMask;
 
@@ -446,8 +472,8 @@ function createFloaterTendrilGeometry() {
 
 function createMedusaGeometry(twinLobed = false) {
   const b = new MeshBuilder('aMedusaData', 3);
-  const radialSegs = 64;
-  const profile = [
+  const radialSegs = 160;
+  const profile = softenProfile([
     [0.003, 0.78, 0.0, 0.0],
     [0.24, 0.765, 0.0, 0.0],
     [0.50, 0.720, 0.0, 0.0],
@@ -467,7 +493,10 @@ function createMedusaGeometry(twinLobed = false) {
     [0.305, -1.780, 1.0, 0.74],
     [0.235, -2.180, 1.0, 0.90],
     [0.145, -2.520, 1.0, 1.0],
-  ];
+    [0.096, -2.525, 1.0, 1.0],
+    [0.081, -2.438, 1.0, 0.98],
+    [0.125, -2.215, 1.0, 0.91],
+  ]);
 
   const bellBase = b.vertexCount;
   for (let j = 0; j < profile.length; j++) {
@@ -506,21 +535,23 @@ function createMedusaGeometry(twinLobed = false) {
     const isOuter = s < 14;
     const ang = ((s % (isOuter ? 14 : 8)) / (isOuter ? 14 : 8)) * TWO_PI + (rng() - 0.5) * 0.22;
     const rStart = isOuter ? 0.52 + rng() * 0.16 : 0.34 + rng() * 0.12;
-    const yStart = isOuter ? -0.44 - rng() * 0.12 : -0.64 - rng() * 0.15;
-    const len = isOuter ? 2.25 + rng() * 1.15 : 2.55 + rng() * 1.2;
+    const yStart = isOuter ? -0.16 - rng() * 0.08 : -0.29 - rng() * 0.10;
+    const len = isOuter ? 2.08 + rng() * 0.96 : 2.34 + rng() * 0.96;
     const thick = isOuter ? 0.036 + rng() * 0.016 : 0.028 + rng() * 0.014;
     const seed = rng();
 
-    const segs = 32;
+    const segs = 72;
     const pts = [];
     const rads = [];
     for (let j = 0; j <= segs; j++) {
       const t = Math.sin(Math.PI * j / segs);
-      const rCurve = rStart * (0.68 + 0.32 * Math.exp(-t * 2.4)) + Math.sin(t * 4.5 + seed * 6.28) * 0.055 * t;
-      const twistAng = ang + 1.6 * j / segs + Math.sin(t * 2.6 + seed * 6.28) * 0.16 * t;
+      // Spread the two legs at the turn and carry a round tube around the
+      // bend. A narrow hairpin viewed edge-on reads like a pointed tine.
+      const rCurve = rStart * (1 - 0.20 * t + 0.32 * t ** 3) + 0.04 * Math.sin(t * 4 + seed * 6.28) * t;
+      const twistAng = ang + 1.03 * (1 - Math.cos(Math.PI * j / segs)) + 0.18 * Math.sin(t * 2.6 + seed * 6.28) * t;
       const lobeSplit = twinLobed ? Math.sign(Math.cos(ang)) * 0.18 * (1.0 - t * 0.4) : 0.0;
       pts.push(new THREE.Vector3(Math.cos(twistAng) * rCurve + lobeSplit, yStart - t * len, Math.sin(twistAng) * rCurve));
-      rads.push(Math.max(0.004, thick * Math.pow(1.0 - t * 0.85, 1.1)));
+      rads.push(thick * (0.95 - 0.52 * t + 0.24 * t ** 6));
     }
     b.addTube(pts, rads, 4, (t) => [1.0, Math.sin(Math.PI * t), seed]);
   }
@@ -908,7 +939,7 @@ function createRadiolarianShellGeometry() {
     const p1 = verts[edges[e][1]];
     const pts = [];
     const rads = [];
-    const segs = 4;
+    const segs = 9;
     for (let s = 0; s <= segs; s++) {
       const t = s / segs;
       const p = p0.clone().lerp(p1, t);
@@ -921,17 +952,16 @@ function createRadiolarianShellGeometry() {
     b.addTube(pts, rads, 4, (t) => [0.0, Math.pow(Math.abs(t - 0.5) * 2.0, 2.0) * 0.78, 0.0]);
   }
 
-  // Uneven crystalline vanes bend away from the shell. A few continue
-  // back to adjacent junctions as arches, never free-floating hoops.
+  // Bulbous growths emerge at the oldest junctions.
   for (let k = 0; k < 12; k++) {
     const root = verts[k];
     const tangent = new THREE.Vector3(-root.z, 0, root.x).normalize();
-    const reach = 0.27 + 0.19 * Math.sin(2.6 * k);
+    const reach = 0.13 + 0.072 * Math.sin(2.6 * k);
     const pts = [], rads = [];
     for (let j = 0; j <= 8; j++) {
       const t = j / 8;
-      pts.push(root.clone().multiplyScalar(1 + t * reach).addScaledVector(tangent, 0.24 * t * t));
-      rads.push(0.004 + 0.078 * (1 - t) ** 2);
+      pts.push(root.clone().multiplyScalar(1 + t * reach).addScaledVector(tangent, 0.085 * t * t));
+      rads.push(0.045 + 0.032 * (1 - t) ** 2 + 0.013 * smoothstep(0.38, 0.94, t));
     }
     b.addTube(pts, rads, 5, t => [0, 0.21 + 0.79 * t, 0]);
   }
@@ -968,8 +998,8 @@ function createCrownAnemoneGeometry() {
   const b = new MeshBuilder('aAlienData', 3); // x: ciliaMask, y: anchorHangT, z: ringAngleNorm
 
   // A. Sculpted Hollow Organic Torus Halo-Crown (majorR = 0.62, minorR = 0.135, open sky right through the center!)
-  const segU = 64;
-  const segV = 20;
+  const segU = 128;
+  const segV = 32;
   const torusBase = b.vertexCount;
   const majorR = 0.62;
   const minorR = 0.135;
@@ -1009,14 +1039,14 @@ function createCrownAnemoneGeometry() {
     const crownY = 0.045 * Math.sin(phi * 4.0);
     const pts = [];
     const rads = [];
-    const segs = 6;
+    const segs = 12;
     const tipR = k % 3 === 0 ? 0.21 : 0.29;
     for (let s = 0; s <= segs; s++) {
       const t = s / segs;
       const r = 0.50 + (tipR - 0.50) * t;
       const curveY = crownY + altY * (1.0 - t * 0.4) + Math.sin(t * Math.PI) * 0.035 * (k % 2 === 0 ? 1 : -1);
       pts.push(new THREE.Vector3(Math.cos(phi) * r, curveY, Math.sin(phi) * r));
-      rads.push(Math.max(0.004, 0.022 * (1.0 - t * 0.82)));
+      rads.push(0.013 + 0.01 * (1 - t) ** 2 + 0.005 * smoothstep(0.72, 1, t));
     }
     b.addTube(pts, rads, 4, (t) => [0.35 + 0.65 * t, 0.0, u]);
   }
@@ -1028,14 +1058,14 @@ function createCrownAnemoneGeometry() {
     const direction = k % 2 ? -1 : 1;
     const pts = [];
     const rads = [];
-    for (let i = 0; i <= 40; i++) {
-      const t = i / 40;
+    for (let i = 0; i <= 64; i++) {
+      const t = i / 64;
       const arch = Math.sin(t * Math.PI);
       const phi = TWO_PI * (k + 2 * t) / sectors;
-      const r = majorR + arch * (0.26 + 0.14 * Math.sin(2 * TWO_PI * t + k));
-      const y = 0.045 * Math.sin(phi * 4) + direction * arch * (0.58 + 0.18 * Math.cos(k * 3 + t * 4));
+      const r = majorR + arch * (0.29 + 0.082 * Math.sin(TWO_PI * t + k));
+      const y = 0.045 * Math.sin(phi * 4) + direction * arch * (0.58 + 0.12 * Math.cos(k * 3 + t * 4));
       pts.push(new THREE.Vector3(r * Math.cos(phi), y, r * Math.sin(phi)));
-      rads.push(0.011 + 0.026 * (1 - arch) + 0.019 * Math.pow(arch, 40));
+      rads.push(0.019 + 0.018 * (1 - arch) + 0.011 * Math.pow(arch, 8));
     }
     b.addTube(pts, rads, 5, t => [0, Math.sin(t * Math.PI), (k + 2 * t) / sectors]);
   }
@@ -1084,6 +1114,7 @@ export class JovianEcosystem {
       uFogColor: { value: new THREE.Color(0x8a6d52) },
       uHazeAmount: { value: 0.28 },
       uStormIntensity: { value: 0.35 },
+      uLocalGust: { value: new THREE.Vector3() },
       uBiolumMult: { value: 1.0 },
       uAccentColor: { value: new THREE.Color(0x6bd4ff) },
       uAuroraColorA: { value: new THREE.Color(0x22ff99) },
@@ -2007,6 +2038,8 @@ export class JovianEcosystem {
     const su = this.sharedUniforms;
     su.uTime.value = t;
     su.uStormIntensity.value = storm;
+    if (weather?.gust) su.uLocalGust.value.copy(weather.gust).multiplyScalar(1 / 30);
+    else su.uLocalGust.value.setScalar(0);
     su.uBiolumMult.value = bioMult;
 
     if (biome) {

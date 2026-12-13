@@ -761,6 +761,8 @@ export class HDRPipeline {
         uFogBankDensity: { value: 0.9 },
         uFlowTime: { value: 0.0 },
         uFlow: { value: new THREE.Vector4(1, 1, 0, 0) },
+        uWakeBody: { value: new THREE.Vector4(0, 0, 0, 0) },
+        uWakeFlow: { value: new THREE.Vector4(1, 0, 0, 0) },
         uCloudProfile: { value: new THREE.Vector4(0.25, 0.25, 0, 0) },
         uRainVeil: { value: 0 },
         uStormIntensity: { value: 0.45 },
@@ -1167,6 +1169,10 @@ export class HDRPipeline {
     cu.uFogBankDensity.value = b.fogBankDensity ?? 0.9;
     cu.uFlowTime.value = state.weather?.phase ?? state.time * state.windMultiplier;
     if (state.weather) cu.uFlow.value.copy(state.weather.flow);
+    if (state.weather?.wakeBody) {
+      cu.uWakeBody.value.copy(state.weather.wakeBody);
+      cu.uWakeFlow.value.copy(state.weather.wakeFlow);
+    } else cu.uWakeFlow.value.w = 0;
     if (state.weather?.cloudProfile) cu.uCloudProfile.value.copy(state.weather.cloudProfile);
     cu.uRainVeil.value = (state.weather?.density ?? b.rainDensity) * fxMult;
     cu.uStormIntensity.value = state.effectiveStorm;

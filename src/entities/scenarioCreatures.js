@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
 import { helixCrown, ionLattice, fluxSpire } from './alienForms.js';
+import { ColonyResponse } from './colonyResponse.js';
 
 // Three procedural lifeforms and the Galileo descent probe share the same
 // atmospheric scattering, sonar response and floating-origin coordinates.
@@ -37,6 +38,10 @@ uniform float uScTime;
 uniform float uScPhase;
 uniform float uScStorm;
 uniform float uScSonarExcite;
+uniform vec4 uScImpulse;
+uniform vec3 uScGust;
+attribute vec3 aTissue;
+varying vec3 vScTissue;
 varying vec3 vScWorldPos;
 varying vec3 vScWorldNormal;
 varying vec3 vScLocalPos;
@@ -49,26 +54,81 @@ vScWorldNormal = normalize(mat3(modelMatrix) * objectNormal);
 vScLocalPos = position;
 `;
 
-// Contraction travels through the whole colony, including the internal fibres.
-// Keep the same displacement at shared positions and tilt normals with the bend.
-const COLONY_MOTION = /* glsl */ `
-  float scCycle = uScTime * (0.61 + 0.12 * sin(uScPhase * 3.1)) + uScPhase;
-  float scSpin = uScPhase + uScTime * SC_RATE + 0.12 * sin(scCycle * 0.7);
+// A contraction travels around the braid rather than scaling the entire ring.
+// Evaluate in rest space so pigment and filaments stay attached through a turn.
+const CROWN_MOTION = /* glsl */ `
+  float scCycle = uScTime * (0.78 + 0.13 * sin(uScPhase * 3.1)) + uScPhase;
+  float scSpin = uScPhase + 0.036 * uScTime + 0.12 * sin(scCycle * 0.7);
   mat2 scTurn = mat2(cos(scSpin), sin(scSpin), -sin(scSpin), cos(scSpin));
-  float scWave = 7.6 * position.y - 1.8 * scCycle;
-  float scDrive = 0.041 + 0.032 * uScSonarExcite + 0.014 * uScStorm;
-  float scWidth = 1.0 + scDrive * sin(scWave);
-  float scHeight = 1.0 - 0.055 * sin(scCycle);
-  vec2 scBend = vec2(sin(scCycle), cos(0.73 * scCycle)) * (0.21 + 0.19 * uScStorm);
-  objectNormal.xz /= scWidth;
-  objectNormal.y = (objectNormal.y - dot(objectNormal.xz,
-    7.6 * scDrive * cos(scWave) * position.xz + 2.0 * position.y * scBend)) / scHeight;
-  objectNormal.SC_AXIS = scTurn * objectNormal.SC_AXIS;
+  float a = atan(position.y, position.x);
+  float drive = 2.0 * a - scCycle + 0.48 * sin(3.0 * a + uScPhase);
+  float wave = cos(drive);
+  float systole = 0.25 * (1.0 + wave) * (1.0 + wave);
+  float loose = aTissue.x;
+  float breath = sin(scCycle - aTissue.z - 1.7 * loose);
+  float growth = 0.055 * sin(3.0 * a + uScPhase) + 0.016 * cos(7.0 * a - 2.0 * uScPhase);
+  float radius = length(position.xy);
+  float recoil = uScImpulse.w;
+  float squeeze = (0.092 + 0.052 * uScSonarExcite) * systole;
+  vec3 scP = position;
+  scP.xy *= 1.0 + growth - squeeze - recoil * (0.055 + 0.15 * loose)
+    + 0.05 * loose * breath + 0.027 * sin(scCycle * 0.77);
+  scP.z += radius * (0.091 * sin(a + scCycle * 0.68) + 0.054 * wave)
+    + loose * (0.033 * breath + 0.009 * sin(5.0 * a + scCycle * 2.2 - loose));
+  objectNormal.xy -= objectNormal.z * (position.xy / max(radius, 0.01))
+    * (0.11 * wave + loose * 0.33 * breath);
+  scP.xy = scTurn * scP.xy;
+  objectNormal.xy = scTurn * objectNormal.xy;
+  vScTissue = vec3(loose, aTissue.y, smoothstep(0.35, 1.0, cos(drive + 0.63)));
 `;
-const COLONY_PULSE = /* glsl */ `
-  transformed.xz = position.xz * scWidth + scBend * position.y * position.y;
-  transformed.y *= scHeight;
-  transformed.SC_AXIS = scTurn * transformed.SC_AXIS;
+
+// The suspended sac beats before the shell. Only the lip of each valve
+// puckers, leaving the common boundaries of the twenty chambers watertight.
+const LATTICE_MOTION = /* glsl */ `
+  float cycle = uScTime * (1.42 + 0.21 * cos(uScPhase)) + uScPhase;
+  vec3 offset = position - vec3(-0.035, 0.034, 0.018);
+  float radius = length(offset);
+  float sac = 1.0 - smoothstep(0.11, 0.24, radius);
+  float beat = smoothstep(-0.34, 1.0, sin(cycle - 6.0 * radius));
+  float valve = sin(0.74 * cycle - aTissue.z + 3.2 * position.y);
+  float strain = (0.09 * valve - 0.14 * uScImpulse.w) * aTissue.x;
+  float swell = 0.14 * sac * beat + 0.038 * sin(cycle - radius * 9.0)
+    + 0.076 * sin(dot(position, vec3(6.0, 4.0, -5.0)) + uScPhase);
+  vec3 scP = position + offset * (swell + strain);
+  scP.y -= offset.y * (sac * 0.19 * beat + strain * 0.66);
+  float twist = 0.21 * sin(0.37 * cycle) + position.y * 0.45 * sin(0.68 * cycle) + strain;
+  mat2 turn = mat2(cos(twist), sin(twist), -sin(twist), cos(twist));
+  scP.xz = turn * scP.xz;
+  objectNormal.xz = turn * objectNormal.xz;
+  objectNormal.y *= 1.0 + sac * 0.19 * beat + strain * 0.66;
+  vScTissue = vec3(aTissue.x, aTissue.y, beat * (0.76 + 0.24 * valve));
+`;
+
+// Each spiral unfurls at its own rate. The wave takes time to reach the
+// unsupported fringe, while the central column stays in compression.
+const SPIRE_MOTION = /* glsl */ `
+  float cycle = uScTime * (1.03 + 0.12 * sin(uScPhase)) + uScPhase;
+  float edge = aTissue.x;
+  float wave = 8.4 * position.y - cycle;
+  float lift = sin(wave + aTissue.z - 1.6 * edge);
+  float flare = 1.0 + 0.068 * sin(wave) + edge * (0.18 * lift - 0.28 * uScImpulse.w);
+  float roll = uScPhase + 0.17 * uScTime + 0.27 * sin(wave * 0.52) + 0.24 * edge * lift;
+  mat2 turn = mat2(cos(roll), sin(roll), -sin(roll), cos(roll));
+  vec3 scP = position;
+  scP.xz = turn * position.xz * flare + vec2(sin(cycle), cos(0.63 * cycle)) * position.y * position.y * 0.23;
+  scP.y += 0.044 * edge * lift - 0.045 * position.y * cos(cycle);
+  objectNormal.xz = turn * objectNormal.xz / flare;
+  objectNormal.y -= dot(objectNormal.xz, scP.xz) * (0.57 * cos(wave) + edge * 1.51 * cos(wave + aTissue.z - 1.6 * edge));
+  mat2 lean = mat2(0.92866, -0.37092, 0.37092, 0.92866);
+  scP.xy = lean * scP.xy;
+  objectNormal.xy = lean * objectNormal.xy;
+  vScTissue = vec3(edge, aTissue.y, smoothstep(0.12, 1.0, sin(wave + 0.65)));
+`;
+
+const COLONY_DRAG = /* glsl */ `
+  // Convert a world-space gust to the rotated, uniformly scaled body's frame.
+  vec3 drag = (uScGust + uScImpulse.xyz) * mat3(modelMatrix) / max(0.001, length(modelMatrix[0].xyz));
+  transformed = scP + drag * (0.046 * aTissue.x + 0.09 * dot(scP, scP));
 `;
 
 const SC_FRAG_HEADER = /* glsl */ `
@@ -79,6 +139,9 @@ uniform float uScBiolumMult;
 uniform float uScSonarExcite;
 uniform float uScEdgeFade;
 uniform float uScBeaconPulse;
+uniform float uScSignal;
+uniform vec4 uScImpulse;
+varying vec3 vScTissue;
 uniform vec3 uScSunDir;
 uniform vec3 uScSunColor;
 uniform vec3 uScSkyZenith;
@@ -157,13 +220,13 @@ function buildScFragPost(archetype) {
     float pigment = scNoise3D(tissue * vec3(5.6, 3.4, 5.6) + uScPhase);
     float cells = scNoise3D(tissue * 18.0 + pigment * 1.7);
     float fine = scNoise3D(tissue * 84.0 + cells);
-    float cycle = uScTime * (0.61 + 0.12 * sin(uScPhase * 3.1)) + uScPhase;
-    float wave = sin(tissue.y * 7.6 - 1.8 * cycle + 1.7 * cells);
+    float veil = vScTissue.y;
+    float flush = vScTissue.z;
     float path = abs(cells + 0.11 * fine - 0.56);
-    float network = 1.0 - smoothstep(0.001, 0.026, path);
-    float pore = smoothstep(0.69, 0.85, fine) * smoothstep(0.42, 0.74, pigment);
-    float pulse = 0.14 + 0.86 * smoothstep(0.32, 1.0, wave);
-    float response = min(1.0, max(scSonarWave, uScSonarExcite));
+    float network = 1.0 - smoothstep(0.002, 0.033 + min(0.05, fwidth(path)), path);
+    float pore = smoothstep(0.66, 0.91, fine) * smoothstep(0.4, 0.74, pigment);
+    float pulse = 0.12 + 0.88 * flush;
+    float response = min(1.0, max(scSonarWave, 0.54 * uScSonarExcite) + uScSignal * (0.26 + 0.74 * flush));
     vec3 lumens = mix(${emission}, vec3(0.22, 1.8, 2.35), response);
     float core = ${archetype === 'lattice' ? '1.0 - smoothstep(0.08, 0.23, length(tissue - vec3(-0.035, 0.034, 0.018)))'
       : archetype === 'spire' ? '1.0 - smoothstep(0.015, 0.10, length(tissue.xz))' : '0.0'};
@@ -174,11 +237,16 @@ function buildScFragPost(archetype) {
     scCol += film * scFresnel * (0.04 + 0.15 * fine);
     scCol += uScSkyHorizon * (0.014 + 0.038 * fine) * (1.0 + 0.4 * striation) * pigment;
     float shade = 1.0 - 0.65 * smoothstep(0.0, 2.4, dot(scN, scL) * uScSunColor.r);
-    float activity = mix(0.12 + pulse * shade, 0.7 + pulse, response);
-    float capillaries = network * (0.11 + 0.32 * core) + pore * 1.65;
+    float activity = mix(0.14 + pulse * shade, 0.36 + 0.98 * pulse, response) + 0.44 * uScImpulse.w;
+    float capillaries = network * (0.058 + 0.27 * core + 0.15 * veil * flush) + pore * (0.47 + 0.61 * flush);
     float organ = core * (0.18 + 0.68 * cells * cells) * (0.36 + 0.64 * scNdotV);
-    scCol += lumens * (capillaries * activity + organ * (0.5 + pulse))
-      * uScBiolumMult * (1.0 + response * 0.85);
+    scCol += lumens * (capillaries * activity + organ * (0.5 + pulse)
+      + veil * (0.02 + 0.19 * vScTissue.x * pulse) * (0.42 + pigment)) * uScBiolumMult;
+    // Backscatter through pleats, attenuated by the dense vascular channels.
+    float through = smoothstep(-0.18, 0.94, dot(-scV, scL));
+    float scatter = (0.014 + 0.48 * veil * veil) * (0.4 + 0.6 * fine) * (1.0 - 0.46 * network);
+    scCol += (uScSunColor * vec3(0.85, 0.5, 0.29) * through * scStormDim
+      + uScSkyHorizon * 0.22 + lumens * 0.035) * scatter;
     // Sunlight transmitted through the thin ridges on the far side of a fold.
     float edgeLight = scSafePow(1.0 - abs(dot(scN, scV)), 1.55) * smoothstep(-0.1, 0.8, dot(-scV, scL));
     scCol += uScSunColor * vec3(1.2, 0.54, 0.22) * edgeLight * (0.05 + 0.32 * cells) * scStormDim;
@@ -720,10 +788,8 @@ function patchArchetypeMaterial(baseMat, archetype, sharedUniforms, instanceUnif
   }
 
   const fragPost = buildScFragPost(archetype);
-  const axis = archetype === 'crown' ? 'xy' : 'xz';
-  const spin = archetype === 'spire' ? '0.13' : '0.044';
-  const normAnim = archetype === 'probe' ? '' : COLONY_MOTION.replaceAll('SC_AXIS', axis).replace('SC_RATE', spin);
-  const vertAnim = archetype === 'probe' ? '' : COLONY_PULSE.replaceAll('SC_AXIS', axis);
+  const normAnim = { crown: CROWN_MOTION, lattice: LATTICE_MOTION, spire: SPIRE_MOTION, probe: '' }[archetype];
+  const vertAnim = archetype === 'probe' ? '' : COLONY_DRAG;
 
   mat.customProgramCacheKey = () => `jovian_colony_${archetype}`;
   mat.onBeforeCompile = (shader) => {
@@ -757,10 +823,12 @@ export class ScenarioMenagerieSystem {
     this._disposed = false;
     this._loadedCount = 0;
     this._lastSonarActive = false;
+    this.response = new ColonyResponse();
 
     // Shared global HDR atmosphere / biome / sonar uniforms (O(1) per-frame update)
     this.sharedUniforms = {
       uScTime: { value: 0 },
+      uScGust: { value: new THREE.Vector3() },
       uScStorm: { value: 0.35 },
       uScBiolumMult: { value: 1.0 },
       uScSunDir: { value: new THREE.Vector3(0.36, 0.34, -0.87).normalize() },
@@ -831,7 +899,7 @@ export class ScenarioMenagerieSystem {
     // share a silhouette, even before the probe finishes loading.
     const specimen = (geometry, color) => {
       const material = new THREE.MeshStandardMaterial({
-        color, side: THREE.DoubleSide, roughness: 0.54, metalness: 0.025,
+        color, side: THREE.DoubleSide, roughness: 0.72, metalness: 0.0,
       });
       const holder = new THREE.Mesh(geometry, material);
       this._templates.push(holder);
@@ -841,6 +909,9 @@ export class ScenarioMenagerieSystem {
     this._spawnCrowns(specimen(helixCrown(), 0x194873));
     this._spawnLattices(specimen(ionLattice(), 0x54355a));
     this._spawnSpires(specimen(fluxSpire(), 0x50225c));
+    for (const actor of [...this.crowns, ...this.lattices, ...this.spireFormation.members]) {
+      this.response.add(actor);
+    }
 
     // 4. Derelict Deep-Atmosphere Descent Probe (upright +Y, dish/masts at +0.50, heatshield at -0.50)
     loader.load(
@@ -862,6 +933,8 @@ export class ScenarioMenagerieSystem {
   _instantiateHolder(templateHolder, archetype, phase) {
     const instanceUniforms = {
       uScPhase: { value: phase },
+      uScSignal: { value: 0 },
+      uScImpulse: { value: new THREE.Vector4(0, 0, 0, 0) },
       uScSonarExcite: { value: 0 },
       uScEdgeFade: { value: 1 },
       uScBeaconPulse: { value: 0 },
@@ -1342,6 +1415,8 @@ export class ScenarioMenagerieSystem {
     // Advect the anchors, not the rendered meshes. The loose spires entrain
     // faster than a massive crown, and retain their spacing as the wind turns.
     const gust = weather?.gust;
+    if (gust) su.uScGust.value.copy(gust).multiplyScalar(1 / 30);
+    else su.uScGust.value.setScalar(0);
     // 2. Update 2 Colossal Jovian Helix Crowns (solitary grand patrols)
     for (let i = 0; i < this.crowns.length; i++) {
       const w = this.crowns[i];
@@ -1583,6 +1658,7 @@ export class ScenarioMenagerieSystem {
       );
     }
 
+    this.response.update(safeDt, t, probePos, activeBolts);
     return {
       nearbyBioCount,
       probeDistance,

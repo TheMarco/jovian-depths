@@ -98,6 +98,8 @@ uniform float uHazeAmount;
 uniform float uFogBankDensity;
 uniform float uFlowTime;
 uniform vec4 uFlow; // shear, lift, local front strength, turbulent energy
+uniform vec4 uWakeBody;
+uniform vec4 uWakeFlow;
 uniform vec4 uCloudProfile; // convection, shear, precipitation, ice
 uniform float uRainVeil;
 uniform float uStormIntensity;
@@ -549,6 +551,21 @@ float evalMacroCloudMask(
 // Advect density and its shadow through the same counterflowing belts.
 // The oscillating displacement is bounded even after a long flight.
 vec3 advectCloud(vec3 wp) {
+  // Bend the existing density field around the animal and curl it back
+  // downstream. No extra texture lookups, and shadow rays see the same curl.
+  if (uWakeFlow.w > 0.004) {
+    vec3 d = wp - uWakeBody.xyz;
+    float r = uWakeBody.w;
+    if (dot(d,d) < 16.0 * r * r) {
+      float axial = dot(d, uWakeFlow.xyz);
+      vec3 radial = d - axial * uWakeFlow.xyz;
+      float envelope = max(0.0, 1.0 - (dot(radial,radial) * 0.29 +
+        pow(abs(axial - r * 0.8), 2.0) * 0.13) / (r * r));
+      float swirl = clamp(axial / r, 0.0, 1.7);
+      wp -= (radial * 0.32 + cross(uWakeFlow.xyz, radial) * swirl * 0.35 +
+        uWakeFlow.xyz * 0.24 * r) * envelope * envelope * uWakeFlow.w;
+    }
+  }
   float phase = cloudTime();
   float shear = sin(wp.y * 0.0053 + wp.z * 0.00082 + 0.14 * sin(phase * 0.16));
   float roll = sin(wp.x * 0.0034 + wp.z * 0.0021 - phase * 0.43

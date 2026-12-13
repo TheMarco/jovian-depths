@@ -300,9 +300,13 @@ void main() {
   vec3 norm = normal;
 
   float t = uTime;
-  float breathFreq = 0.28;
+  float breathFreq = 0.37 + 0.08 * sin(uPhase);
   float wavePhase = t * breathFreq + uPhase - pos.y * 1.75;
-  float breath = sin(wavePhase);
+  float breath = sin(wavePhase + 0.72 * pos.x - 0.51 * pos.z);
+  // The pressure wave travels through the dome before reaching the folds.
+  float lift = sin(1.7 * wavePhase + pos.z * 3.4) * (0.018 + 0.022 * uCallPulse);
+  pos.x += lift * pos.y * pos.y;
+  norm.y -= 2.0 * lift * pos.y * norm.x;
   float callSwell = sin(uCallPulse * 3.14159265) * 0.04;
 
   float domeWeight = clamp(1.0 - aPartMask.x - aPartMask.z, 0.0, 1.0);
@@ -326,7 +330,7 @@ void main() {
     pos.z += cos(t * 0.26 + uPhase * 1.3 + pos.y * 3.0) * 0.04 * sway;
   }
 
-  vLocalPos = pos;
+  vLocalPos = position;
 
   vec4 worldPos = modelMatrix * vec4(pos, 1.0);
   vWorldPos = worldPos.xyz;
@@ -525,6 +529,7 @@ precision highp float;
 in vec2 aTendrilData; // x: hangT (0 at bell -> 1 at tip), y: strandSeed (0..1)
 
 uniform float uTime;
+uniform vec3 uLocalGust;
 uniform float uPhase;
 uniform float uStormIntensity;
 
@@ -540,7 +545,8 @@ void main() {
   float seed = aTendrilData.y;
   float swayAmp = hang * hang;
 
-  float windShear = 0.36 + uStormIntensity * 0.50;
+  float windShear = 0.36 + uStormIntensity * 0.24;
+  pos += (uLocalGust * mat3(modelMatrix)) * (0.22 * swayAmp / max(length(modelMatrix[0].xyz), 0.001));
   float t = uTime;
   float wave1 = sin(t * 0.34 + uPhase + seed * 6.283 - hang * 4.6);
   float wave2 = cos(t * 0.56 + uPhase * 1.7 + seed * 12.56 - hang * 7.8);
@@ -612,6 +618,7 @@ precision highp float;
 in vec3 aMedusaData; // x: veilMask (0 dome -> 1 hanging veil), y: hangT (0..1), z: strandSeed (0..1)
 
 uniform float uTime;
+uniform vec3 uLocalGust;
 uniform float uPhase;
 uniform float uStormIntensity;
 uniform float uCallPulse;
@@ -634,7 +641,7 @@ void main() {
   float hangT = aMedusaData.y;
   float seed = aMedusaData.z;
 
-  float pulse = sin(t * 0.25 + uPhase);
+  float pulse = sin(t * 0.54 + uPhase - 1.3 * pos.y + 0.46 * pos.x);
   float callExpand = sin(uCallPulse * 3.14159265) * 0.05;
   float bellWeight = 1.0 - veilMask;
 
@@ -643,7 +650,8 @@ void main() {
 
   if (veilMask > 0.01) {
     float sway = hangT * hangT;
-    float gust = 0.42 + uStormIntensity * 0.80;
+    float gust = 0.42 + uStormIntensity * 0.42;
+    pos += (uLocalGust * mat3(modelMatrix)) * (0.19 * sway * veilMask / max(length(modelMatrix[0].xyz), 0.001));
     float w1 = sin(t * 0.40 + uPhase + seed * 6.283 - hangT * 4.5);
     float w2 = cos(t * 0.64 + uPhase * 1.4 + seed * 11.2 - hangT * 7.8);
     pos.x += (w1 * 0.15 + w2 * 0.045 + gust * 0.20) * sway * veilMask;
@@ -651,7 +659,7 @@ void main() {
     pos.xz *= 1.0 - pulse * 0.036 * (1.0 - hangT) * veilMask;
   }
 
-  vLocalPos = pos;
+  vLocalPos = position;
 
   vec4 worldPos = modelMatrix * vec4(pos, 1.0);
   vWorldPos = worldPos.xyz;
@@ -1048,7 +1056,7 @@ void main() {
   pos.xy = turn * pos.xy * (1.0 + 0.12 * pulse * speedBoost);
   norm.xy = turn * norm.xy;
 
-  vLocalPos = pos;
+  vLocalPos = position;
 
   vec4 worldPos = modelMatrix * vec4(pos, 1.0);
   vWorldPos = worldPos.xyz;
@@ -1145,6 +1153,7 @@ precision highp float;
 in vec3 aSpineData; // x: spineT (0 head -> 1 tail), y: finEdge (0 spine -> 1 outer frill), z: nodeMask (0..1 glowing spine ganglia)
 
 uniform float uTime;
+uniform vec3 uLocalGust;
 uniform float uPhase;
 uniform float uSonarExcite;
 
@@ -1164,8 +1173,10 @@ void main() {
   float finEdge = aSpineData.y;
   float t = uTime;
 
-  float waveSpeed = 0.24 + uSonarExcite * 0.10;
-  float wavePhase = t * waveSpeed + uPhase - spineT * 5.8;
+  float wavePhase = t * 0.65 + uPhase - spineT * 6.8 + 0.68 * uSonarExcite;
+  float beat = sin(spineT * 18.0 - t * 1.65 + uPhase * 2.0);
+  pos.xy *= 1.0 + 0.14 * beat;
+  pos += (uLocalGust * mat3(modelMatrix)) * (0.078 * spineT * spineT / max(length(modelMatrix[0].xyz), 0.001));
   float ampEnv = smoothstep(0.0, 0.14, spineT) * (0.45 + 0.55 * spineT);
 
   float dx = sin(wavePhase) * 0.088 * ampEnv;
@@ -1251,7 +1262,12 @@ void main() {
   vec3 nodeB = mix(vec3(2.15, 1.25, 0.32), uAccentColor * 2.2, 0.42);
   vec3 nodeBaseCol = mix(nodeA, nodeB, 0.35 + 0.45 * sin(spineT * 11.0 + uVariant * 6.28));
   vec3 nodeCore = mix(nodeBaseCol, vec3(2.45, 2.25, 1.85), pulseBeat * 0.55);
-  vec3 nodeEmission = nodeCore * nodeMask * (1.05 + pulseBeat * 1.55 + uBiolumMult * 0.48 + uAuroraStrength * 0.42 + excite * 1.45);
+  // The pressure chambers have translucent walls and darker ridges between
+  // them. Keep a travelling band of light instead of clipping the whole chain.
+  float channels = 0.5 + 0.5 * sin(31.41593 * vUv.y + 1.7 * nodeMask + 3.0 * memAlb.g);
+  float diffusion = (0.24 + 0.76 * NdotV) * (0.5 + 0.5 * channels);
+  vec3 nodeEmission = nodeCore * nodeMask * diffusion * uBiolumMult
+    * (0.36 + 0.82 * pulseBeat + 0.18 * uAuroraStrength + 0.46 * excite);
 
   vec3 sonarRibbon = mix(vec3(0.18, 1.75, 2.25), vec3(2.05, 1.35, 0.38), 0.5 + 0.5 * sin(spineT * 24.0 - uTime * 6.0))
                    * (edgeFilament * 0.95 + nodeMask * 1.2) * excite * 0.95;
@@ -1420,6 +1436,7 @@ precision highp float;
 in vec3 aAlienData; // x: spanFrac (0..1), y: sailMembraneMask (0 armored spar -> 1 translucent sail), z: ribbonT (0..1 trailing wake)
 
 uniform float uTime;
+uniform vec3 uLocalGust;
 uniform float uPhase;
 uniform float uStormIntensity;
 uniform float uSonarExcite;
@@ -1438,12 +1455,14 @@ void main() {
   vec3 norm = normal;
 
   float t = uTime;
-  float spin = t * 0.39 + uPhase + sin(t + uPhase - pos.z * 4.0) * 0.17;
+  float edge = aAlienData.y;
+  float spin = t * 0.39 + uPhase + sin(t + uPhase - pos.z * 4.0) * (0.17 + 0.13 * edge);
+  pos += (uLocalGust * mat3(modelMatrix)) * (0.12 * edge * sin(3.14159 * aAlienData.x) / max(length(modelMatrix[0].xyz), 0.001));
   mat2 turn = mat2(cos(spin), sin(spin), -sin(spin), cos(spin));
   pos.xy = turn * pos.xy * (1.0 + 0.1 * sin(t * 0.72 - pos.z * 3.0));
   norm.xy = turn * norm.xy;
 
-  vLocalPos = pos;
+  vLocalPos = position;
   vec4 worldPos = modelMatrix * vec4(pos, 1.0);
   vWorldPos = worldPos.xyz;
   vWorldNormal = normalize(mat3(modelMatrix) * norm);
@@ -1543,6 +1562,7 @@ precision highp float;
 in vec3 aAlienData; // x: ciliaMask (0 torus body -> 1 inward cilia), y: arch height (0..1), z: ringAngleNorm (0..1)
 
 uniform float uTime;
+uniform vec3 uLocalGust;
 uniform float uPhase;
 uniform float uCallPulse;
 uniform float uStormIntensity;
@@ -1582,12 +1602,13 @@ void main() {
   // The arches flex in the jet stream while staying anchored at both ends
   if (hangT > 0.01) {
     float sway = hangT * hangT;
-    float gust = 0.28 + uStormIntensity * 0.45;
-    pos.x += (sin(t * 0.35 + uPhase + ang * 2.0 - hangT * 4.4) * 0.20 + gust * 0.26) * sway;
-    pos.z += (cos(t * 0.30 + uPhase + ang * 3.0 - hangT * 3.8) * 0.18 + gust * 0.14) * sway;
+    float gust = 0.28 + uStormIntensity * 0.25;
+    pos += (uLocalGust * mat3(modelMatrix)) * (0.19 * sway / max(length(modelMatrix[0].xyz), 0.001));
+    pos.x += (sin(t * 0.47 + uPhase + ang - hangT * 1.5) * 0.14 + gust * 0.21) * sway;
+    pos.z += (cos(t * 0.41 + uPhase + ang - hangT * 1.1) * 0.13 + gust * 0.14) * sway;
   }
 
-  vLocalPos = pos;
+  vLocalPos = position;
   vec4 worldPos = modelMatrix * vec4(pos, 1.0);
   vWorldPos = worldPos.xyz;
   vWorldNormal = normalize(mat3(modelMatrix) * norm);

@@ -37,6 +37,11 @@ export class WeatherField {
     this.gust = new Vector3();
     this.rain = new Vector3();
     this.flow = new Vector4();
+    this.wakeBody = new Vector4(0, 0, 0, 0);
+    this.wakeFlow = new Vector4(1, 0, 0, 0);
+    this._source = null;
+    this._drift = new Vector3();
+    this._relativeFlow = new Vector3();
     // Convection, wind shear, rain deck and upper ice, in that order.
     this.cloudProfile = new Vector4(0.25, 0.25, 0, 0);
     this._nextCloudProfile = new Vector4();
@@ -46,6 +51,34 @@ export class WeatherField {
     this.mode = 'auto';
     this.jet = 1;
     this.initialized = false;
+  }
+
+  // Only the prominent animal displaces vapour. Fade between encounters
+  // without interpolating a wake across the sky or following a wrap jump.
+  trackWake(dt, lead) {
+    const body = this.wakeBody, flow = this.wakeFlow;
+    if (!lead || lead.weight < 0.05 || lead.size < 0.033) {
+      flow.w *= Math.exp(-dt * 3);
+      if (flow.w < 0.005) flow.w = 0;
+      this._source = null;
+      return;
+    }
+    const p = lead.point;
+    const v = this._drift.set(body.x - p.x, body.y - p.y, body.z - p.z);
+    if (this._source !== lead.actor || v.lengthSq() > 80 ** 2) {
+      flow.w = 0;
+      v.setScalar(0);
+      this._source = lead.actor;
+    }
+    body.set(p.x, p.y, p.z, Math.max(4, lead.r * 0.83));
+    v.multiplyScalar(1 / Math.max(0.001, dt)).add(this.gust);
+    v.x += 6 * this.jet;
+    this._relativeFlow.lerp(v.clampLength(0, 52), 1 - Math.exp(-dt * 3.5));
+    const speed = this._relativeFlow.length();
+    const strength = lead.weight * MathUtils.smoothstep(lead.size, 0.033, 0.16)
+      * MathUtils.smoothstep(speed, 0.25, 14);
+    v.copy(this._relativeFlow).normalize();
+    flow.set(v.x, v.y, v.z, MathUtils.damp(flow.w, strength, 3, dt));
   }
 
   update(dt, position, biome, storm, settings) {

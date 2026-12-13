@@ -428,7 +428,7 @@ void main() {
 
   // Pulsing alarm organs + fleeing startled bioluminescence wave (graceful oceanic pulse)
   float sonarWave = evalSonarWave(vWorldPos);
-  float pulseWave = 0.5 + 0.5 * sin(axialT * 12.0 - uTime * (2.4 + alarm * 5.8) + instPhase);
+  float pulseWave = 0.5 + 0.5 * sin(axialT * 12.0 - uTime * 2.4 - alarm * 1.3 + instPhase);
   float strobe = 0.62 + 0.38 * sin(uTime * 8.5 + instPhase * 3.0 - axialT * 8.0);
   float streamerGlow = smoothstep(0.42, 1.0, axialT) * finMask;
 
@@ -449,8 +449,8 @@ void main() {
              + evalSunBacklitRim(N, V, L, fresnel, stormDim, 0.65 + finMask * 0.55)
              + evalAuroraBounce(vWorldPos, N, V, 0.55)
              + evalCrystalSheen(vLocalPos, N, V, L, crystalSheenBoost)
-             + calmGlow
-             + panicGlow;
+             + calmGlow * 0.48
+             + panicGlow * 0.63;
 
   color = applyAerialDissolve(color, vWorldPos, V, 0.62, uBiomePresence);
   fragColor = vec4(sanitizeHdr(color), 1.0);
@@ -522,19 +522,19 @@ void main() {
 
   // 3. Rippling iridescent ctenophore comb-fin rows (languid ~40% slower hypnotic metachronal wave!)
   if (combMask > 0.01) {
-    float combFreq = 7.2 + uSpeedNorm * 5.8 + uLungeFactor * 7.8;
-    float combWave = sin(uTime * combFreq + uPhase - spineT * 42.0);
-    float combRipple = cos(uTime * (combFreq * 0.5) + uPhase - spineT * 22.0);
+    float combPhase = uTime * 4.1 + uPhase + uSpeedNorm * 0.76 + uLungeFactor * 1.08;
+    float combWave = sin(combPhase - spineT * 26.0);
+    float combRipple = cos(combPhase * 0.5 - spineT * 16.0);
     float edgePow = combMask * combMask;
     pos.y += combWave * 0.014 * edgePow;
-    pos.x += sign(pos.x + 1e-5) * combRipple * 0.009 * edgePow;
+    pos.x += pos.x * combRipple * 0.12 * edgePow;
     norm = normalize(norm + vec3(0.0, combWave * 0.36 * combMask, combRipple * 0.16 * combMask) + vec3(0.0, 1e-5, 0.0));
   }
 
   // 4. Majestic deep serpentine spine-wave follow-through (~42% slower for 60m titanic mass!)
-  float swimFreq = 2.4 + uSpeedNorm * 2.4 + uLungeFactor * 2.6 + uSonarExcite * 0.9;
+  float effort = uSpeedNorm * 0.72 + uLungeFactor * 0.87 + uSonarExcite * 0.32;
   float spineEnv = smoothstep(0.04, 0.24, spineT) * (0.35 + 0.65 * spineT);
-  float wavePhase = uTime * swimFreq + uPhase - spineT * 8.2;
+  float wavePhase = uTime * 2.7 + uPhase - spineT * (8.2 + effort);
 
   float slitherAmp = (0.042 + uLungeFactor * 0.024) * spineEnv;
   float dxSlither = sin(wavePhase) * slitherAmp;
@@ -648,8 +648,8 @@ void main() {
   // Rippling Iridescent Ctenophore Comb-Fin Rows: hypnotic metachronal rainbow diffraction bands
   vec3 combEmission = vec3(0.0);
   if (combMask > 0.01) {
-    float combRows = 0.5 + 0.5 * sin(spineT * 155.0 - uTime * (8.0 + uLungeFactor * 9.5));
-    float diffractionWave = spineT * 4.5 - uTime * (1.1 + uLungeFactor * 1.8) + (1.0 - NdotV) * 1.8 + uVariant;
+    float combRows = 0.5 + 0.5 * sin(spineT * 155.0 - uTime * 5.5 + uLungeFactor * 1.9);
+    float diffractionWave = spineT * 4.5 - uTime * 1.1 + uLungeFactor * 0.5 + (1.0 - NdotV) * 1.8 + uVariant;
     vec3 ctenoRainbow = iridescentSpectrum(diffractionWave);
     vec3 ctenoCol = mix(ctenoRainbow * 1.85, apexPrimary * 1.25, 0.32 + uLungeFactor * 0.30);
     float edgePow = safePow(clamp(combMask, 0.0, 1.0), 1.45);
@@ -658,7 +658,7 @@ void main() {
   }
 
   // Inter-segment pleural energy veins coursing head-to-tail during lunge pursuit
-  float spineCharge = 0.5 + 0.5 * sin(spineT * 20.0 - uTime * (3.2 + uLungeFactor * 7.2) + uPhase);
+  float spineCharge = 0.5 + 0.5 * sin(spineT * 20.0 - uTime * 3.2 + uLungeFactor * 1.6 + uPhase);
   vec3 seamGlow = mix(apexPrimary, apexHot, safePow(spineCharge, 2.4))
                 * seamMask * (0.35 + uLungeFactor * 1.65 + uStrikeFlash * 2.4) * bioScale;
 

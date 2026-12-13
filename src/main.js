@@ -1201,6 +1201,7 @@ function init() {
         weather
       ) || lastHuntResult;
       encounters.update(camera, dt, effectiveStorm, eclipseAmount, lastStormResult.sonar?.active);
+      weather.trackWake(dt, encounters.lead);
 
       if (lastHuntResult.huntStrikeEvent) {
         const { distance, pan } = computeSpatialPanAndDist(lastHuntResult.huntStrikeEvent.pos, camera);
@@ -1238,6 +1239,8 @@ function init() {
       } else if (elapsed >= nextAmbientSignalTime && encounters.showcaseTarget) {
         const { distance, pan } = computeSpatialPanAndDist(encounters.showcaseTarget, camera);
         if (distance < 380) {
+          const source = encounters.lead.actor;
+          if (source.uniforms?.uScSignal) scenarioMenagerie.response.signal(source, elapsed);
           audio.playResonance({
             pan,
             distance,
@@ -1420,6 +1423,7 @@ function init() {
         weather
       ) || lastHuntResult;
       encounters.update(camera, dt, effectiveStorm, eclipseAmount, lastStormResult.sonar?.active);
+      weather.trackWake(dt, encounters.lead);
 
       syncSceneLights(biome, effectiveStorm, lastStormResult.activeBolts, auroraPulse, altitudeY, eclipseAmount);
       camera.updateMatrixWorld();

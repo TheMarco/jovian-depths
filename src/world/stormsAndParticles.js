@@ -951,6 +951,8 @@ uniform float uBoostAmount;
 uniform float uRainDensity;
 uniform vec3 uRainProfile;
 uniform float uEddyPower;
+uniform vec4 uWakeBody;
+uniform vec4 uWakeFlow;
 uniform float uFallSpeed;
 uniform float uAirVisibility;
 uniform float uGlintBoost;
@@ -1012,6 +1014,15 @@ void main() {
     0.55 * cos(uTime * 0.55 + phase * 9.424) * (2.2 + uStormIntensity * 4.0)
   );
   particleVel += driftVel * eddy;
+  if (uWakeFlow.w > 0.004) {
+    vec3 offset = worldPos - uWakeBody.xyz;
+    float r = uWakeBody.w;
+    float impact = (1.0 - smoothstep(0.45, 2.6, dot(offset,offset) / (r*r))) * uWakeFlow.w;
+    vec3 side = offset - uWakeFlow.xyz * dot(offset, uWakeFlow.xyz);
+    worldPos += side * (0.38 * impact);
+    particleVel += side * (15.0 * impact / r);
+    alpha *= 1.0 - 0.64 * impact;
+  }
   float curtain = sin(dot(worldPos.xz, vec2(0.053, 0.084)) - uTime * 1.4 + worldPos.y * 0.026);
   alpha *= uAirVisibility * mix(0.55, 0.83 + 0.37 * curtain, wet);
 
@@ -5159,6 +5170,8 @@ export class StormAndParticleSystem {
         uFallSpeed: { value: 0 },
         uRainProfile: { value: new THREE.Vector3() },
         uEddyPower: { value: 0 },
+        uWakeBody: { value: new THREE.Vector4(0, 0, 0, 0) },
+        uWakeFlow: { value: new THREE.Vector4(1, 0, 0, 0) },
         uAirVisibility: { value: 1 },
         uBoostAmount: { value: 0 },
         uGlintBoost: { value: 0.55 },
@@ -5885,6 +5898,11 @@ export class StormAndParticleSystem {
       wu.uAirVisibility.value = stratAirMask * fxMult;
       wu.uFallSpeed.value = rainPullY;
       wu.uEddyPower.value = weather?.flow.w ?? storm;
+      if (weather?.wakeBody) {
+        // The encounter director updates these vectors after simulation.
+        wu.uWakeBody.value = weather.wakeBody;
+        wu.uWakeFlow.value = weather.wakeFlow;
+      }
       if (weather) wu.uRainProfile.value.copy(weather.rain);
       wu.uBoostAmount.value = boost;
       wu.uGlintBoost.value = glintWeight * fxMult * stratAirMask;
