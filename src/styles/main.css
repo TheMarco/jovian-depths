@@ -91,7 +91,6 @@ body {
   height: 24px;
   border-radius: 50%;
   border: 1px solid rgba(255, 236, 210, 0.45);
-  transition: transform 0.6s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.4s ease;
 }
 
 .reticle-dot {
@@ -100,12 +99,6 @@ body {
   height: 3px;
   border-radius: 50%;
   background: rgba(255, 240, 220, 0.85);
-}
-
-.reticle.is-pulsing .reticle-ring {
-  transform: scale(3.4);
-  border-color: var(--accent-cyan);
-  opacity: 0;
 }
 
 /* The edges carry the flight data. Leave the central field of view unobstructed. */
@@ -278,7 +271,6 @@ body {
 .pill-btn[aria-pressed='true']:not(#btn-hud) { color: var(--accent-amber); }
 .pill-btn--accent { color: #22170c; background: var(--accent-amber); }
 .pill-btn--accent:hover { background: #ffdbb2; }
-.pill-btn.is-sonar-firing { color: var(--accent-cyan); background: #67e8f930; }
 .hud-hidden #flight-hud > :not(.hud-toolbar, .director-panel) { visibility: hidden; }
 .hud-hidden .hud-toolbar { opacity: 0; transition: opacity .25s; }
 .hud-hidden .hud-toolbar:is(:hover, :focus-within) { opacity: 1; }

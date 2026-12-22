@@ -1,5 +1,6 @@
 import { gasCells, twistChambers, windSpiral } from './alienForms.js';
 import * as THREE from 'three';
+import { airFade } from './visibility.js';
 import {
   FLOATER_DOME_VERT,
   FLOATER_DOME_FRAG,
@@ -42,7 +43,8 @@ import {
  *  - Aetheric Radiolarians (branching mineral shells around living pressure cells) as elders & loose trios
  */
 
-const WRAP_SIZE = 1560;
+// Half of this, less the longest colony, still lies beyond AIR_END.
+const WRAP_SIZE = 1720;
 const HALF_WRAP = WRAP_SIZE * 0.5;
 const TWO_PI = Math.PI * 2;
 
@@ -100,14 +102,6 @@ function mulberry32(seed) {
 
 function wrapAxis(delta) {
   return (((delta + HALF_WRAP) % WRAP_SIZE) + WRAP_SIZE) % WRAP_SIZE - HALF_WRAP;
-}
-
-function computeEdgeFade(dx, dy, dz) {
-  const maxAxis = Math.max(Math.abs(dx), Math.abs(dy), Math.abs(dz)) / HALF_WRAP;
-  const radial = Math.sqrt(dx * dx + dy * dy + dz * dz) / (HALF_WRAP * 1.12);
-  const axisFade = 1.0 - smoothstep(0.76, 0.985, maxAxis);
-  const radFade = 1.0 - smoothstep(0.78, 0.99, radial);
-  return axisFade * radFade;
 }
 
 function evalAffinity(weights, affinityArr) {
@@ -1087,12 +1081,12 @@ export class JovianEcosystem {
     this.scene.add(this.root);
 
     this.textures = {
-      floaterAlbedo: this._loadTexture('/assets/textures/floater-albedo.png', true),
-      floaterNormal: this._loadTexture('/assets/textures/floater-normal.png', false),
-      medusaAlbedo: this._loadTexture('/assets/textures/medusa-albedo.png', true),
-      medusaNormal: this._loadTexture('/assets/textures/medusa-normal.png', false),
-      mantaAlbedo: this._loadTexture('/assets/textures/manta-albedo.png', true),
-      mantaNormal: this._loadTexture('/assets/textures/manta-normal.png', false),
+      floaterAlbedo: this._loadTexture('/assets/textures/floater-albedo.webp', true),
+      floaterNormal: this._loadTexture('/assets/textures/floater-normal.avif', false),
+      medusaAlbedo: this._loadTexture('/assets/textures/medusa-albedo.webp', true),
+      medusaNormal: this._loadTexture('/assets/textures/medusa-normal.avif', false),
+      mantaAlbedo: this._loadTexture('/assets/textures/manta-albedo.webp', true),
+      mantaNormal: this._loadTexture('/assets/textures/manta-normal.avif', false),
       // V8 PATINA 1024² seamless PBR micro-textures (neutral 1x1 fallback until decoded)
       membraneAlbedo: this._makeNeutralTexture(232, 222, 208, true),
       membraneNormal: this._makeNeutralTexture(128, 128, 255, false),
@@ -1102,7 +1096,7 @@ export class JovianEcosystem {
       crystalRoughness: this._makeNeutralTexture(118, 118, 118, false),
     };
 
-    // Shared global HDR atmosphere / lighting / sonar / 11-biome / V8 micro-texture uniform objects (O(1) per-frame updates!)
+    // Shared global HDR atmosphere / lighting / 11-biome / V8 micro-texture uniform objects (O(1) per-frame updates!)
     this.sharedUniforms = {
       uTime: { value: 0 },
       uSunDir: { value: new THREE.Vector3(0.46, 0.56, -0.68).normalize() },
@@ -1148,9 +1142,6 @@ export class JovianEcosystem {
           new THREE.Color(0xa6dcff),
         ],
       },
-      uSonarOrigin: { value: new THREE.Vector3() },
-      uSonarRadius: { value: 0 },
-      uSonarStrength: { value: 0 },
     };
 
     // Build all shared sculptural procedural geometries once
@@ -1190,10 +1181,7 @@ export class JovianEcosystem {
     this._tmpPos = new THREE.Vector3();
     this._tmpNext = new THREE.Vector3();
     this._tmpLook = new THREE.Vector3();
-    this._nearestPos = new THREE.Vector3();
     this._fallbackWeights = new Float32Array(11);
-    this._lastSonarSignalTime = -10;
-    this._lastSonarActive = false;
 
     this._spawnFloaters();
     this._spawnMedusas();
@@ -1205,12 +1193,12 @@ export class JovianEcosystem {
     this._spawnCrownAnemones();
 
     // Asynchronously load V8 PATINA micro-textures & hot-swap into sharedUniforms when decoded
-    this._loadMicroTexture('/assets/textures/membrane-albedo.png', true, 'membraneAlbedo', 'uMembraneAlbedo');
-    this._loadMicroTexture('/assets/textures/membrane-normal.png', false, 'membraneNormal', 'uMembraneNormal');
-    this._loadMicroTexture('/assets/textures/membrane-roughness.png', false, 'membraneRoughness', 'uMembraneRoughness');
-    this._loadMicroTexture('/assets/textures/crystal-albedo.png', true, 'crystalAlbedo', 'uCrystalAlbedo');
-    this._loadMicroTexture('/assets/textures/crystal-normal.png', false, 'crystalNormal', 'uCrystalNormal');
-    this._loadMicroTexture('/assets/textures/crystal-roughness.png', false, 'crystalRoughness', 'uCrystalRoughness');
+    this._loadMicroTexture('/assets/textures/membrane-albedo.webp', true, 'membraneAlbedo', 'uMembraneAlbedo');
+    this._loadMicroTexture('/assets/textures/membrane-normal.avif', false, 'membraneNormal', 'uMembraneNormal');
+    this._loadMicroTexture('/assets/textures/membrane-roughness.webp', false, 'membraneRoughness', 'uMembraneRoughness');
+    this._loadMicroTexture('/assets/textures/crystal-albedo.webp', true, 'crystalAlbedo', 'uCrystalAlbedo');
+    this._loadMicroTexture('/assets/textures/crystal-normal.avif', false, 'crystalNormal', 'uCrystalNormal');
+    this._loadMicroTexture('/assets/textures/crystal-roughness.webp', false, 'crystalRoughness', 'uCrystalRoughness');
   }
 
   _makeNeutralTexture(r, g, b, isSRGB) {
@@ -1272,7 +1260,6 @@ export class JovianEcosystem {
         uPhase: { value: extraUniforms.uPhase ?? 0 },
         uVariant: { value: extraUniforms.uVariant ?? 0.5 },
         uCallPulse: { value: 0 },
-        uSonarExcite: { value: 0 },
         uScaleFade: { value: 1 },
         ...extraUniforms,
       },
@@ -1403,7 +1390,6 @@ export class JovianEcosystem {
           style: mc.style,
           affinity,
           presenceSpread: rng() * 0.14,
-          altDriftSign: rng() > 0.5 ? 1 : -1,
           pod,
           group,
           domeMat,
@@ -1418,8 +1404,6 @@ export class JovianEcosystem {
           yawBase: rng() * TWO_PI,
           yawSpeed: (rng() - 0.5) * 0.012,
           callPulse: 0,
-          sonarExcite: 0,
-          sonarHitId: -1,
           presence: 1,
         };
         pod.members.push(floater);
@@ -1504,7 +1488,6 @@ export class JovianEcosystem {
         type: 'medusa',
         affinity: SPECIES_AFFINITY.medusa,
         presenceSpread: rng() * 0.14,
-        altDriftSign: rng() > 0.5 ? 1 : -1,
         group,
         bodyMat,
         arcMat,
@@ -1518,8 +1501,6 @@ export class JovianEcosystem {
         bobAmp: 4.5 + rng() * 3.8,
         yawBase: rng() * TWO_PI,
         callPulse: 0,
-        sonarExcite: 0,
-        sonarHitId: -1,
         presence: 0,
       });
     }
@@ -1617,7 +1598,6 @@ export class JovianEcosystem {
           vertOff,
           phase,
           worldPos: new THREE.Vector3(),
-          sonarExcite: 0,
           presence: 1,
         };
         flock.members.push(hunter);
@@ -1718,7 +1698,6 @@ export class JovianEcosystem {
         type: 'siphonophore',
         affinity: SPECIES_AFFINITY.siphonophore,
         presenceSpread: rng() * 0.14,
-        altDriftSign: rng() > 0.5 ? 1 : -1,
         mesh,
         mat,
         basePos: new THREE.Vector3(cfg.pos[0], cfg.pos[1], cfg.pos[2]),
@@ -1730,7 +1709,6 @@ export class JovianEcosystem {
         phase,
         worldPos: new THREE.Vector3(),
         callPulse: 0,
-        sonarExcite: 0,
         presence: 0,
       });
     }
@@ -1782,7 +1760,6 @@ export class JovianEcosystem {
         type: 'radiolarian',
         affinity: SPECIES_AFFINITY.radiolarian,
         presenceSpread: rng() * 0.14,
-        altDriftSign: rng() > 0.5 ? 1 : -1,
         group,
         shellMesh,
         coreMesh,
@@ -1797,8 +1774,6 @@ export class JovianEcosystem {
         bobFreq: 0.068 + rng() * 0.042,
         bobAmp: 4.0 + rng() * 3.8,
         callPulse: 0,
-        sonarExcite: 0,
-        sonarHitId: -1,
         presence: 0,
       });
     }
@@ -1893,7 +1868,6 @@ export class JovianEcosystem {
           phase,
           worldPos: new THREE.Vector3(),
           callPulse: 0,
-          sonarExcite: 0,
           presence: 0,
         };
         form.members.push(kite);
@@ -1939,7 +1913,6 @@ export class JovianEcosystem {
         isSatellite: false,
         affinity: SPECIES_AFFINITY.crownAnemone,
         presenceSpread: cfg.spread,
-        altDriftSign: rng() > 0.5 ? 1 : -1,
         mesh,
         mat,
         basePos: new THREE.Vector3(cfg.pos[0], cfg.pos[1], cfg.pos[2]),
@@ -1952,8 +1925,6 @@ export class JovianEcosystem {
         bobFreq: 0.062 + rng() * 0.036,
         bobAmp: 4.2 + rng() * 3.2,
         callPulse: 0,
-        sonarExcite: 0,
-        sonarHitId: -1,
         presence: 0,
       };
       this.crownAnemones.push(elder);
@@ -1981,7 +1952,6 @@ export class JovianEcosystem {
             orbitSpeed: (s === 0 ? 0.065 : -0.052),
             affinity: SPECIES_AFFINITY.crownAnemone,
             presenceSpread: cfg.spread + 0.06,
-            altDriftSign: 1,
             mesh: satMesh,
             mat: satMat,
             worldPos: new THREE.Vector3(),
@@ -1990,8 +1960,6 @@ export class JovianEcosystem {
             tiltZ: (rng() - 0.5) * 0.8,
             phase: satPhase,
             callPulse: 0,
-            sonarExcite: 0,
-            sonarHitId: -1,
             presence: 0,
           });
         }
@@ -2021,9 +1989,9 @@ export class JovianEcosystem {
 
   // --------------------------------------------------------------------------
   // FRAME UPDATE
-  // Returns { nearbyBioCount, nearestCreaturePos, sonarResponse }
+  // Returns { nearbyBioCount }
   // --------------------------------------------------------------------------
-  update(dt, elapsed, cameraPos, biome, sonar, stormIntensity, biolumMult, activeBolts, weather = null) {
+  update(dt, elapsed, cameraPos, biome, stormIntensity, biolumMult, activeBolts, weather = null) {
     const safeDt = Math.min(Math.max(dt || 0.016, 0.0001), 0.1);
     const t = elapsed || 0;
     const camX = cameraPos ? cameraPos.x : 0;
@@ -2034,7 +2002,7 @@ export class JovianEcosystem {
     const bioMult = clamp((biolumMult ?? 1.0) * (biome?.biolumBoost ?? 1.0), 0.1, 4.5);
     const weights = this._resolveBiomeWeights(biome);
 
-    // 1. Sync shared HDR atmosphere, lighting, lightning, sonar & 10-biome uniforms once per frame
+    // 1. Sync shared HDR atmosphere, lighting, lightning & biome uniforms once per frame
     const su = this.sharedUniforms;
     su.uTime.value = t;
     su.uStormIntensity.value = storm;
@@ -2076,38 +2044,13 @@ export class JovianEcosystem {
       }
     }
 
-    const sonarActive = Boolean(sonar && sonar.active && sonar.strength > 0.005);
-    if (sonarActive && !this._lastSonarActive) {
-      for (let i = 0; i < this.floaters.length; i++) this.floaters[i].sonarHitId = 0;
-      for (let i = 0; i < this.medusas.length; i++) this.medusas[i].sonarHitId = 0;
-      for (let i = 0; i < this.radiolarians.length; i++) this.radiolarians[i].sonarHitId = 0;
-      for (let i = 0; i < this.crownAnemones.length; i++) this.crownAnemones[i].sonarHitId = 0;
-    }
-    this._lastSonarActive = sonarActive;
-
-    const sonarOrigin = sonar && sonar.origin ? sonar.origin : this._tmpPos.set(camX, camY, camZ);
-    const sonarRadius = sonar ? sonar.radius || 0 : 0;
-    const sonarStrength = sonarActive ? sonar.strength : 0;
-    su.uSonarOrigin.value.copy(sonarOrigin);
-    su.uSonarRadius.value = sonarRadius;
-    su.uSonarStrength.value = sonarStrength;
-
     let nearbyBioCount = 0;
-    let nearestDistSq = Infinity;
-    let hasNearest = false;
-    let sonarResponse = false;
 
     const decayCall = Math.exp(-safeDt * 0.42);
-    const decaySonar = Math.exp(-safeDt * 0.36);
 
-    const recordVisible = (pos, rx, ry, rz, countRadius = 540) => {
+    const recordVisible = (rx, ry, rz, countRadius = 540) => {
       const dSq = rx * rx + ry * ry + rz * rz;
       if (dSq < countRadius * countRadius) nearbyBioCount++;
-      if (dSq < nearestDistSq) {
-        nearestDistSq = dSq;
-        this._nearestPos.copy(pos);
-        hasNearest = true;
-      }
     };
 
     // Precompute species biome affinities once per frame
@@ -2137,38 +2080,18 @@ export class JovianEcosystem {
       f.presence = presence;
 
       f.callPulse *= decayCall;
-      f.sonarExcite *= decaySonar;
-
-      if (presence <= 0.008) {
-        f.group.visible = false;
-        continue;
-      }
 
       const bobY = Math.sin(t * f.bobFreq + f.phase) * f.bobAmp;
       const swayX = Math.cos(t * f.bobFreq * 0.6 + f.phase) * 3.5;
-      const emergeDriftY = (1.0 - presence) * f.altDriftSign * 58.0;
 
       const rx = wrapAxis(f.pod.wrappedAnchor.x + f.localOffset.x + swayX - camX);
-      const ry = wrapAxis(f.pod.wrappedAnchor.y + f.localOffset.y + bobY + emergeDriftY - camY);
+      const ry = wrapAxis(f.pod.wrappedAnchor.y + f.localOffset.y + bobY - camY);
       const rz = wrapAxis(f.pod.wrappedAnchor.z + f.localOffset.z - camZ);
       f.worldPos.set(camX + rx, camY + ry, camZ + rz);
 
-      const totalFade = computeEdgeFade(rx, ry, rz) * presence;
-      f.group.visible = totalFade > 0.008;
+      const fade = airFade(Math.hypot(rx, ry, rz));
+      f.group.visible = f.here || presence > 0.008;
       if (!f.group.visible) continue;
-
-      if (sonarActive) {
-        const dSonar = f.worldPos.distanceTo(sonarOrigin);
-        if (Math.abs(dSonar - sonarRadius) < f.baseScale * 1.1 + 52) {
-          f.sonarExcite = Math.max(f.sonarExcite, Math.min(1.0, sonarStrength * 1.25));
-          if (f.sonarHitId === 0 && t - this._lastSonarSignalTime > 2.4 && f.baseScale >= 30) {
-            f.sonarHitId = 1;
-            f.callPulse = 1.0;
-            this._lastSonarSignalTime = t;
-            sonarResponse = true;
-          }
-        }
-      }
 
       f.group.position.copy(f.worldPos);
       f.group.rotation.set(
@@ -2176,17 +2099,13 @@ export class JovianEcosystem {
         f.yawBase + t * f.yawSpeed,
         Math.cos(t * 0.055 + f.phase) * 0.042
       );
-      f.group.scale.setScalar(f.baseScale * (0.35 + 0.65 * smoothstep(0.0, 0.72, totalFade)));
+      f.group.scale.setScalar(f.baseScale);
 
       f.domeMat.uniforms.uCallPulse.value = f.callPulse;
-      f.domeMat.uniforms.uSonarExcite.value = f.sonarExcite;
-      f.domeMat.uniforms.uScaleFade.value = totalFade;
       f.tendrilMat.uniforms.uCallPulse.value = f.callPulse;
-      f.tendrilMat.uniforms.uSonarExcite.value = f.sonarExcite;
-      f.tendrilMat.uniforms.uScaleFade.value = totalFade;
-      f.mistMat.uniforms.uScaleFade.value = totalFade;
+      f.mistMat.uniforms.uScaleFade.value = fade;
 
-      if (presence > 0.25) recordVisible(f.worldPos, rx, ry, rz);
+      if (presence > 0.25) recordVisible(rx, ry, rz);
     }
 
     // 3. Update Solitary Obsidian Storm Medusas
@@ -2197,35 +2116,16 @@ export class JovianEcosystem {
       m.presence = presence;
 
       m.callPulse *= decayCall;
-      m.sonarExcite *= decaySonar;
 
-      if (presence <= 0.008) {
-        m.group.visible = false;
-        continue;
-      }
-
-      const bobY = Math.sin(t * m.bobFreq + m.phase) * m.bobAmp + (1.0 - presence) * m.altDriftSign * 65.0;
+      const bobY = Math.sin(t * m.bobFreq + m.phase) * m.bobAmp;
       const rx = wrapAxis(m.basePos.x - camX);
       const ry = wrapAxis(m.basePos.y + bobY - camY);
       const rz = wrapAxis(m.basePos.z - camZ);
       m.worldPos.set(camX + rx, camY + ry, camZ + rz);
 
-      const totalFade = computeEdgeFade(rx, ry, rz) * presence;
-      m.group.visible = totalFade > 0.008;
+      const fade = airFade(Math.hypot(rx, ry, rz));
+      m.group.visible = m.here || presence > 0.008;
       if (!m.group.visible) continue;
-
-      if (sonarActive) {
-        const dSonar = m.worldPos.distanceTo(sonarOrigin);
-        if (Math.abs(dSonar - sonarRadius) < m.baseScale * 1.25 + 56) {
-          m.sonarExcite = Math.max(m.sonarExcite, Math.min(1.0, sonarStrength * 1.35));
-          if (m.sonarHitId === 0 && t - this._lastSonarSignalTime > 2.4) {
-            m.sonarHitId = 1;
-            m.callPulse = 1.0;
-            this._lastSonarSignalTime = t;
-            sonarResponse = true;
-          }
-        }
-      }
 
       m.group.position.copy(m.worldPos);
       m.group.rotation.set(
@@ -2233,17 +2133,14 @@ export class JovianEcosystem {
         m.yawBase + t * 0.043,
         1.18 + Math.cos(t * 0.07 + m.phase) * 0.38
       );
-      m.group.scale.setScalar(m.baseScale * (0.35 + 0.65 * smoothstep(0.0, 0.72, totalFade)));
+      m.group.scale.setScalar(m.baseScale);
 
       m.bodyMat.uniforms.uCallPulse.value = m.callPulse;
-      m.bodyMat.uniforms.uSonarExcite.value = m.sonarExcite;
-      m.bodyMat.uniforms.uScaleFade.value = totalFade;
       m.arcMat.uniforms.uCallPulse.value = m.callPulse;
-      m.arcMat.uniforms.uSonarExcite.value = m.sonarExcite;
-      m.arcMat.uniforms.uScaleFade.value = totalFade;
-      m.mistMat.uniforms.uScaleFade.value = totalFade;
+      m.arcMat.uniforms.uScaleFade.value = fade;
+      m.mistMat.uniforms.uScaleFade.value = fade;
 
-      if (presence > 0.25) recordVisible(m.worldPos, rx, ry, rz);
+      if (presence > 0.25) recordVisible(rx, ry, rz);
     }
 
     // 4. Update Bioluminescent Vortex Seeds & Flux Cells + Laminar Spore Wake Trails
@@ -2269,7 +2166,6 @@ export class JovianEcosystem {
       const rawAff = h.isJelly ? affJelly : affManta;
       const presence = smoothstep(0.06 + h.presenceSpread, 0.42 + h.presenceSpread, rawAff);
       h.presence = presence;
-      h.sonarExcite *= decaySonar;
 
       const angle = h.flock.startAngle + t * h.flock.orbitSpeed - h.arcLag;
       this._evalFlockPoint(h.flock, angle, h.lateralOff, h.vertOff, this._tmpPos);
@@ -2280,16 +2176,10 @@ export class JovianEcosystem {
       const rz = wrapAxis(this._tmpPos.z - camZ);
       h.worldPos.set(camX + rx, camY + ry, camZ + rz);
 
-      const totalFade = computeEdgeFade(rx, ry, rz) * presence;
-      h.mesh.visible = totalFade > 0.008;
+      const fade = airFade(Math.hypot(rx, ry, rz));
+      h.mesh.visible = h.here || presence > 0.008;
 
       if (h.mesh.visible) {
-        if (sonarActive) {
-          const dSonar = h.worldPos.distanceTo(sonarOrigin);
-          if (Math.abs(dSonar - sonarRadius) < 62) {
-            h.sonarExcite = Math.max(h.sonarExcite, Math.min(1.0, sonarStrength * 1.4));
-          }
-        }
 
         h.mesh.position.copy(h.worldPos);
         this._tmpLook.subVectors(this._tmpNext, this._tmpPos).normalize();
@@ -2298,15 +2188,12 @@ export class JovianEcosystem {
         if (!h.isJelly) h.mesh.rotateZ(Math.sin(angle * 2.0 + h.phase) * 0.24);
         else h.mesh.rotateZ(t * 0.075 + h.phase);
 
-        h.mesh.scale.setScalar(h.baseScale * (0.28 + 0.72 * smoothstep(0.0, 0.7, totalFade)));
-        h.mat.uniforms.uSonarExcite.value = h.sonarExcite;
-        h.mat.uniforms.uScaleFade.value = totalFade;
+        h.mesh.scale.setScalar(h.baseScale);
 
-        if (presence > 0.25) recordVisible(h.worldPos, rx, ry, rz);
+        if (presence > 0.25) recordVisible(rx, ry, rz);
       }
 
       if (trails) {
-        const exciteFade = h.mesh.visible ? totalFade * (1.0 + h.sonarExcite * 1.4) : 0.0;
         for (let s = 0; s < perHunter; s++) {
           const idx = i * perHunter + s;
           if (!h.mesh.visible) {
@@ -2321,7 +2208,7 @@ export class JovianEcosystem {
           tPos[idx * 3 + 1] = h.worldPos.y + (this._tmpNext.y - this._tmpPos.y) + tScatter[idx * 3 + 1];
           tPos[idx * 3 + 2] = h.worldPos.z + (this._tmpNext.z - this._tmpPos.z) + tScatter[idx * 3 + 2];
           tMeta[idx * 4 + 0] = streamT;
-          tMeta[idx * 4 + 3] = exciteFade;
+          tMeta[idx * 4 + 3] = fade;
         }
       }
     }
@@ -2342,41 +2229,24 @@ export class JovianEcosystem {
       const presence = smoothstep(0.06 + sw.presenceSpread, 0.42 + sw.presenceSpread, affSiphon);
       sw.presence = presence;
       sw.callPulse *= decayCall;
-      sw.sonarExcite *= decaySonar;
-
-      if (presence <= 0.008) {
-        sw.mesh.visible = false;
-        continue;
-      }
 
       const rx = wrapAxis(sw.basePos.x - camX);
-      const ry = wrapAxis(sw.basePos.y + (1.0 - presence) * sw.altDriftSign * 70.0 - camY);
+      const ry = wrapAxis(sw.basePos.y - camY);
       const rz = wrapAxis(sw.basePos.z - camZ);
       sw.worldPos.set(camX + rx, camY + ry, camZ + rz);
 
-      const totalFade = computeEdgeFade(rx, ry, rz) * presence;
-      sw.mesh.visible = totalFade > 0.008;
+      sw.mesh.visible = sw.here || presence > 0.008;
       if (!sw.mesh.visible) continue;
-
-      if (sonarActive) {
-        const dSonar = sw.worldPos.distanceTo(sonarOrigin);
-        if (Math.abs(dSonar - sonarRadius) < sw.baseScale * 0.58 + 58) {
-          sw.sonarExcite = Math.max(sw.sonarExcite, Math.min(1.0, sonarStrength * 1.4));
-          sw.callPulse = Math.max(sw.callPulse, 0.85);
-        }
-      }
 
       sw.mesh.position.copy(sw.worldPos);
       this._tmpNext.copy(sw.worldPos).sub(sw.dir);
       sw.mesh.lookAt(this._tmpNext);
       sw.mesh.rotateZ(Math.sin(t * 0.09 + sw.phase) * 0.14);
-      sw.mesh.scale.setScalar(sw.baseScale * (0.35 + 0.65 * smoothstep(0.0, 0.72, totalFade)));
+      sw.mesh.scale.setScalar(sw.baseScale);
 
       sw.mat.uniforms.uCallPulse.value = sw.callPulse;
-      sw.mat.uniforms.uSonarExcite.value = sw.sonarExcite;
-      sw.mat.uniforms.uScaleFade.value = totalFade;
 
-      if (presence > 0.25) recordVisible(sw.worldPos, rx, ry, rz, 600);
+      if (presence > 0.25) recordVisible(rx, ry, rz, 600);
     }
 
     // 6. Update Aetheric Radiolarians
@@ -2386,35 +2256,15 @@ export class JovianEcosystem {
       const presence = smoothstep(0.06 + r.presenceSpread, 0.42 + r.presenceSpread, affRadio);
       r.presence = presence;
       r.callPulse *= decayCall;
-      r.sonarExcite *= decaySonar;
 
-      if (presence <= 0.008) {
-        r.group.visible = false;
-        continue;
-      }
-
-      const bobY = Math.sin(t * r.bobFreq + r.phase) * r.bobAmp + (1.0 - presence) * r.altDriftSign * 62.0;
+      const bobY = Math.sin(t * r.bobFreq + r.phase) * r.bobAmp;
       const rx = wrapAxis(r.basePos.x - camX);
       const ry = wrapAxis(r.basePos.y + bobY - camY);
       const rz = wrapAxis(r.basePos.z - camZ);
       r.worldPos.set(camX + rx, camY + ry, camZ + rz);
 
-      const totalFade = computeEdgeFade(rx, ry, rz) * presence;
-      r.group.visible = totalFade > 0.008;
+      r.group.visible = r.here || presence > 0.008;
       if (!r.group.visible) continue;
-
-      if (sonarActive) {
-        const dSonar = r.worldPos.distanceTo(sonarOrigin);
-        if (Math.abs(dSonar - sonarRadius) < r.baseScale * 1.4 + 55) {
-          r.sonarExcite = Math.max(r.sonarExcite, Math.min(1.0, sonarStrength * 1.45));
-          if (r.sonarHitId === 0 && t - this._lastSonarSignalTime > 2.4 && r.baseScale >= 40) {
-            r.sonarHitId = 1;
-            r.callPulse = 1.0;
-            this._lastSonarSignalTime = t;
-            sonarResponse = true;
-          }
-        }
-      }
 
       r.group.position.copy(r.worldPos);
       // The suspended cells lag behind the outer shell as it rolls.
@@ -2428,16 +2278,12 @@ export class JovianEcosystem {
         t * r.rotSpeed + r.phase - 0.44 * Math.cos(t * 0.11 + r.phase),
         0.21 * Math.cos(t * 0.18 + r.phase)
       );
-      r.group.scale.setScalar(r.baseScale * (0.35 + 0.65 * smoothstep(0.0, 0.72, totalFade)));
+      r.group.scale.setScalar(r.baseScale);
 
       r.shellMat.uniforms.uCallPulse.value = r.callPulse;
-      r.shellMat.uniforms.uSonarExcite.value = r.sonarExcite;
-      r.shellMat.uniforms.uScaleFade.value = totalFade;
       r.coreMat.uniforms.uCallPulse.value = r.callPulse;
-      r.coreMat.uniforms.uSonarExcite.value = r.sonarExcite;
-      r.coreMat.uniforms.uScaleFade.value = totalFade;
 
-      if (presence > 0.25) recordVisible(r.worldPos, rx, ry, rz);
+      if (presence > 0.25) recordVisible(rx, ry, rz);
     }
 
     // 7. Update Cyclone Leviathan Kites (Soaring Riding Pairs & V-Trios!)
@@ -2456,32 +2302,18 @@ export class JovianEcosystem {
       const presence = smoothstep(0.06 + k.presenceSpread, 0.42 + k.presenceSpread, affKite);
       k.presence = presence;
       k.callPulse *= decayCall;
-      k.sonarExcite *= decaySonar;
-
-      if (presence <= 0.008) {
-        k.mesh.visible = false;
-        continue;
-      }
 
       const angle = k.formation.startAngle + t * k.formation.orbitSpeed - k.arcLag;
       this._evalFlockPoint(k.formation, angle, k.lateralOff, k.vertOff, this._tmpPos);
       this._evalFlockPoint(k.formation, angle + 0.05, k.lateralOff, k.vertOff, this._tmpNext);
 
       const rx = wrapAxis(this._tmpPos.x - camX);
-      const ry = wrapAxis(this._tmpPos.y + (1.0 - presence) * 55.0 - camY);
+      const ry = wrapAxis(this._tmpPos.y - camY);
       const rz = wrapAxis(this._tmpPos.z - camZ);
       k.worldPos.set(camX + rx, camY + ry, camZ + rz);
 
-      const totalFade = computeEdgeFade(rx, ry, rz) * presence;
-      k.mesh.visible = totalFade > 0.008;
+      k.mesh.visible = k.here || presence > 0.008;
       if (!k.mesh.visible) continue;
-
-      if (sonarActive) {
-        const dSonar = k.worldPos.distanceTo(sonarOrigin);
-        if (Math.abs(dSonar - sonarRadius) < k.baseScale * 1.3 + 55) {
-          k.sonarExcite = Math.max(k.sonarExcite, Math.min(1.0, sonarStrength * 1.4));
-        }
-      }
 
       k.mesh.position.copy(k.worldPos);
       this._tmpLook.subVectors(this._tmpNext, this._tmpPos).normalize();
@@ -2489,13 +2321,11 @@ export class JovianEcosystem {
       k.mesh.lookAt(this._tmpNext);
       // Stately wide aerodynamic canyon banking into sweeping glides
       k.mesh.rotateZ(Math.sin(angle * 1.5 + k.phase) * 0.30);
-      k.mesh.scale.setScalar(k.baseScale * (0.35 + 0.65 * smoothstep(0.0, 0.72, totalFade)));
+      k.mesh.scale.setScalar(k.baseScale);
 
       k.mat.uniforms.uCallPulse.value = k.callPulse;
-      k.mat.uniforms.uSonarExcite.value = k.sonarExcite;
-      k.mat.uniforms.uScaleFade.value = totalFade;
 
-      if (presence > 0.25) recordVisible(k.worldPos, rx, ry, rz, 600);
+      if (presence > 0.25) recordVisible(rx, ry, rz, 600);
     }
 
     // 8. Update Solar Crown-Anemones (Solitary Floating Halo-Cities + Orbiting Satellite Polyps!)
@@ -2504,29 +2334,19 @@ export class JovianEcosystem {
       const presence = smoothstep(0.06 + ca.presenceSpread, 0.42 + ca.presenceSpread, affCrown);
       ca.presence = presence;
       ca.callPulse *= decayCall;
-      ca.sonarExcite *= decaySonar;
 
       if (!ca.isSatellite) {
         ca.basePos.addScaledVector(ca.drift, safeDt);
       }
 
-      if (presence <= 0.008) {
-        ca.mesh.visible = false;
-        continue;
-      }
-
       let rx, ry, rz;
       if (!ca.isSatellite) {
-        const bobY = Math.sin(t * ca.bobFreq + ca.phase) * ca.bobAmp + (1.0 - presence) * ca.altDriftSign * 60.0;
+        const bobY = Math.sin(t * ca.bobFreq + ca.phase) * ca.bobAmp;
         rx = wrapAxis(ca.basePos.x - camX);
         ry = wrapAxis(ca.basePos.y + bobY - camY);
         rz = wrapAxis(ca.basePos.z - camZ);
       } else {
         const parent = ca.parentElder;
-        if (!parent || !parent.mesh.visible) {
-          ca.mesh.visible = false;
-          continue;
-        }
         const orbitA = t * ca.orbitSpeed + ca.phase;
         rx = wrapAxis(parent.worldPos.x + Math.cos(orbitA) * ca.orbitR - camX);
         ry = wrapAxis(parent.worldPos.y + ca.orbitY + Math.sin(orbitA * 1.5) * 14.0 - camY);
@@ -2534,22 +2354,8 @@ export class JovianEcosystem {
       }
       ca.worldPos.set(camX + rx, camY + ry, camZ + rz);
 
-      const totalFade = computeEdgeFade(rx, ry, rz) * presence;
-      ca.mesh.visible = totalFade > 0.008;
+      ca.mesh.visible = ca.here || presence > 0.008;
       if (!ca.mesh.visible) continue;
-
-      if (sonarActive) {
-        const dSonar = ca.worldPos.distanceTo(sonarOrigin);
-        if (Math.abs(dSonar - sonarRadius) < ca.baseScale * 1.2 + 56) {
-          ca.sonarExcite = Math.max(ca.sonarExcite, Math.min(1.0, sonarStrength * 1.45));
-          if (!ca.isSatellite && ca.sonarHitId === 0 && t - this._lastSonarSignalTime > 2.4) {
-            ca.sonarHitId = 1;
-            ca.callPulse = 1.0;
-            this._lastSonarSignalTime = t;
-            sonarResponse = true;
-          }
-        }
-      }
 
       ca.mesh.position.copy(ca.worldPos);
       ca.mesh.rotation.set(
@@ -2557,20 +2363,25 @@ export class JovianEcosystem {
         t * 0.020 + ca.phase,
         ca.tiltZ + Math.cos(t * 0.045 + ca.phase) * 0.09
       );
-      ca.mesh.scale.setScalar(ca.baseScale * (0.35 + 0.65 * smoothstep(0.0, 0.72, totalFade)));
+      ca.mesh.scale.setScalar(ca.baseScale);
 
       ca.mat.uniforms.uCallPulse.value = ca.callPulse;
-      ca.mat.uniforms.uSonarExcite.value = ca.sonarExcite;
-      ca.mat.uniforms.uScaleFade.value = totalFade;
 
-      if (presence > 0.25) recordVisible(ca.worldPos, rx, ry, rz);
+      if (presence > 0.25) recordVisible(rx, ry, rz);
     }
 
-    return {
-      nearbyBioCount,
-      nearestCreaturePos: hasNearest ? this._nearestPos : null,
-      sonarResponse,
-    };
+    return { nearbyBioCount };
+  }
+
+  // Follow a floating-origin wrap. The toroidal box is not a divisor of the
+  // wrap period, so without this every colony lands somewhere else in the sky.
+  shiftOrigin(delta) {
+    for (const group of [this.floaterPods, this.hunterFlocks, this.kiteFormations]) {
+      for (const member of group) member.anchor.add(delta);
+    }
+    for (const group of [this.medusas, this.siphonophores, this.radiolarians, this.crownAnemones]) {
+      for (const member of group) member.basePos?.add(delta);
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -2612,7 +2423,6 @@ export class JovianEcosystem {
     }
 
     best.callPulse = 1.0;
-    best.sonarExcite = Math.max(best.sonarExcite, 0.9);
 
     if (best.type === 'floater' && best.pod) {
       for (let i = 0; i < best.pod.members.length; i++) {

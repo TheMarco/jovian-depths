@@ -711,7 +711,7 @@ export class VortexStormSystem {
         seed: spec.seed,
         driftVel: new THREE.Vector3(spec.driftVel[0], spec.driftVel[1], spec.driftVel[2]),
         visibility: 0.0,
-        showcaseBoost: i === 0 ? 0.35 : 0.0, // Gentle opening visibility boost for hero distant funnel
+        showcaseBoost: 0.0,
         internalFlash: 0.0,
         nextFlashTime: 2.5 + i * 2.1,
         meshes: [],
@@ -825,13 +825,13 @@ export class VortexStormSystem {
     };
 
     loader.load(
-      '/assets/textures/vapor-albedo.png',
+      '/assets/textures/vapor-albedo.webp',
       (tex) => applyTex('uVaporAlbedo', tex, THREE.SRGBColorSpace),
       undefined,
       () => {}
     );
     loader.load(
-      '/assets/textures/vapor-normal.png',
+      '/assets/textures/vapor-normal.avif',
       (tex) => applyTex('uVaporNormal', tex, THREE.NoColorSpace),
       undefined,
       () => {}
@@ -967,6 +967,11 @@ export class VortexStormSystem {
     return v.pos.clone();
   }
 
+  // Hold each funnel in place when the flight origin wraps.
+  shiftOrigin(delta) {
+    for (const vortex of this.vortices) vortex.pos.add(delta);
+  }
+
   update(
     dt,
     elapsed,
@@ -975,7 +980,8 @@ export class VortexStormSystem {
     stormIntensity = 0.45,
     windMultiplier = 1.0,
     fxMultiplier = 1.0,
-    activeBolts = []
+    activeBolts = [],
+    frontNear = () => 1
   ) {
     const safeDt = Math.min(Math.max(dt || 0.016, 0.0005), 0.08);
     this._lastElapsed = elapsed;
@@ -1036,7 +1042,8 @@ export class VortexStormSystem {
       const targetVis =
         fxScale <= 0.01
           ? 0.0
-          : Math.min(1.0, Math.max(baseVis * slotWeight, v.showcaseBoost * 0.95)) * boxFade;
+          // A funnel hangs from a front. Out in the open only a summoned one stands.
+          : Math.min(1.0, Math.max(baseVis * slotWeight * frontNear(v.pos), v.showcaseBoost * 0.95)) * boxFade;
 
       v.visibility += (targetVis - v.visibility) * (1.0 - Math.exp(-safeDt * 1.8));
 

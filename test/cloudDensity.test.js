@@ -5,6 +5,24 @@ import { sampleApproxCloudDensity } from '../src/rendering/HDRPipeline.js';
 import { CLOUD_SHAPE_FREQUENCY } from '../src/shaders/volumetricClouds.js';
 import { BIOMES, BiomeDirector } from '../src/world/biomes.js';
 import { WeatherField } from '../src/world/weatherField.js';
+import { buildCloudCeilings } from '../src/world/noiseTextures.js';
+
+test('empty-space bounds cover bilinear taps across weather tiles and the world seam', () => {
+  const weather = new Uint8Array(32 * 32 * 4);
+  // A tall column at the corner affects four blocks, including the three
+  // reached by filtering across the repeating edges.
+  weather[0] = 252;
+  weather[3] = 235;
+  const limit = Math.ceil((145 * 252 + 195 * 235) / 510);
+  weather[4 * (16 * 32 + 16) + 3] = 255;
+  const peak = Math.ceil(195 / 2);
+  assert.deepEqual([...buildCloudCeilings(weather, 32)], [
+    limit, 0, 0, limit,
+    0, peak, peak, 0,
+    0, peak, peak, 0,
+    limit, 0, 0, limit,
+  ]);
+});
 
 // A single bank crossing the repeat seam in an otherwise uniform weather cell.
 // Only the shape texture can distinguish its interior from the clear gap.

@@ -1,6 +1,14 @@
 import * as THREE from 'three';
 import { CLOUD_SHADOW_FRAG, CLOUD_SHAPE_FREQUENCY, FULLSCREEN_VERT, SHADOW_ATLAS_SIZE, VOLUMETRIC_CLOUDS_FRAG } from '../shaders/volumetricClouds.js';
+import { BIOMES } from '../world/biomes.js';
+import { biomeCover, cloudCoverUniform, coverKeep, frontAt } from '../world/cloudCover.js';
+import { AIR_END, AIR_START } from '../entities/visibility.js';
+import { FarLightning, MAX_FAR_STRIKES } from '../world/farLightning.js';
 import { CLOUD_TIME_SCALE } from '../world/weatherField.js';
+import { blendGrades, blendHaze, GRADE_LEVELS } from './cloudGrade.js';
+import { PaintedSky } from './paintedSky.js';
+
+const NATURAL_STORM = 0.45; // The storm slider's resting position.
 
 /**
  * Full-HDR WebGL2 Rendering Pipeline (HalfFloatType throughout):
@@ -13,17 +21,35 @@ import { CLOUD_TIME_SCALE } from '../world/weatherField.js';
  *      depth-edge rejection and spatial filtering for newly revealed pixels.
  * 3. Snapped-Texel Depth-Aware Bilateral Upsample & Scene Compositing + In-Cloud Vapor Immersion
  * 4. 5-Level Dual-Kawase HDR Bloom
- * 5. Final True Rec2020 AgX Filmic HDR Tone Mapping + Vignette
+ * 5. Final True Rec2020 AgX Filmic HDR Tone Mapping + painted far sky + Vignette
+ * 6. Edge filter for silhouettes and bright veins (the scene itself is multisampled from High up)
  */
+
+// The same boundaries apply to every pixel. Build them on quality changes
+// instead of evaluating the recurrence at every sample of every ray.
+function marchIntervals(count) {
+  const intervals = new Float32Array(84 * 2);
+  let start = 0;
+  for (let i = 0; i < count; ++i) {
+    const far = Math.max(0, start - 280);
+    const base = 3.8 + 4.2 * THREE.MathUtils.smoothstep(start, 4, 34);
+    intervals[2 * i] = start;
+    intervals[2 * i + 1] = (base + 0.030 * start + 0.000021 * far * far) * 79 / count;
+    start += intervals[2 * i + 1];
+  }
+  return intervals;
+}
 
 const CLOUD_TAA_FRAG = /* glsl */ `
 precision highp float;
 in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
+layout(location = 1) out vec2 historyMeta;
 
 uniform sampler2D uCurrCloudTex;
 uniform sampler2D uCurrMetaTex;
 uniform sampler2D uPrevCloudTex;
+uniform sampler2D uPrevHistoryMeta;
 uniform vec2 uCloudTexelSize;
 
 uniform mat4 uInvProjection;
@@ -66,6 +92,10 @@ vec3 compYCoCgToHdr(vec3 ycc) {
 
 void main() {
   vec4 meta = texture(uCurrMetaTex, vUv);
+  // Signed distance separates open sky from solid occluders. The second
+  // channel tracks how long this footprint has had trustworthy history.
+  float surface = meta.b > 0.5 ? 1.0 : -1.0;
+  historyMeta = vec2(surface * meta.r, 1.0);
 
   // Each half-texel diagonal bilinear tap covers all four ray phases.
   // Their average forms a centered 3x3 tent that also works without
@@ -105,6 +135,7 @@ void main() {
   spatial /= taps;
   depthAndCrest /= taps;
   float cloudDist = max(depthAndCrest.x, 1.5);
+  historyMeta.x = surface * cloudDist;
   float depthEdgeCount = 4.0 - taps;
 
   // Reconstruct world-space ray direction and reproject through previous camera rotation + world delta
@@ -125,6 +156,18 @@ void main() {
     fragColor = spatial;
     return;
   }
+
+  vec2 prev = texture(uPrevHistoryMeta, prevUv).rg;
+  if (prev.x * surface <= 0.0 || any(isnan(prev)) || any(isinf(prev))) {
+    fragColor = spatial;
+    return;
+  }
+  // A translucent cloud's mean depth changes with its opacity. Allow
+  // more motion there than at a hard foreground silhouette.
+  float expected = length(prevLocalPos);
+  float tolerance = 5.0 + expected * (surface > 0.0 ? 0.21 : 0.065);
+  float trust = 1.0 - smoothstep(tolerance, 2.6 * tolerance, abs(abs(prev.x) - expected));
+  historyMeta.y = 1.0 + min(prev.y, 7.0) * trust * (1.0 - uLightningDelta);
 
   vec3 mean = m1 / taps;
   vec3 sigma = sqrt(max(vec3(0.0), m2 / taps - mean * mean));
@@ -156,6 +199,7 @@ void main() {
   float velFactor = clamp(length(uvVelPx) * 0.032, 0.0, 1.0);
   float edgeReject = clamp(depthEdgeCount * 0.18, 0.0, 0.48);
   float blendAlpha = clamp(mix(0.16, 0.36, velFactor) + edgeReject + uLightningDelta * 0.40, 0.15, 0.92);
+  blendAlpha = max(blendAlpha, 1.0 / historyMeta.y);
 
   // Blend in the compressed mean on turbulent rims. Keep the linear
   // average on bright pinpoints so compression doesn't dull them.
@@ -189,6 +233,17 @@ float linDepth(float d) {
   return (2.0 * uNear * uFar) / (uFar + uNear - z * (uFar - uNear));
 }
 
+// Rims and spines are finer than the cloud buffer, so none of its texels holds
+// the light that reaches them. Work it out from the open ray beside them: 'ray'
+// is its cloud colour and open share, 'mean' its average distance. Returns the
+// cloud in front in rgb and the light that reaches a body at depth z in alpha.
+vec4 besideRay(vec4 ray, float mean, float z, out float melt) {
+  melt = smoothstep(${AIR_START.toFixed(1)}, ${AIR_END.toFixed(1)}, z);
+  float cloudAt = (mean - ray.a * 4600.0) / max(0.02, 1.0 - ray.a);
+  float beyond = smoothstep(0.7 * z, 1.1 * z, cloudAt);
+  return vec4(ray.rgb * mix(1.0, melt, beyond), mix(ray.a, 1.0, beyond) * (1.0 - melt));
+}
+
 void main() {
   vec4 sceneCol = texture(uSceneColor, vUv);
   float centerRawDepth = texture(uSceneDepth, vUv).r;
@@ -199,6 +254,13 @@ void main() {
   // sky in this footprint. Only silhouettes and solids need depth taps.
   vec2 mistSky = texture(uCloudMetaTex, vUv).gb;
   vec4 cloud = texture(uCloudTex, vUv);
+  // Multisampling leaves the covered fraction of an edge pixel in alpha.
+  // The rest of that pixel is open sky, not the shadowed air in front of
+  // the animal, so keep the two sides of the silhouette apart.
+  float coverage = clamp(sceneCol.a, 0.0, 1.0);
+  vec4 behind = vec4(0.0);
+  float behindOpen = 0.0;
+  float bodyOpen = mistSky.x; // sky seen through a distant, thinning body
   if (!isSkyPixel || mistSky.y < 0.9995) {
     vec2 cell = vUv / uCloudTexelSize - 0.5;
     vec2 origin = (floor(cell) + 0.5) * uCloudTexelSize;
@@ -210,9 +272,21 @@ void main() {
     vec2 f = fract(cell);
     vec4 weights = vec4(1.0 - f.x, f.x, 1.0 - f.x, f.x)
                  * vec4(1.0 - f.y, 1.0 - f.y, f.y, f.y);
+    vec4 corners = weights;
+    vec4 through = vec4(texture(uCloudMetaTex, origin).g, texture(uCloudMetaTex, origin + dx).g,
+                        texture(uCloudMetaTex, origin + dy).g, texture(uCloudMetaTex, origin + dx + dy).g);
     if (isSkyPixel) {
       weights *= sky;
     } else {
+      if (coverage < 0.996) {
+        vec4 open = (weights + 0.02) * sky;
+        float openSum = dot(open, vec4(1.0));
+        if (openSum > 0.0) behind = vec4((texture(uCloudTex, origin).rgb * open.x
+          + texture(uCloudTex, origin + dx).rgb * open.y + texture(uCloudTex, origin + dy).rgb * open.z
+          + texture(uCloudTex, origin + dx + dy).rgb * open.w) / openSum, 1.0);
+        if (openSum > 0.0) behindOpen = dot(open, vec4(texture(uCloudTex, origin).a, texture(uCloudTex, origin + dx).a,
+          texture(uCloudTex, origin + dy).a, texture(uCloudTex, origin + dx + dy).a)) / openSum;
+      }
       vec4 z = vec4(linDepth(depths.x), linDepth(depths.y), linDepth(depths.z), linDepth(depths.w));
       vec4 diff = (z - centerZ) / max(14.0, centerZ * 0.12);
       weights *= (1.0 - sky) * exp(-2.8 * diff * diff);
@@ -221,8 +295,17 @@ void main() {
     if (total > 0.0001 && total < 0.997) {
       cloud = (texture(uCloudTex, origin) * weights.x + texture(uCloudTex, origin + dx) * weights.y
              + texture(uCloudTex, origin + dy) * weights.z + texture(uCloudTex, origin + dx + dy) * weights.w) / total;
-    } else if (total <= 0.0001 && !isSkyPixel) {
-      cloud = vec4(0.0, 0.0, 0.0, 1.0);
+      if (!isSkyPixel) bodyOpen = dot(weights, through) / total;
+    } else if (total <= 0.0001) {
+      // Nothing in the cloud buffer matches this pixel. All the light on the
+      // rays around it counts, whether it ends on a body or passes one.
+      cloud.a = dot(corners, vec4(texture(uCloudTex, origin).a, texture(uCloudTex, origin + dx).a,
+        texture(uCloudTex, origin + dy).a, texture(uCloudTex, origin + dx + dy).a) + through * (1.0 - sky));
+      if (!isSkyPixel) {
+        float melt, open = cloud.a;
+        cloud = besideRay(cloud, texture(uCloudMetaTex, vUv).r, centerZ, melt);
+        bodyOpen = open * melt;
+      }
     }
   }
 
@@ -230,10 +313,30 @@ void main() {
   // Fade depthless particles in nearby vapour without painting over the
   // volume's own shadows, lit edges or clear gaps with a screen-space veil.
   float visibility = 1.0 - 0.88 * smoothstep(0.04, 0.75, mistSky.x);
-  vec3 finalHdr = isSkyPixel
-    ? cloud.rgb * (1.0 - clamp(sceneCol.a, 0.0, 1.0) * visibility) + sceneCol.rgb * visibility
-    : sceneCol.rgb * cloud.a + cloud.rgb;
-  fragColor = vec4(finalHdr, 1.0);
+  vec3 finalHdr;
+  float openSky = 0.0;
+  if (isSkyPixel) {
+    if (coverage > 0.004) {
+      // The depth sample missed, but a body's rim may cross this pixel.
+      ivec2 at = ivec2(gl_FragCoord.xy);
+      float rim = 1.0;
+      for (int i = 0; i < 9; i++) rim = min(rim, texelFetch(uSceneDepth, at + ivec2(i % 3, i / 3) - 1, 0).r);
+      if (rim < 0.99995) {
+        float melt, light = besideRay(cloud, texture(uCloudMetaTex, vUv).r, linDepth(rim), melt).a;
+        sceneCol.rgb *= light;
+        coverage *= light;
+      }
+    }
+    finalHdr = cloud.rgb * (1.0 - coverage * visibility) + sceneCol.rgb * visibility;
+    openSky = cloud.a * (1.0 - coverage * visibility);
+  } else if (behind.a > 0.5) {
+    finalHdr = sceneCol.rgb * cloud.a + mix(behind.rgb, cloud.rgb, coverage);
+    openSky = mix(behindOpen, bodyOpen, coverage);
+  } else {
+    finalHdr = sceneCol.rgb / max(coverage, 0.25) * cloud.a + cloud.rgb;
+    openSky = bodyOpen;
+  }
+  fragColor = vec4(finalHdr, openSky);
 }
 `;
 
@@ -319,19 +422,7 @@ void main() {
 }
 `;
 
-const FINAL_AGX_FRAG = /* glsl */ `
-precision highp float;
-in vec2 vUv;
-layout(location = 0) out vec4 fragColor;
-
-uniform sampler2D uHdrTex;
-uniform sampler2D uBloomTex;
-uniform float uBloomStrength;
-uniform float uExposure;
-uniform float uBoostAmount;
-uniform float uLightningFlash;
-uniform float uAmmoniaLight;
-
+const AGX_GLSL = /* glsl */ `
 // Exact Rec2020 AgX Filmic HDR Tone Mapping (Troy Sobotka / Blender 4 / Filament)
 const mat3 LINEAR_SRGB_TO_REC2020 = mat3(
   vec3(0.6274, 0.0691, 0.0164),
@@ -396,6 +487,152 @@ vec3 agxToneMapLinear(vec3 val) {
   val = LINEAR_REC2020_TO_SRGB * val;
   return clamp(val, 0.0, 1.0);
 }
+`;
+
+// The painting as distant air: heavily blurred, laid out by world bearing, and
+// taken back through the tone map so that haze of this colour ends up as
+// painted. Small enough to redo whenever the sky changes.
+const SKY_AIR_FRAG = /* glsl */ `
+precision highp float;
+in vec2 vUv;
+layout(location = 0) out vec4 fragColor;
+uniform sampler2D uSkyA;
+uniform sampler2D uSkyB;
+uniform vec4 uSkySun;
+uniform float uSkyMix;
+${AGX_GLSL}
+void main() {
+  vec3 sum = vec3(0.0);
+  float total = 0.0;
+  for (int i = 0; i < 64; i++) {
+    float r = sqrt((float(i) + 0.5) / 64.0), a = float(i) * 2.3999632;
+    vec2 at = vUv + r * vec2(cos(a) * 0.045, sin(a) * 0.05);
+    at.y = clamp(at.y, 0.05, 0.95);
+    vec3 c = textureLod(uSkyA, vec2(uSkySun.x + at.x - uSkySun.y / 6.2831853, at.y), 0.0).rgb;
+    if (uSkyMix > 0.0) c = mix(c, textureLod(uSkyB, vec2(uSkySun.z + at.x - uSkySun.w / 6.2831853, at.y), 0.0).rgb, uSkyMix);
+    float w = exp(-1.6 * r * r);
+    sum += c * w;
+    total += w;
+  }
+  vec3 goal = sum / total, light = goal;
+  for (int i = 0; i < 16; i++)
+    light *= pow(clamp((goal + 0.002) / (agxToneMapLinear(light * 1.15) + 0.002), vec3(0.4), vec3(2.5)), vec3(0.7));
+  fragColor = vec4(light, 1.0);
+}
+`;
+
+const FINAL_AGX_FRAG = /* glsl */ `
+precision highp float;
+in vec2 vUv;
+layout(location = 0) out vec4 fragColor;
+
+uniform sampler2D uHdrTex;
+uniform sampler2D uBloomTex;
+uniform float uBloomStrength;
+uniform float uExposure;
+uniform float uBoostAmount;
+uniform float uLightningFlash;
+uniform float uAmmoniaLight;
+// Two paintings of the far sky, so one biome can dissolve into the next.
+uniform sampler2D uSkyA;
+uniform sampler2D uSkyB;
+uniform vec4 uSkySun; // for each: where its sun sits across the picture, and its bearing in the world
+uniform float uSkyMix;
+uniform float uSkyDim;
+uniform vec2 uSkyAurora; // for each: how much its northern lights move
+uniform float uSkyTime;
+uniform mat4 uInvProjection;
+uniform mat4 uInvView;
+
+float rayNoise(float x) {
+  float i = floor(x), f = fract(x);
+  vec2 h = fract(sin(vec2(i, i + 1.0) * 127.1) * 43758.5453);
+  return mix(h.x, h.y, f * f * (3.0 - 2.0 * f));
+}
+
+// The curtains keep moving: fine rays drift along everything that glows green.
+vec3 shimmer(vec3 c, float turn, float height, float amount) {
+  float rays = rayNoise(turn * 46.0 + uSkyTime * 0.55) * rayNoise(turn * 17.0 - uSkyTime * 0.31)
+             + 0.5 * rayNoise(turn * 5.0 + uSkyTime * 0.17);
+  float curtain = smoothstep(0.004, 0.07, c.g - max(c.r, c.b)) * smoothstep(0.02, 0.14, height);
+  return c * (1.0 + amount * curtain * (rays * 1.5 - 0.62));
+}
+
+// Lightning in the painted storms. See farLightning.js.
+uniform int uFarCount;
+uniform vec4 uFarGlow[${MAX_FAR_STRIKES}];
+uniform vec4 uFarPath[${MAX_FAR_STRIKES}];
+uniform vec4 uFarLook[${MAX_FAR_STRIKES}];
+uniform vec3 uFarColor;
+
+// Straight stretches between random points, so a channel gets real kinks.
+float kink(float x, float seed) {
+  float i = floor(x), f = fract(x);
+  vec2 h = fract(sin((vec2(i, i + 1.0) + seed) * 127.1) * 43758.5453);
+  return mix(h.x, h.y, f) - 0.5;
+}
+
+float channel(float s, float seed) {
+  float ends = smoothstep(0.0, 0.08, s);
+  return (kink(s * 5.0, seed) * 0.26 + kink(s * 14.0, seed + 31.0) * 0.11 + kink(s * 41.0, seed + 67.0) * 0.045) * ends;
+}
+
+vec3 farLightning(vec3 c, float turn, float height) {
+  // What the painting shows here decides how the light falls on it.
+  float relief = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  float squeeze = cos(height);
+  float pixel = max(fwidth(height), 0.0004);
+  vec3 add = vec3(0.0);
+  for (int i = 0; i < uFarCount; i++) {
+    vec4 g = uFarGlow[i];
+    if (g.w < 0.004) continue;
+    vec2 d = vec2((mod(turn - g.x + 3.14159265, 6.2831853) - 3.14159265) * squeeze * 0.72, height - g.y) / g.z;
+    float r2 = dot(d, d);
+    if (r2 < 9.0) {
+      float inside = exp(-r2 * 1.5) + 0.22 * exp(-r2 * 0.4);
+      add += uFarColor * (inside * g.w * (0.05 + 1.5 * relief + 0.45 * sqrt(relief)));
+    }
+    vec4 p = uFarPath[i], k = uFarLook[i];
+    float drop = p.y - p.w;
+    if (k.y < 0.01 || drop < 0.001) continue;
+    float s = (p.y - height) / drop;
+    if (s < -0.01 || s > 1.02) continue;
+    float x = (mod(turn - p.x + 3.14159265, 6.2831853) - 3.14159265) * squeeze;
+    if (abs(x) > drop * 1.4) continue;
+    float lean = p.z - p.x;
+    float w = max(pixel * 0.62, 0.00042);
+    float trunk = abs(x - lean * s - channel(s, k.x) * drop);
+    // Air between here and there softens the channel and thins its light.
+    float line = exp(-trunk * trunk / (w * w)) + 0.10 * exp(-trunk / (w * 7.0));
+    for (int b = 0; b < 3; b++) {
+      float from = 0.16 + 0.22 * float(b) + 0.1 * kink(float(b) + 0.5, k.x + 7.0);
+      float reach = 0.36 - 0.05 * float(b);
+      float q = (s - from) / reach;
+      if (q < 0.0 || q > 1.0) continue;
+      float side = (b == 1 ? -1.0 : 1.0) * k.z;
+      float root = lean * from + channel(from, k.x) * drop;
+      float fork = abs(x - root - (side * (0.55 + 0.2 * float(b)) * q * reach + kink(q * 9.0, k.x + 11.0 * float(b)) * 0.07 * smoothstep(0.0, 0.2, q)) * drop);
+      line += exp(-fork * fork / (w * w * 0.6)) * (1.0 - q) * 0.45;
+    }
+    add += mix(uFarColor, vec3(1.0), 0.45) * min(line, 1.2) * k.y * 0.85;
+  }
+  return c + add * (1.0 - 0.55 * c);
+}
+
+vec3 paintedSky(vec3 rd) {
+  float turn = atan(rd.x, -rd.z);
+  float v = 0.5 + asin(clamp(rd.y, -1.0, 1.0)) / 3.14159265;
+  vec3 a = textureLod(uSkyA, vec2(uSkySun.x + (turn - uSkySun.y) / 6.2831853, v), 0.0).rgb;
+  if (uSkyAurora.x > 0.0) a = shimmer(a, turn, rd.y, uSkyAurora.x);
+  if (uSkyMix <= 0.0) return a;
+  vec3 b = textureLod(uSkyB, vec2(uSkySun.z + (turn - uSkySun.w) / 6.2831853, v), 0.0).rgb;
+  if (uSkyAurora.y > 0.0) b = shimmer(b, turn, rd.y, uSkyAurora.y);
+  // The brighter parts of the arriving sky come through first, as light would.
+  float lead = dot(sqrt(b) - sqrt(a), vec3(0.3333));
+  return mix(a, b, clamp(uSkyMix + lead * 2.4 * uSkyMix * (1.0 - uSkyMix), 0.0, 1.0));
+}
+
+${AGX_GLSL}
 
 vec3 linearToSrgb(vec3 c) {
   vec3 safe = max(c, vec3(0.0));
@@ -420,7 +657,13 @@ void main() {
     hdr = texture(uHdrTex, vUv).rgb;
   }
 
-  vec3 combined = hdr + texture(uBloomTex, vUv).rgb * (uBloomStrength * 0.29);
+  vec3 glow = texture(uBloomTex, vUv).rgb * (uBloomStrength * 0.29);
+  float openSky = texture(uHdrTex, vUv).a;
+  float solid = 1.0 - openSky;
+  // Tone-map cloud in front of the painting as if it were opaque, then
+  // lay it over. Faint sparks and glows are added on their own.
+  float veil = smoothstep(0.004, 0.03, solid);
+  vec3 combined = hdr / mix(1.0, max(solid, 0.02), veil) + glow * (1.0 - 0.8 * openSky);
 
   // Dynamic exposure adaptation (smooth iris compression during close superbolts)
   float adaptExposure = uExposure / (1.0 + uLightningFlash * 0.28);
@@ -434,6 +677,15 @@ void main() {
   float dusk = uAmmoniaLight * (1.0 - smoothstep(0.60, 0.98, light));
   mappedLinear *= mix(vec3(1.0), lightTint, dusk);
 
+  if (openSky > 0.0) {
+    vec4 ray = uInvProjection * vec4(vUv * 2.0 - 1.0, 1.0, 1.0);
+    vec3 rd = normalize(mat3(uInvView) * (ray.xyz / ray.w));
+    vec3 painted = paintedSky(rd) * uSkyDim;
+    if (uFarCount > 0) painted = min(farLightning(painted, atan(rd.x, -rd.z), asin(clamp(rd.y, -1.0, 1.0))), vec3(1.0));
+    vec3 front = mappedLinear * mix(1.0, solid, veil);
+    mappedLinear = painted * openSky + front * (1.0 - 0.6 * openSky * painted);
+  }
+
   // Delicate photographic vignette in linear light
   float vig = 1.0 - smoothstep(0.05, 0.56, distSq) * 0.44;
   mappedLinear *= vig;
@@ -445,15 +697,54 @@ void main() {
 }
 `;
 
+// Edge filter on the display image (after Lottes, FXAA 3.11). Multisampling
+// smooths silhouettes, but bright veins and rims alias inside them. Running
+// last, on encoded colour, treats an HDR rim like any other edge.
+const EDGE_FILTER_FRAG = /* glsl */ `
+precision highp float;
+in vec2 vUv;
+layout(location = 0) out vec4 fragColor;
+
+uniform sampler2D uImage;
+uniform vec2 uTexelSize;
+
+float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+void main() {
+  vec3 center = texture(uImage, vUv).rgb;
+  float m = luma(center);
+  float nw = luma(texture(uImage, vUv + vec2(-0.5, -0.5) * uTexelSize).rgb);
+  float ne = luma(texture(uImage, vUv + vec2( 0.5, -0.5) * uTexelSize).rgb);
+  float sw = luma(texture(uImage, vUv + vec2(-0.5,  0.5) * uTexelSize).rgb);
+  float se = luma(texture(uImage, vUv + vec2( 0.5,  0.5) * uTexelSize).rgb);
+  float lo = min(m, min(min(nw, ne), min(sw, se)));
+  float hi = max(m, max(max(nw, ne), max(sw, se)));
+  // Clouds are soft already. Leave everything but a hard step untouched.
+  if (hi - lo < max(0.045, hi * 0.14)) {
+    fragColor = vec4(center, 1.0);
+    return;
+  }
+  vec2 dir = vec2((sw + se) - (nw + ne), (nw + sw) - (ne + se));
+  float bias = max((nw + ne + sw + se) * 0.03125, 0.0078);
+  dir = clamp(dir / (min(abs(dir.x), abs(dir.y)) + bias), -8.0, 8.0) * uTexelSize;
+  vec3 near = 0.5 * (texture(uImage, vUv - dir / 6.0).rgb + texture(uImage, vUv + dir / 6.0).rgb);
+  vec3 wide = 0.5 * near + 0.25 * (texture(uImage, vUv - dir * 0.5).rgb + texture(uImage, vUv + dir * 0.5).rgb);
+  float y = luma(wide);
+  fragColor = vec4(y < lo || y > hi ? near : wide, 1.0);
+}
+`;
+
 export const QUALITY_PRESETS = {
-  medium: { volScale: 0.48, minVolScale: 0.30, maxSteps: 44, lightSteps: 3, dprCap: 1.25, qualityLevel: 0 },
-  high: { volScale: 0.56, minVolScale: 0.32, maxSteps: 52, lightSteps: 3, dprCap: 1.5, qualityLevel: 1 },
-  ultra: { volScale: 0.68, minVolScale: 0.34, maxSteps: 64, lightSteps: 4, dprCap: 1.75, qualityLevel: 2 },
-  cinematic: { volScale: 0.82, minVolScale: 0.37, maxSteps: 76, lightSteps: 5, dprCap: 2.0, qualityLevel: 3 },
+  medium: { volScale: 0.48, minVolScale: 0.30, maxSteps: 44, lightSteps: 3, dprCap: 1.25, qualityLevel: 0, samples: 0 },
+  high: { volScale: 0.56, minVolScale: 0.32, maxSteps: 52, lightSteps: 3, dprCap: 1.5, qualityLevel: 1, samples: 4 },
+  ultra: { volScale: 0.68, minVolScale: 0.34, maxSteps: 64, lightSteps: 4, dprCap: 1.75, qualityLevel: 2, samples: 4 },
+  cinematic: { volScale: 0.82, minVolScale: 0.37, maxSteps: 76, lightSteps: 5, dprCap: 2.0, qualityLevel: 3, samples: 4 },
 };
 
 const WEATHER_INV_SCALE = 1.0 / 7200.0;
 let _sharedCloudTextures;
+const _cover = new THREE.Vector4();
+const _farAir = new THREE.Color();
 
 function _smoothstep(edge0, edge1, x) {
   const t = THREE.MathUtils.clamp((x - edge0) / Math.max(1e-6, edge1 - edge0), 0, 1);
@@ -511,9 +802,10 @@ export function sampleApproxCloudDensity(worldPos, biomeOrStrata = 1, options = 
   const {
     strataScale = 1, cavernOpenness = 0.74, cirrusStreaks = 0.32, densityScale = 1,
     vortexStrength = 0.6, canyonWallStrength = 1, castleTowerStrength = 1,
-    ribbonShearStrength = 0, billowSharpness = 1,
+    ribbonShearStrength = 0, billowSharpness = 1, starFieldStrength = 0.15, auroraStrength = 0,
   } = biome;
-  const { weather, effectiveStorm = 0, turbulenceMultiplier = 1, densityMultiplier = 1 } = options;
+  const { weather, effectiveStorm = 0, turbulenceMultiplier = 1, densityMultiplier = 1,
+    cloudCover = 1, cloudHeight = 1 } = options;
   const phase = (weather?.phase ?? 0) * CLOUD_TIME_SCALE;
   const wind = weather?.flow?.x ?? 0;
   const updraft = weather?.flow?.y ?? 0;
@@ -529,6 +821,23 @@ export function sampleApproxCloudDensity(worldPos, biomeOrStrata = 1, options = 
   const localTopAlt = 505 + w.a * 195 + w.r * 145;
   const stratCloudFade = 1 - _smoothstep(localTopAlt - 195, localTopAlt + 125, y);
   if (stratCloudFade <= 0.01) return 0;
+  const keep = cloudCover >= 1 && cloudHeight >= 1 ? 1 : coverKeep(x, y, z, w,
+    cloudCoverUniform(biomeCover(cloudCover, biome, effectiveStorm), cloudHeight, weather?.phase ?? 0, _cover));
+  if (keep <= 0.08) return 0;
+
+  // Twilight and polar skies keep their upper vault clear.
+  const twilight = _smoothstep(0.55, 1.32, starFieldStrength) * (1 - _smoothstep(0.25, 0.75, auroraStrength));
+  const polar = _smoothstep(0.65, 1.25, auroraStrength);
+  let vault = 1, twilightCliff = 0;
+  if (twilight > 0.01) {
+    const bend = Math.sin(z * 0.0014) * 140;
+    const ceiling = 34 + Math.max(0, (x + 85 + bend) * 0.52);
+    const below = 1 - _smoothstep(ceiling - 42, ceiling + 68, y);
+    vault = 1 + (below - 1) * twilight * 0.96;
+    twilightCliff = _smoothstep(-20, 420, x + bend) * below * twilight;
+  }
+  if (polar > 0.01) vault *= 1 - _smoothstep(185, 340, y) * polar * 0.82 * (1 - twilight);
+  if (stratCloudFade * vault * keep <= 0.005) return 0;
 
   const abyssZone = 1 - _smoothstep(-780, -320, y);
   const lift = (y - py) * (0.75 + 0.52 * w.r);
@@ -562,10 +871,11 @@ export function sampleApproxCloudDensity(worldPos, biomeOrStrata = 1, options = 
   const deckPhase = (yLocal + 52) * 0.006 * strataScale;
   const deckLo = 0.42 - 0.48 * cavernOpenness - abyssZone * 0.12;
   const deckHi = -0.42 - 0.42 * cavernOpenness;
-  const deck = 1 - _smoothstep(deckHi, deckLo, Math.cos(deckPhase));
+  const deck = Math.max(1 - _smoothstep(deckHi, deckLo, Math.cos(deckPhase)),
+    twilight * (1 - _smoothstep(-145, -45, y + (w.a - 0.5) * 55)));
   const basin = _smoothstep(0.18 + 0.26 * cavernOpenness, 0.56 + 0.24 * cavernOpenness, w.b);
   const lowerBank = _smoothstep(150, 375, -yLocal) * (0.72 + 0.28 * _smoothstep(0.15, 0.60, w.b));
-  const sea = deck * (0.24 + 0.80 * Math.max(basin, lowerBank * 0.93)) * (1 - cirrus * 0.67);
+  const sea = deck * (0.24 + 0.80 * Math.max(basin, lowerBank * 0.93, twilight * 0.65)) * (1 - cirrus * 0.67);
 
   const baseAlt = -215 + (w.a - 0.5) * 140 - abyssZone * 280;
   const towerH = 300 + w.r * 340 + w.a * 110 + 2.4 * lift + 29 * updraft + convection * (108 + 170 * w.r);
@@ -576,13 +886,13 @@ export function sampleApproxCloudDensity(worldPos, biomeOrStrata = 1, options = 
     * _smoothstep(0.34 + 0.16 * cavernOpenness, 0.80, w.r + w.a * 0.18);
   const castle = Math.max(tower, anvil * (0.57 + 0.44 * convection + 0.16 * shearStrength))
     * Math.min(1.32, castleTowerStrength * 0.92) * (1 - cirrus * 0.85);
-  const cliff = _smoothstep(0.50 + 0.14 * cavernOpenness, 0.86, w.g * 0.62 + w.r * 0.38)
+  const cliff = Math.max(_smoothstep(0.50 + 0.14 * cavernOpenness, 0.86, w.g * 0.62 + w.r * 0.38), twilightCliff * 1.15)
     * Math.min(1.35, canyonWallStrength * 0.9) * 0.88 * (1 - cirrus * 0.8);
   const ribbon = _smoothstep(0.24, 0.88, Math.cos(deckPhase - 1.32 + (w.a - 0.5) * 1.6))
     * _smoothstep(0.36, 0.82, w.g * 0.55 + w.a * 0.45)
     * Math.min(0.92, (ribbonShearStrength * 0.58 + cirrusStreaks * 0.44) * 0.78);
   const mask = Math.min(1, sea + rainDeck * 0.94 + altocumulus * 0.92 + cirrus * iceZone * 0.89
-    + cliff * 0.92 + castle * 0.96 + shelf * 0.84 + ribbon * 0.82) * stratCloudFade;
+    + cliff * 0.92 + castle * 0.96 + shelf * 0.84 + ribbon * 0.82) * stratCloudFade * vault * keep;
   const scale = densityScale * densityMultiplier;
   const image = textures?.shapeTex?.image;
   if (!image?.data) return THREE.MathUtils.clamp(mask * scale, 0, 1);
@@ -658,6 +968,14 @@ export class HDRPipeline {
     this.fsScene = new THREE.Scene();
     this.fsScene.add(this.fsMesh);
 
+    this.paintedSky = new PaintedSky(renderer);
+    this.farLightning = new FarLightning();
+    this._farBiome = -1;
+    this._farBearing = u => {
+      const sun = BIOMES[this._farBiome].sunDir;
+      return (u - this.paintedSky.skies[this._farBiome].sunU) * Math.PI * 2 + Math.atan2(sun.x, -sun.z);
+    };
+
     const rtOpts = {
       type: THREE.HalfFloatType,
       format: THREE.RGBAFormat,
@@ -678,6 +996,7 @@ export class HDRPipeline {
       ...rtOpts,
       depthBuffer: true,
       depthTexture: this.depthTex,
+      samples: this.preset.samples,
     });
 
     // Pass 2: Clouds (0 = HDR radiance + transmittance, 1 = distance, vapor, sky coverage)
@@ -687,10 +1006,13 @@ export class HDRPipeline {
     });
 
     // Pass 2.5: Ping-Pong Temporal Accumulation History Buffers
-    this.cloudHistoryTargets = [
-      new THREE.WebGLRenderTarget(1, 1, rtOpts),
-      new THREE.WebGLRenderTarget(1, 1, rtOpts),
-    ];
+    this.cloudHistoryTargets = Array.from({ length: 2 }, () => {
+      const target = new THREE.WebGLRenderTarget(1, 1, { ...rtOpts, count: 2 });
+      const metadata = target.textures[1];
+      metadata.format = THREE.RGFormat;
+      metadata.minFilter = metadata.magFilter = THREE.NearestFilter;
+      return target;
+    });
 
     // Pass 3: Full-Res HDR Composite Buffer
     this.hdrTarget = new THREE.WebGLRenderTarget(1, 1, rtOpts);
@@ -720,10 +1042,12 @@ export class HDRPipeline {
         uDetailTex: { value: cloudTextures.detailTex },
         uCurlTex: { value: cloudTextures.curlTex },
         uWeatherTex: { value: cloudTextures.weatherTex },
+        uCeilingTex: { value: cloudTextures.ceilingTex },
         uSceneDepth: { value: this.depthTex },
 
         uTime: { value: 0 },
         uMaxSteps: { value: this.preset.maxSteps },
+        uMarchIntervals: { value: marchIntervals(this.preset.maxSteps) },
         uLightSteps: { value: this.preset.lightSteps },
 
         uCameraPos: { value: new THREE.Vector3() },
@@ -760,9 +1084,12 @@ export class HDRPipeline {
         uHazeAmount: { value: 0.3 },
         uFogBankDensity: { value: 0.9 },
         uFlowTime: { value: 0.0 },
+        uCloudCover: { value: new THREE.Vector4(-9, 1230, 1810, 0) },
         uFlow: { value: new THREE.Vector4(1, 1, 0, 0) },
         uWakeBody: { value: new THREE.Vector4(0, 0, 0, 0) },
         uWakeFlow: { value: new THREE.Vector4(1, 0, 0, 0) },
+        uWakeLight: { value: new THREE.Vector3() },
+        uProbe: { value: new THREE.Vector4() },
         uCloudProfile: { value: new THREE.Vector4(0.25, 0.25, 0, 0) },
         uRainVeil: { value: 0 },
         uStormIntensity: { value: 0.45 },
@@ -790,6 +1117,11 @@ export class HDRPipeline {
         uWaveBillowStrength: { value: 0.85 },
 
         uEclipseAmount: { value: 0.0 },
+        uHorizon: { value: 0.0 },
+        uSkyAir: { value: null },
+        uSkyAirDim: { value: 1 },
+        uSkyHaze: { value: 1 },
+        uCloudGrade: { value: GRADE_LEVELS.map(() => new THREE.Vector3()) },
         uEclipseDir: { value: new THREE.Vector3(0.36, 0.34, -0.87).normalize() },
 
         uBoltLightTex: { value: null },
@@ -812,9 +1144,6 @@ export class HDRPipeline {
           ],
         },
 
-        uSonarOrigin: { value: new THREE.Vector3() },
-        uSonarRadius: { value: 0 },
-        uSonarStrength: { value: 0 },
       },
     });
 
@@ -843,6 +1172,7 @@ export class HDRPipeline {
         uCurrCloudTex: { value: this.cloudTarget.textures[0] },
         uCurrMetaTex: { value: this.cloudTarget.textures[1] },
         uPrevCloudTex: { value: this.cloudHistoryTargets[0].texture },
+        uPrevHistoryMeta: { value: this.cloudHistoryTargets[0].textures[1] },
         uCloudTexelSize: { value: new THREE.Vector2(1, 1) },
         uInvProjection: { value: new THREE.Matrix4() },
         uInvView: { value: new THREE.Matrix4() },
@@ -912,6 +1242,22 @@ export class HDRPipeline {
       },
     });
 
+    // The painting's colours as distant haze, for the clouds to fade into.
+    this.skyAirTarget = new THREE.WebGLRenderTarget(64, 32, {
+      type: THREE.HalfFloatType, format: THREE.RGBAFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
+      wrapS: THREE.RepeatWrapping, wrapT: THREE.ClampToEdgeWrapping, depthBuffer: false, stencilBuffer: false,
+    });
+    this.cloudMaterial.uniforms.uSkyAir.value = this.skyAirTarget.texture;
+    this.skyAirMaterial = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: FULLSCREEN_VERT,
+      fragmentShader: SKY_AIR_FRAG,
+      depthWrite: false,
+      depthTest: false,
+      uniforms: { uSkyA: { value: null }, uSkyB: { value: null }, uSkySun: { value: new THREE.Vector4() }, uSkyMix: { value: 0 } },
+    });
+    this._airKey = '';
+
     // Final AgX Tone Mapping Material
     this.finalMaterial = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
@@ -927,6 +1273,39 @@ export class HDRPipeline {
         uBoostAmount: { value: 0 },
         uLightningFlash: { value: 0 },
         uAmmoniaLight: { value: 0 },
+        uFarCount: { value: 0 },
+        uFarGlow: { value: this.farLightning.glow },
+        uFarPath: { value: this.farLightning.path },
+        uFarLook: { value: this.farLightning.look },
+        uFarColor: { value: new THREE.Color() },
+        uSkyA: { value: null },
+        uSkyB: { value: null },
+        uSkySun: { value: new THREE.Vector4() },
+        uSkyMix: { value: 0 },
+        uSkyDim: { value: 1 },
+        uSkyAurora: { value: new THREE.Vector2() },
+        uSkyTime: { value: 0 },
+        uInvProjection: { value: new THREE.Matrix4() },
+        uInvView: { value: new THREE.Matrix4() },
+      },
+    });
+
+    // The tone-mapped frame, before its last edge pass
+    this.displayTarget = new THREE.WebGLRenderTarget(1, 1, {
+      depthBuffer: false,
+      stencilBuffer: false,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+    });
+    this.edgeMaterial = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: FULLSCREEN_VERT,
+      fragmentShader: EDGE_FILTER_FRAG,
+      depthWrite: false,
+      depthTest: false,
+      uniforms: {
+        uImage: { value: this.displayTarget.texture },
+        uTexelSize: { value: new THREE.Vector2(1, 1) },
       },
     });
 
@@ -1071,8 +1450,32 @@ export class HDRPipeline {
     this.isAutoScaled = false;
     this._autoPixels = 2800000;
     this.cloudMaterial.uniforms.uMaxSteps.value = this.preset.maxSteps;
+    this.cloudMaterial.uniforms.uMarchIntervals.value = marchIntervals(this.preset.maxSteps);
     this.cloudMaterial.uniforms.uLightSteps.value = this.preset.lightSteps;
+    if (this.sceneTarget.samples !== this.preset.samples) {
+      this.sceneTarget.samples = this.preset.samples;
+      this.sceneTarget.dispose();
+    }
     this.resize(this._lastResizeCssW, this._lastResizeCssH);
+  }
+
+  /** Lightning in the painted storm that lies ahead. Returns its thunder, or null when no painting is up. */
+  strikeFarStorm(forward) {
+    if (this._farBiome < 0 || this.cloudMaterial.uniforms.uHorizon.value < 0.5) return null;
+    return this.farLightning.strike(this._farBiome, this._farBearing, Math.atan2(forward.x, -forward.z));
+  }
+
+  /** Runs the painted storms. Returns a thunder event when one of them has just struck. */
+  updateFarStorms(dt, storm, forward) {
+    const { a, b, mix } = this.paintedSky.pick;
+    this._farBiome = mix > 0.5 ? b : a;
+    return this.farLightning.update(dt, storm, this.cloudMaterial.uniforms.uHorizon.value, this._farBiome,
+      this._farBearing, Math.atan2(forward.x, -forward.z));
+  }
+
+  /** How deep a point lies inside a drifting cloud front, from 0 to 1. */
+  frontStrength(x, z) {
+    return frontAt(x, z, this.cloudMaterial.uniforms.uCloudCover.value);
   }
 
   resize(cssWidth, cssHeight, cloudBudget = 560000 + this.preset.qualityLevel * 86000) {
@@ -1106,6 +1509,8 @@ export class HDRPipeline {
 
     this.sceneTarget.setSize(w, h);
     this.hdrTarget.setSize(w, h);
+    this.displayTarget.setSize(w, h);
+    this.edgeMaterial.uniforms.uTexelSize.value.set(1 / w, 1 / h);
     this.cloudTarget.setSize(this.volWidth, this.volHeight);
 
     const invVolW = 1.0 / this.volWidth;
@@ -1168,10 +1573,24 @@ export class HDRPipeline {
     cu.uHazeAmount.value = b.hazeAmount;
     cu.uFogBankDensity.value = b.fogBankDensity ?? 0.9;
     cu.uFlowTime.value = state.weather?.phase ?? state.time * state.windMultiplier;
+    const probe = state.probe?.group;
+    if (probe?.visible) {
+      const p = probe.position;
+      cu.uProbe.value.set(p.x - camera.position.x, p.y - camera.position.y,
+        p.z - camera.position.z, probe.scale.x * (state.probe.edgeFade ?? 1));
+    } else cu.uProbe.value.w = 0;
+    cu.uWakeLight.value.setScalar(0);
     if (state.weather) cu.uFlow.value.copy(state.weather.flow);
     if (state.weather?.wakeBody) {
       cu.uWakeBody.value.copy(state.weather.wakeBody);
+      // Actors use the floating origin. Density, shadow and wake queries
+      // all use absolute cloud coordinates.
+      cu.uWakeBody.value.x += state.worldOffset.x;
+      cu.uWakeBody.value.y += state.worldOffset.y;
+      cu.uWakeBody.value.z += state.worldOffset.z;
       cu.uWakeFlow.value.copy(state.weather.wakeFlow);
+      if (state.weather.wakeLight) cu.uWakeLight.value.copy(state.weather.wakeLight)
+        .multiplyScalar((state.biolumMultiplier ?? 1) * fxMult);
     } else cu.uWakeFlow.value.w = 0;
     if (state.weather?.cloudProfile) cu.uCloudProfile.value.copy(state.weather.cloudProfile);
     cu.uRainVeil.value = (state.weather?.density ?? b.rainDensity) * fxMult;
@@ -1182,6 +1601,8 @@ export class HDRPipeline {
     cu.uWispCurl.value = b.wispCurl ?? 1.0;
     cu.uCirrusStreaks.value = b.cirrusStreaks ?? 0.3;
     cu.uCavernOpenness.value = b.cavernOpenness ?? 0.7;
+    cloudCoverUniform(biomeCover(state.cloudCover ?? 1, b, state.effectiveStorm ?? 0), state.cloudHeight ?? 1,
+      cu.uFlowTime.value, cu.uCloudCover.value);
     cu.uTurbulenceFreq.value = b.turbulenceFreq ?? 1.0;
     cu.uAuroraStrength.value = b.auroraStrength ?? 0.0;
     cu.uAuroraPulse.value = auroraPulse;
@@ -1232,10 +1653,53 @@ export class HDRPipeline {
       cu.uLightningCol.value[i].copy(bolt.color);
     }
 
-    // Active Sonar Wave (camera-relative)
-    cu.uSonarOrigin.value.copy(state.sonar.origin).sub(camera.position);
-    cu.uSonarRadius.value = state.sonar.radius;
-    cu.uSonarStrength.value = state.sonar.strength;
+    // The far sky is painted. Hand back to the live one for an eclipse, for
+    // space and for the abyss.
+    const step = THREE.MathUtils.smoothstep;
+    const alt = cu.uAltitudeY.value;
+    const sky = this.paintedSky;
+    const pick = sky.update(b.weights, Math.max(0, state.time - (this._skyTime ?? state.time)), !!state.captureMode);
+    this._skyTime = state.time;
+    // A painting of space can stay in view for longer on the way up.
+    const space = (sky.skies[pick.a]?.space ? 1 - pick.mix : 0) + (sky.skies[pick.b]?.space ? pick.mix : 0);
+    cu.uHorizon.value = sky.enabled ? step(pick.cover, 0, 1) * (1 - step(eclipseAmount, 0.01, 0.15))
+      * (1 - step(alt, 690 + 210 * space, 850 + 350 * space)) * step(alt, -520, -260) : 0;
+    const pu = this.finalMaterial.uniforms;
+    pu.uSkyA.value = sky.textureOf(pick.a);
+    pu.uSkyB.value = sky.textureOf(pick.b);
+    pu.uSkyMix.value = pick.mix;
+    const bearing = i => i < 0 ? 0 : Math.atan2(BIOMES[i].sunDir.x, -BIOMES[i].sunDir.z);
+    pu.uSkySun.value.set(sky.skies[pick.a]?.sunU ?? 0, bearing(pick.a), sky.skies[pick.b]?.sunU ?? 0, bearing(pick.b));
+    pu.uSkyAurora.value.set(sky.skies[pick.a]?.aurora ?? 0, sky.skies[pick.b]?.aurora ?? 0);
+    pu.uSkyTime.value = state.time % 3600;
+    pu.uFarCount.value = this.farLightning.count;
+    if (b.lightningColor) {
+      // The hue of this realm's lightning, seen through a long stretch of air.
+      const c = pu.uFarColor.value.copy(b.lightningColor);
+      c.multiplyScalar(0.95 / Math.max(c.r, c.g, c.b, 0.001)).lerp(_farAir.copy(b.skyHorizon).multiplyScalar(0.8 / Math.max(b.skyHorizon.r, b.skyHorizon.g, b.skyHorizon.b, 0.001)), 0.22);
+    }
+    pu.uInvProjection.value.copy(camera.projectionMatrixInverse);
+    pu.uInvView.value.copy(camera.matrixWorld);
+    // Each picture shows its biome's usual weather. Darken it only for more storm than that.
+    const extraStorm = state.effectiveStorm - NATURAL_STORM * (0.35 + b.stormChance * 1.35);
+    pu.uSkyDim.value = (state.exposure / 1.15) * (1 - 0.35 * step(extraStorm, 0.08, 0.5))
+      / (1 + (state.lightningFlash || 0) * 0.28);
+
+    cu.uSkyAirDim.value = pu.uSkyDim.value * (1 + (state.lightningFlash || 0) * 0.28) / (state.exposure / 1.15);
+    blendGrades(b.weights, cu.uCloudGrade.value);
+    cu.uSkyHaze.value = blendHaze(b.weights);
+    const airKey = `${pu.uSkyA.value.uuid} ${pu.uSkyB.value.uuid} ${pick.mix.toFixed(3)} ${pick.a} ${pick.b}`;
+    if (cu.uHorizon.value > 0 && airKey !== this._airKey) {
+      this._airKey = airKey;
+      const au = this.skyAirMaterial.uniforms;
+      au.uSkyA.value = pu.uSkyA.value;
+      au.uSkyB.value = pu.uSkyB.value;
+      au.uSkySun.value.copy(pu.uSkySun.value);
+      au.uSkyMix.value = pick.mix;
+      this.fsMesh.material = this.skyAirMaterial;
+      r.setRenderTarget(this.skyAirTarget);
+      r.render(this.fsScene, this.fsCamera);
+    }
 
     // 1. Draw the scene, retaining opaque depth for the cloud march.
     r.setRenderTarget(this.sceneTarget);
@@ -1274,6 +1738,7 @@ export class HDRPipeline {
     tu.uCurrCloudTex.value = this.cloudTarget.textures[0];
     tu.uCurrMetaTex.value = this.cloudTarget.textures[1];
     tu.uPrevCloudTex.value = readTarget.texture;
+    tu.uPrevHistoryMeta.value = readTarget.textures[1];
     tu.uInvProjection.value.copy(camera.projectionMatrixInverse);
     tu.uInvView.value.copy(this._invView);
     tu.uPrevRotProj.value.copy(this._prevRotProj);
@@ -1352,6 +1817,11 @@ export class HDRPipeline {
     fu.uAmmoniaLight.value = (b.weights?.[0] ?? 0) * (1 - eclipseAmount);
 
     this.fsMesh.material = this.finalMaterial;
+    r.setRenderTarget(this.displayTarget);
+    r.render(this.fsScene, this.fsCamera);
+
+    // 6. Smooth the remaining hard edges on the way to the screen
+    this.fsMesh.material = this.edgeMaterial;
     r.setRenderTarget(null);
     r.render(this.fsScene, this.fsCamera);
   }

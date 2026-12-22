@@ -22,11 +22,30 @@ function createPipeline(t, preset) {
   return pipeline;
 }
 
+test('every quality preset covers the full ray without gaps or overlapping intervals', t => {
+  const p = createPipeline(t, 'cinematic');
+  for (const preset of ['medium', 'high', 'ultra', 'cinematic']) {
+    p.setQuality(preset);
+    const { uMaxSteps, uMarchIntervals } = p.cloudMaterial.uniforms;
+    const intervals = uMarchIntervals.value;
+    let end = 0;
+    for (let i = 0; i < uMaxSteps.value; ++i) {
+      const start = intervals[i * 2], size = intervals[i * 2 + 1];
+      assert.ok(Math.abs(start - end) < 0.001, `${preset} interval ${i}`);
+      assert.ok(size > 0 && Number.isFinite(size));
+      end = start + size;
+    }
+    assert.ok(end >= 4600, preset);
+  }
+});
+
 test('cloud and scene resizes preserve the last complete frame until the next resolve', t => {
   const p = createPipeline(t, 'cinematic');
   const frame = () => {
     const target = p._prepareHistoryTarget();
     assert.deepEqual([target.width, target.height], [p.volWidth, p.volHeight]);
+    const metadata = target.textures[1].image;
+    assert.deepEqual([metadata.width, metadata.height], [p.volWidth, p.volHeight]);
     p.historyIndex = 1 - p.historyIndex;
     p.historyValid = true;
     return target;

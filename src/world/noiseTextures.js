@@ -1,5 +1,27 @@
 import * as THREE from 'three';
 
+// A sparse column is empty above the highest possible cloud in its footprint.
+// Pad by one texel on every side for bilinear filtering across block and world
+// seams. Round UP to whole 2 m slices. Build from the quantized GPU bytes.
+export function buildCloudCeilings(weather, size) {
+  const side = size / 8;
+  const caps = new Uint8Array(side * side);
+  for (let y = 0; y < side; ++y) {
+    for (let x = 0; x < side; ++x) {
+      let max = 0;
+      for (let j = -1; j <= 8; ++j) {
+        const row = ((y * 8 + j + size) % size) * size;
+        for (let i = -1; i <= 8; ++i) {
+          const p = (row + (x * 8 + i + size) % size) * 4;
+          max = Math.max(max, 195 * weather[p + 3] + 145 * weather[p]);
+        }
+      }
+      caps[y * side + x] = Math.ceil(max / 510);
+    }
+  }
+  return caps;
+}
+
 /**
  * High-speed seamless 3D volumetric cloud & smoke texture synthesizer (WebGL2 Data3DTexture):
  * - shapeTex (64^3 RGBA): Nubis Perlin-Worley macro mass (R), multi-octave turbulent ridged/billowed
@@ -529,7 +551,7 @@ export function createCloudVolumeTextures() {
   curlTex.needsUpdate = true;
 
   // =========================================================================
-  // 4. 256x256 Seamless 2D Macro Weather Atlas (weatherTex — 7.2km x 7.2km tile!)
+  // 4. Seamless 2D Macro Weather Atlas (weatherTex — 7.2km x 7.2km tile!)
   //    Eliminates periodic cos(x)*cos(z) cloud grids & replaces 7 redundant 3D lookups
   //    with a single blazing-fast 2D texture read:
   //      R: Non-repeating convective supercell / thunderhead tower & cliff massifs
@@ -537,7 +559,7 @@ export function createCloudVolumeTextures() {
   //      B: Kilometers-wide sunlit canyon basins & rolling cumulus cloud-sea coverage
   //      A: Local convective top-height & sheared anvil flare modulation
   // =========================================================================
-  const wSize = 256;
+  const wSize = 512;
   const invW = 1.0 / wSize;
   const wData = new Uint8Array(wSize * wSize * 4);
 
@@ -637,6 +659,17 @@ export function createCloudVolumeTextures() {
   const wBandP2 = buildGrad2D(2, 8, 2633);
   const wBandP4 = buildGrad2D(4, 16, 2677);
   const wBandEddy = buildWorley2D(6, 2713);
+  const wVein = buildGrad2D(9, 58, 2741);
+  // Trace the belts back through overlapping, oppositely rotating ovals.
+  // Each oval has compact support on a torus, including those across a seam.
+  // All four channels follow the same flow, so the colour, tops, shadows
+  // and gameplay density stay registered as the weather moves.
+  const ovals = [
+    [0.07, 0.918, 0.132, 0.095, -3.9], [0.22, 0.125, 0.088, 0.063, 4.6],
+    [0.96, 0.164, 0.095, 0.053, -3.3], [0.59, 0.56, 0.194, 0.107, 4.2],
+    [0.392, 0.624, 0.078, 0.047, -4.4], [0.736, 0.465, 0.072, 0.044, 3.7],
+    [0.304, 0.37, 0.109, 0.096, -3.5], [0.865, 0.803, 0.14, 0.074, 3.8],
+  ];
 
   const wTopP4 = buildGrad2D(4, 4, 2767);
   const wTopP8 = buildGrad2D(8, 8, 2801);
@@ -655,8 +688,21 @@ export function createCloudVolumeTextures() {
       const dy =
         samplePerlin2D(u, v, 4, 4, wWarpY1) * 0.085 +
         samplePerlin2D(u, v, 8, 8, wWarpY2) * 0.032;
-      const wu = u + dx;
-      const wv = v + dy;
+      let xJet = u + dx * 0.35;
+      let yJet = v + dy * 0.35;
+      for (const oval of ovals) {
+        const px = xJet - oval[0], py = yJet - oval[1];
+        const sx = (px - Math.round(px)) / oval[2];
+        const sy = (py - Math.round(py)) / oval[3];
+        const rim = 1 - sx * sx - sy * sy;
+        if (rim <= 0) continue;
+        const theta = oval[4] * rim * rim;
+        const c = Math.cos(theta), s = Math.sin(theta);
+        xJet += ((c - 1) * sx - s * sy) * oval[2];
+        yJet += ((c - 1) * sy + s * sx) * oval[3];
+      }
+      const wu = xJet + dx * 0.65;
+      const wv = yJet + dy * 0.65;
 
       // R: Massive non-repeating supercell thunderheads & curved storm massifs
       const stW = sampleWorley2D(wu, wv, 4, wStormW4) * 0.64 + sampleWorley2D(wu, wv, 8, wStormW8) * 0.36;
@@ -664,11 +710,13 @@ export function createCloudVolumeTextures() {
       const stormMassif = remap01(stW * 0.56 + stP * 0.44, 0.22, 0.86);
 
       // G: NASA Juno sinuous zonal cloud-band rivers + anticyclonic vortex ovals!
-      const zonalWave = 0.5 + 0.5 * Math.sin((v * 4.0 + dy * 5.2 + dx * 2.1) * Math.PI * 2.0);
+      const latitude = yJet + 0.70 * dy + 0.39 * dx;
+      const zonalWave = 0.5 + 0.5 * Math.sin(latitude * 8 * Math.PI);
+      const filament = samplePerlin2D(xJet, latitude, 9, 58, wVein);
       const bandFbm =
         (samplePerlin2D(wu, wv, 2, 8, wBandP2) * 0.60 + samplePerlin2D(wu, wv, 4, 16, wBandP4) * 0.40) * 0.78 + 0.5;
       const eddyCell = sampleWorley2D(wu * 1.0 + 0.17, wv * 1.0 - 0.11, 6, wBandEddy);
-      const junoBand = remap01(zonalWave * 0.48 + bandFbm * 0.34 + eddyCell * 0.18, 0.12, 0.88);
+      const junoBand = remap01(zonalWave * 0.43 + bandFbm * 0.39 + eddyCell * 0.18 + filament * 0.22, 0.12, 0.88);
 
       // B: Open sunlit canyon basins & broad cumulus sea coverage (zero checkerboard!)
       const b0 = samplePerlin2D(u + dx * 0.6, v + dy * 0.6, 2, 2, wBasinP2);
@@ -685,7 +733,7 @@ export function createCloudVolumeTextures() {
       wData[wPtr++] = toByte(stormMassif);
       wData[wPtr++] = toByte(junoBand);
       wData[wPtr++] = toByte(basinCov);
-      wData[wPtr++] = toByte(anvilHeight);
+      wData[wPtr++] = toByte(anvilHeight + filament * 0.105);
     }
   }
 
@@ -697,6 +745,10 @@ export function createCloudVolumeTextures() {
   weatherTex.wrapT = THREE.RepeatWrapping;
   weatherTex.needsUpdate = true;
 
+  const ceilingTex = new THREE.DataTexture(buildCloudCeilings(wData, wSize), wSize / 8, wSize / 8, THREE.RedFormat);
+  ceilingTex.minFilter = ceilingTex.magFilter = THREE.NearestFilter;
+  ceilingTex.wrapS = ceilingTex.wrapT = THREE.RepeatWrapping;
+  ceilingTex.needsUpdate = true;
   const billowTex = buildBillows(dData, dSize);
-  return { shapeTex, billowTex, detailTex, curlTex, weatherTex, weatherData: wData, weatherSize: wSize };
+  return { shapeTex, billowTex, detailTex, curlTex, weatherTex, ceilingTex, weatherData: wData, weatherSize: wSize };
 }

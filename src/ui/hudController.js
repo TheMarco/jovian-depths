@@ -3,7 +3,7 @@
  * - Conditional polyfills loaded ONLY when native Popover or Invoker Commands are missing
  * - Syncs --attr-min, --attr-max, and --control-value CSS custom properties on every range slider
  * - Top-layer popover exit animation fallback via data-closing + getAnimations()
- * - Wires every control, telemetry metric, reticle pulse, entry overlay, and keyboard shortcut
+ * - Wires every control, telemetry metric, entry overlay, and keyboard shortcut
  */
 
 // Load Invoker Commands & Popover polyfills strictly conditionally
@@ -29,7 +29,6 @@ export class HudController {
     this.entryDismissed = false;
     this.soundOnEntry = true;
     this.specimenIndex = 0;
-    this._sonarPulseTimer = null;
     this._fxPulseTimer = null;
     this._huntPulseTimer = null;
     this._vistaBannerTimer = null;
@@ -63,7 +62,6 @@ export class HudController {
 
   _cacheElements() {
     this.el = {
-      reticle: document.getElementById('reticle'),
       stormBeacon: document.getElementById('storm-beacon'),
       telemetryKicker: document.getElementById('telemetry-kicker'),
       biomeName: document.getElementById('biome-name'),
@@ -78,7 +76,6 @@ export class HudController {
       flightModeChip: document.getElementById('flight-mode-chip'),
       fpsChip: document.getElementById('fps-chip'),
 
-      btnSonar: document.getElementById('btn-sonar'),
       btnAutopilot: document.getElementById('btn-autopilot'),
       autopilotLabel: document.getElementById('autopilot-label'),
       btnAudio: document.getElementById('btn-audio'),
@@ -102,6 +99,8 @@ export class HudController {
 
       sliders: {
         storm: { input: document.getElementById('slider-storm'), out: document.getElementById('out-storm') },
+        cover: { input: document.getElementById('slider-cover'), out: document.getElementById('out-cover') },
+        height: { input: document.getElementById('slider-height'), out: document.getElementById('out-height') },
         density: { input: document.getElementById('slider-density'), out: document.getElementById('out-density') },
         turbulence: { input: document.getElementById('slider-turbulence'), out: document.getElementById('out-turbulence') },
         fx: { input: document.getElementById('slider-fx'), out: document.getElementById('out-fx') },
@@ -143,6 +142,8 @@ export class HudController {
       this.cb.onPrecipitationChange?.(event.target.value);
     });
     wire(this.el.sliders.storm, (v) => `${Math.round(v)}%`, (v) => this.cb.onStormChange?.(v / 100));
+    wire(this.el.sliders.cover, (v) => `${Math.round(v)}%`, (v) => this.cb.onCoverChange?.(v / 100));
+    wire(this.el.sliders.height, (v) => `${Math.round(v)}%`, (v) => this.cb.onHeightChange?.(v / 100));
     wire(this.el.sliders.density, (v) => `${Math.round(v)}%`, (v) => this.cb.onDensityChange?.(v / 100));
     wire(this.el.sliders.turbulence, (v) => `${Math.round(v)}%`, (v) => this.cb.onTurbulenceChange?.(v / 100));
     wire(this.el.sliders.fx, (v) => `${Math.round(v)}%`, (v) => this.cb.onFxChange?.(v / 100));
@@ -262,10 +263,6 @@ export class HudController {
     this.el.btnEnterCruise?.addEventListener('click', () => startFlight(this.cb.onEnterCruise));
 
     // Quick toolbar pills
-    this.el.btnSonar?.addEventListener('click', () => {
-      this.cb.onTriggerSonar?.();
-    });
-
     this.el.btnAutopilot?.addEventListener('click', () => {
       this.cb.onToggleAutopilot?.();
     });
@@ -369,13 +366,7 @@ export class HudController {
         if (tag === 'INPUT' && target.getAttribute('type') !== 'range') return;
       }
 
-      if (e.code === 'Space' && target instanceof HTMLButtonElement) return;
-
       switch (e.code) {
-        case 'Space':
-          e.preventDefault();
-          this.cb.onTriggerSonar?.();
-          break;
         case 'KeyP':
           this.cb.onToggleAutopilot?.();
           break;
@@ -555,21 +546,6 @@ export class HudController {
     }
   }
 
-  pulseSonarIndicator() {
-    this.el.reticle?.classList.remove('is-pulsing');
-    this.el.btnSonar?.classList.remove('is-sonar-firing');
-    // Force reflow so rapid re-trigger restarts the ring ripple smoothly
-    void this.el.reticle?.offsetWidth;
-    this.el.reticle?.classList.add('is-pulsing');
-    this.el.btnSonar?.classList.add('is-sonar-firing');
-
-    if (this._sonarPulseTimer) clearTimeout(this._sonarPulseTimer);
-    this._sonarPulseTimer = setTimeout(() => {
-      this.el.reticle?.classList.remove('is-pulsing');
-      this.el.btnSonar?.classList.remove('is-sonar-firing');
-    }, 850);
-  }
-
   updateTelemetry(dt, nowMs, data) {
     const size = this.el.dimensions;
     if (size && (this._renderWidth !== data.width || this._renderHeight !== data.height)) {
@@ -695,7 +671,6 @@ export class HudController {
   dispose() {
     window.removeEventListener('keydown', this._onKeyDown);
     document.removeEventListener('fullscreenchange', this._syncFullscreen);
-    if (this._sonarPulseTimer) clearTimeout(this._sonarPulseTimer);
     if (this._fxPulseTimer) clearTimeout(this._fxPulseTimer);
     if (this._huntPulseTimer) clearTimeout(this._huntPulseTimer);
     if (this._vistaBannerTimer) clearTimeout(this._vistaBannerTimer);

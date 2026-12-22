@@ -76,6 +76,7 @@ export class FlightController {
     // Subtle cruise look-override timer (lets user drag-look during Autopilot before smoothly resuming curves)
     this.userLookTimer = 0;
     this.vistaHoldTimer = 0;
+    this.linger = 0;
     this.cruisePhase = 0;
     this.orbitSign = 1;
 
@@ -314,6 +315,7 @@ export class FlightController {
     this.angularVel.set(0, 0, 0);
     this.boostAmount = 0;
     this.vistaHoldTimer = 5.5;
+    this.linger = 0;
   }
 
   lookAt(x, y, z) {
@@ -339,6 +341,7 @@ export class FlightController {
   }
 
   update(dt, elapsed, env = {}) {
+    this.lastOriginShift.setScalar(0);
     const safeDt = Math.min(Math.max(dt, 0.0001), 0.08);
     const stormIntensity = env.stormIntensity ?? 0.35;
     const windMultiplier = env.windMultiplier ?? 1.0;
@@ -346,6 +349,7 @@ export class FlightController {
     const sunDir = env.sunDir ?? null;
     const vortexForce = env.vortexForce ?? null;
     const cameraCloudDensity = env.cameraCloudDensity ?? 0;
+    this.clearance = env.clearance ?? null;
 
     // Active silky Scenic Vista glide overrides flight physics cleanly until settled
     if (this._vistaGlide.active) {
@@ -485,7 +489,6 @@ export class FlightController {
     }
 
     // Floating-origin precision wrap (> 8000m wrapped in exact 4096m multiples)
-    this.lastOriginShift.set(0, 0, 0);
     const pos = this.camera.position;
     if (Math.abs(pos.x) > WRAP_THRESHOLD) {
       const sx = Math.sign(pos.x) * WRAP_PERIOD;
@@ -533,6 +536,7 @@ export class FlightController {
     //   Act 1: Stratospheric Ascent & Space Skim (climbs to y ~ +790m over Jupiter's cloud tops & glowing limb!)
     //   Act 2: Sweeping Terracotta Canyon Descent (banks down through sunlit ammonia & canyons to y ~ -110m)
     //   Act 3: Abyssal Water-Cloud Supercell Dive & Return (plunges to y ~ -690m among superbolts, then lifts!)
+    const giveWay = this.clearance?.length() ?? 0;
     const actElapsed = Math.max(0, this.cruisePhase - 6.0);
     const actCycle = (actElapsed % 120.0) / 30.0;
     const actIdx = Math.floor(actCycle);
@@ -541,7 +545,10 @@ export class FlightController {
     const actSpeedScale = actIdx === 1 ? 1.18 : actIdx === 3 ? 1.14 : 0.90;
     // Ease out of the opening encounter before accelerating into the cloud deck.
     const departure = 0.24 + 0.76 * THREE.MathUtils.smoothstep(elapsed, 3.0, 9.0);
-    const cruiseSpeed = this.cruiseThrottle * actSpeedScale * (1.0 + this.boostAmount * 1.65) * departure;
+    // Hover where something is about to happen.
+    this.linger = Math.max(0, this.linger - dt);
+    const hover = 1.0 - 0.9 * THREE.MathUtils.smoothstep(this.linger, 0.0, 2.5);
+    const cruiseSpeed = this.cruiseThrottle * actSpeedScale * (1.0 + this.boostAmount * 1.65) * departure * hover;
 
     // Hold curated scenic vista framing serenely for ~5s after pressing V before resuming documentary sweeps
     if (!this.isDragging && this.userLookTimer <= 0.01 && this.vistaHoldTimer <= 0.01) {
@@ -626,6 +633,9 @@ export class FlightController {
         }
       }
 
+      // Swing wide of an animal ahead.
+      if (giveWay > 0) _steerDir.addScaledVector(this.clearance, 0.8).normalize();
+
       // Compute stately IMAX banked horizon orientation (gentle <= 16° bank for serene planetary scale)
       const bankAngle = THREE.MathUtils.clamp(
         _localRight.dot(_steerDir) * -0.34 + Math.sin(this.cruisePhase * 0.095) * 0.045,
@@ -637,13 +647,14 @@ export class FlightController {
       _lookMat.lookAt(_zeroVec, _steerDir, _upRef);
       _qTarget.setFromRotationMatrix(_lookMat);
 
-      const slerpRate = 1.0 - Math.exp(-dt * (0.36 + stormIntensity * 0.06));
+      const slerpRate = 1.0 - Math.exp(-dt * (0.36 + stormIntensity * 0.06 + 0.5 * giveWay));
       this.camera.quaternion.slerp(_qTarget, slerpRate).normalize();
     }
 
     // Propel smoothly along camera forward vector
     _localForward.set(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
     _desiredVel.copy(_localForward).multiplyScalar(cruiseSpeed);
+    if (giveWay > 0) _desiredVel.addScaledVector(this.clearance, 24);
     const velLerp = 1.0 - Math.exp(-dt * 2.1);
     this.velocity.lerp(_desiredVel, velLerp);
   }

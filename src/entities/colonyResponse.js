@@ -10,9 +10,11 @@ export class ColonyResponse {
   }
 
   add(actor) {
+    const phase = actor.uniforms.uScPhase?.value ?? this.members.length * 2.4;
     this.members.push({
-      actor, motion: new Vector3(), lastSonar: 0, start: -Infinity,
+      actor, motion: new Vector3(), start: -Infinity,
       arrival: Infinity, recovery: 0,
+      phase, rate: 1.54 + 0.15 * Math.sin(phase * 2.31), coupling: 0,
     });
   }
 
@@ -29,16 +31,33 @@ export class ColonyResponse {
   }
 
   update(dt, time, probe, bolts) {
+    // Coupled oscillators gently entrain within a colony. Evaluate each
+    // pair once before advancing any phase.
+    for (const member of this.members) member.coupling = 0;
+    for (let i = 0; i < this.members.length; ++i) {
+      const a = this.members[i];
+      if (!a.actor.group.visible) continue;
+      for (let j = 0; j < i; ++j) {
+        const b = this.members[j];
+        if (!b.actor.group.visible) continue;
+        const d = a.actor.worldPos.distanceToSquared(b.actor.worldPos);
+        if (d >= 285 * 285) continue;
+        const pull = (1 - MathUtils.smoothstep(d, 60 * 60, 285 * 285))
+          * Math.sin(b.phase - a.phase);
+        a.coupling += pull;
+        b.coupling -= pull;
+      }
+    }
     for (const state of this.members) {
       const a = state.actor;
+      state.phase = (state.phase + dt * (state.rate + 0.55 * Math.tanh(state.coupling))) % (2 * Math.PI);
+      if (a.uniforms.uScRhythm) a.uniforms.uScRhythm.value = (0.5 + 0.5 * Math.cos(state.phase)) ** 3;
       if (!a.group.visible) {
         state.arrival = Infinity;
         state.motion.setScalar(0);
         state.recovery = 0;
         continue;
       }
-      if (a.sonarExcite > 0.15 && state.lastSonar <= 0.15) this.signal(a, time);
-      state.lastSonar = a.sonarExcite;
       if (time >= state.arrival) {
         state.start = time;
         state.arrival = Infinity;

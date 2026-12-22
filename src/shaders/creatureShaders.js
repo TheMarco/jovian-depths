@@ -45,14 +45,9 @@ uniform float uFogBankDensity;
 uniform vec4 uLightningPos[4];
 uniform vec3 uLightningCol[4];
 
-uniform vec3 uSonarOrigin;
-uniform float uSonarRadius;
-uniform float uSonarStrength;
-
 uniform float uPhase;
 uniform float uVariant;
 uniform float uCallPulse;
-uniform float uSonarExcite;
 uniform float uScaleFade;
 
 // Compact deterministic 3D value noise for organic marbling, curl mist & localized bio-electric arcs
@@ -230,16 +225,6 @@ vec3 evalBiomeUnderlight(vec3 N, vec3 V, float strength) {
   vec3 fieryUp = uAccentColor * (0.22 * warmth + 0.14 * uSpriteStorm) * (downMask * 0.85 + rim * 0.45);
   vec3 bioUp = uAccentColor * max(0.0, uBiolumMult - 1.1) * 0.14 * downMask;
   return (fieryUp + bioUp) * strength;
-}
-
-// Compute live expanding 3D Sonar wave ring crossing this surface fragment (NaN-safe x*x Gaussian!)
-float evalSonarWave(vec3 worldPos) {
-  if (uSonarStrength <= 0.004) return 0.0;
-  float d = length(worldPos - uSonarOrigin);
-  float diff = (d - uSonarRadius) / 36.0;
-  float shell = exp(-(diff * diff));
-  float trail = exp(-max(0.0, uSonarRadius - d) * 0.014) * smoothstep(uSonarRadius + 18.0, uSonarRadius - 10.0, d);
-  return (shell * 1.15 + trail * 0.30) * uSonarStrength;
 }
 
 // Physical wavelength-tinted aerial perspective matching V7 volumetric clouds + biome smoke dissolution
@@ -486,9 +471,8 @@ void main() {
   vec3 boltDiff, boltSpec;
   evalLightning(vWorldPos, N, V, 14.0, 0.08, boltDiff, boltSpec);
 
-  float sonarWave = evalSonarWave(vWorldPos);
   float callRipple = uCallPulse * (0.5 + 0.5 * sin(vLocalPos.y * 10.0 - uTime * 2.4 + uPhase));
-  float bioExcite = clamp(max(sonarWave * 1.25, max(uSonarExcite * 0.72, callRipple * 1.15)), 0.0, 1.45);
+  float bioExcite = clamp(callRipple * 1.15, 0.0, 1.45);
 
   float veinPattern = smoothstep(0.56, 0.86, bioTex.r * 0.65 + streakDetail * 0.45);
   float gillAlveoli = vPartMask.x * smoothstep(0.55, 0.96, gillCrease);
@@ -590,8 +574,7 @@ void main() {
 
   float beadPhase = fract(hang * 8.0 - uTime * (0.12 + seed * 0.07) + seed * 4.0);
   float bead = smoothstep(0.14, 0.0, abs(beadPhase - 0.5));
-  float sonarWave = evalSonarWave(vWorldPos);
-  float excite = clamp(max(sonarWave * 1.35, max(uSonarExcite * 0.85, uCallPulse)), 0.0, 1.4);
+  float excite = clamp(uCallPulse, 0.0, 1.4);
 
   vec3 baseBead = mix(vec3(1.08, 0.64, 0.28), uAccentColor * 1.08, clamp(uAuroraStrength * 0.65 + uDiamondRain * 0.5 + max(0.0, uBiolumMult - 1.15) * 0.45, 0.0, 0.78));
   vec3 beadCol = mix(baseBead, vec3(0.26, 1.18, 1.52), clamp(excite, 0.0, 1.0));
@@ -752,15 +735,12 @@ void main() {
   float hairline = safePow(clamp(1.0 - min(veinA, veinB), 0.0, 1.0), 42.0);
   float tinyGlint = safePow(clamp(1.0 - max(veinA, veinB), 0.0, 1.0), 14.0);
 
-  float stormCharge = clamp(0.18 + uStormIntensity * 0.72 + uSpriteStorm * 0.55 + uCallPulse * 1.15 + uSonarExcite * 0.85, 0.12, 2.0);
-  float sonarWave = evalSonarWave(vWorldPos);
+  float stormCharge = clamp(0.18 + uStormIntensity * 0.72 + uSpriteStorm * 0.55 + uCallPulse * 1.15, 0.12, 2.0);
 
   float localArc = (hairline * 2.4 + tinyGlint * 1.1) * (0.25 + 0.75 * flickGate) * eqBand * hotspot * stormCharge;
-  localArc += hairline * sonarWave * 2.2;
 
   vec3 biomeArcBase = mix(vec3(0.56, 0.36, 1.85), uAccentColor * 1.75, clamp(0.28 + uSpriteStorm * 0.52 + uAuroraStrength * 0.42 + uDiamondRain * 0.4, 0.0, 0.82));
   vec3 arcCol = mix(biomeArcBase, vec3(1.85, 1.82, 2.35), smoothstep(0.35, 0.92, hairline));
-  arcCol = mix(arcCol, vec3(0.35, 1.55, 2.20), clamp(sonarWave * 0.8, 0.0, 1.0));
   // Charged folds carry slow, colored pulses distinct from the white
   // atmospheric discharges. The material responds to the passing front.
   float path = angle * 6.0 + vLocalPos.y * 12.0 + chitinRelief * 1.6;
@@ -777,8 +757,7 @@ void main() {
   if (veilMask > 0.01) {
     float veilPulse = safePow(max(0.0, sin(hangT * 14.0 - uTime * 1.5 + seed * 12.0)), 12.0);
     vec3 veilRim = mix(vec3(0.20, 0.17, 0.38), uAccentColor * 0.48, 0.38) * rimSubtle * (0.40 + 0.48 * uStormIntensity);
-    vec3 plasmaSpark = mix(biomeArcBase, vec3(0.28, 1.35, 1.95), clamp(sonarWave + uSonarExcite * 0.5, 0.0, 1.0));
-    veilColor = veilRim + plasmaSpark * veilPulse * (0.14 + uStormIntensity * 0.42 + uSpriteStorm * 0.32 + uCallPulse * 0.95 + sonarWave * 1.35) * (1.0 - hangT * 0.48);
+    veilColor = veilRim + biomeArcBase * veilPulse * (0.14 + uStormIntensity * 0.42 + uSpriteStorm * 0.32 + uCallPulse * 0.95) * (1.0 - hangT * 0.48);
   }
 
   vec3 ambient = obsidianBase * mix(uAmbientBottom * 0.30, uAmbientTop * 0.48, N.y * 0.5 + 0.5);
@@ -816,7 +795,6 @@ uniform float uPhase;
 uniform float uStormIntensity;
 uniform float uSpriteStorm;
 uniform float uCallPulse;
-uniform float uSonarExcite;
 uniform float uScaleFade;
 
 out vec3 vWorldPos;
@@ -850,7 +828,7 @@ void main() {
   float localT = fract(cycleTime / cycleLen); // 0..1 within this arc's cycle
   float fireRnd = hash11(cycleIdx * 31.7 + arcId * 97.1 + uPhase * 11.3);
 
-  float duty = clamp(0.28 + uStormIntensity * 0.34 + uSpriteStorm * 0.22 + uCallPulse * 0.55 + uSonarExcite * 0.45, 0.22, 0.92);
+  float duty = clamp(0.28 + uStormIntensity * 0.34 + uSpriteStorm * 0.22 + uCallPulse * 0.55, 0.22, 0.92);
   float fires = step(1.0 - duty, fireRnd);
 
   // Authentic stepped-leader -> return-stroke crackle -> rapid beaded cooling envelope (~0.36..0.55s active window!)
@@ -950,14 +928,13 @@ void main() {
   float leaderHead = vBurstState.y;
   float coolingPhase = vBurstState.z;
 
-  float sonarWave = evalSonarWave(vWorldPos);
-  float activeEnv = max(burstEnv, clamp(sonarWave * 1.15 + uCallPulse * 0.85, 0.0, 1.0));
+  float activeEnv = max(burstEnv, clamp(uCallPulse * 0.85, 0.0, 1.0));
   if (activeEnv * uScaleFade <= 0.008) discard;
 
   // Stepped-leader propagation sweep along each surface arc
   float leaderMask = max(
     smoothstep(leaderHead + 0.04, leaderHead - 0.08, arcProgress),
-    clamp(sonarWave + uCallPulse * 0.6, 0.0, 1.0)
+    clamp(uCallPulse * 0.6, 0.0, 1.0)
   );
   if (leaderMask <= 0.004) discard;
 
@@ -1001,13 +978,12 @@ void main() {
   vec3 biomeTint = mix(violetBase, uAccentColor * 1.45, clamp(0.28 + uSpriteStorm * 0.56 + uDiamondRain * 0.42 + uAuroraStrength * 0.35, 0.0, 0.82));
   vec3 forkSilverViolet = mix(biomeTint, vec3(0.76, 0.68, 1.38), 0.48);
   vec3 activeTint = mix(biomeTint, forkSilverViolet, isSub * 0.68);
-  activeTint = mix(activeTint, vec3(0.38, 1.75, 2.35), clamp(sonarWave * 0.82, 0.0, 1.0));
 
   vec3 hotCoreCol = mix(vec3(0.08, 0.58, 1.4), activeTint, 0.34 + 0.28 * coolingPhase);
   vec3 sheathCol = mix(activeTint, vec3(0.84, 0.88, 1.0), 0.18 * (1.0 - coolingPhase));
   vec3 coronaCol = mix(activeTint * vec3(0.62, 0.42, 1.25), vec3(0.34, 0.22, 0.96), 0.45);
 
-  float peakEnergy = (2.6 + uStormIntensity * 4.4 + uSpriteStorm * 2.0 + uBiolumMult * 0.55 + uCallPulse * 3.2 + sonarWave * 3.6);
+  float peakEnergy = (2.6 + uStormIntensity * 4.4 + uSpriteStorm * 2.0 + uBiolumMult * 0.55 + uCallPulse * 3.2);
   float energy = activeEnv * leaderMask * endFade * tierPower * beadMod * peakEnergy * uScaleFade * 0.5;
 
   vec3 hdrPlasma =
@@ -1031,7 +1007,6 @@ in vec2 aSwimData; // x: flexWeight (0 core -> 1 outer wingtip / trailing ribbon
 uniform float uTime;
 uniform float uPhase;
 uniform float uIsJelly;
-uniform float uSonarExcite;
 
 out vec3 vWorldPos;
 out vec3 vWorldNormal;
@@ -1047,13 +1022,12 @@ void main() {
   vec3 norm = normal;
 
   float t = uTime;
-  float speedBoost = 1.0 + uSonarExcite * 0.5;
 
   // Rotate around the drift axis. Compression travels across the gas cells.
   float spin = t * mix(0.79, -0.43, uIsJelly) + uPhase;
   mat2 turn = mat2(cos(spin), sin(spin), -sin(spin), cos(spin));
   float pulse = sin(t * 2.1 + uPhase - pos.z * 4.2);
-  pos.xy = turn * pos.xy * (1.0 + 0.12 * pulse * speedBoost);
+  pos.xy = turn * pos.xy * (1.0 + 0.12 * pulse);
   norm.xy = turn * norm.xy;
 
   vLocalPos = position;
@@ -1122,22 +1096,18 @@ void main() {
   speciesAccent = mix(speciesAccent, biomeAccentBio, accentInfluence);
   vec3 veinColor = mix(cobaltBio, speciesAccent, 0.55 + 0.45 * nerveWave);
 
-  float sonarWave = evalSonarWave(vWorldPos);
   float iridescence = 0.5 + 0.5 * sin(radialDist * 9.0 - uTime * 7.2 + uPhase * 3.0);
-  vec3 sonarIridescent = mix(vec3(0.10, 1.85, 2.35), mix(vec3(1.95, 0.22, 1.85), vec3(2.0, 1.45, 0.35), iridescence), 0.5);
-  float sonarBoost = clamp(max(sonarWave * 1.55, uSonarExcite * 0.95), 0.0, 1.8);
 
   float bioStrength = (0.85 + uBiolumMult * 0.55 + uAuroraStrength * 0.38);
   vec3 neuralEmission = veinColor * neuralVeins * (1.25 + nervePulse * 2.15) * bioStrength;
   neuralEmission += mix(vec3(0.35, 1.95, 2.65), uAuroraColorA * 2.4, uAuroraStrength * 0.65) * brightNodes * (1.45 + nervePulse * 1.85) * bioStrength;
   vec3 rimEmission = mix(speciesAccent, thinFilmPalette(iridescence + uVariant), uIridescence * 0.65) * (fresnel * 0.88 + edgeGlow * 0.95) * bioStrength;
-  vec3 sonarCascade = sonarIridescent * (0.20 + neuralVeins * 1.15 + fresnel * 0.75 + edgeGlow * 0.85) * sonarBoost * 1.15;
 
   vec3 biomeCrystal = evalCrystalIridescence(vLocalPos, N, V, L, 0.9);
   vec3 boltDiff, boltSpec;
   evalLightning(vWorldPos, N, V, 42.0, 0.35, boltDiff, boltSpec);
 
-  vec3 color = litBody + bodyBase * boltDiff + boltSpec + biomeCrystal + neuralEmission + rimEmission + sonarCascade;
+  vec3 color = litBody + bodyBase * boltDiff + boltSpec + biomeCrystal + neuralEmission + rimEmission;
   color = applyAerialIntegration(color, vWorldPos, V, 0.55);
   fragColor = vec4(sanitizeOut(color), 1.0);
 }
@@ -1155,7 +1125,6 @@ in vec3 aSpineData; // x: spineT (0 head -> 1 tail), y: finEdge (0 spine -> 1 ou
 uniform float uTime;
 uniform vec3 uLocalGust;
 uniform float uPhase;
-uniform float uSonarExcite;
 
 out vec3 vWorldPos;
 out vec3 vWorldNormal;
@@ -1173,7 +1142,7 @@ void main() {
   float finEdge = aSpineData.y;
   float t = uTime;
 
-  float wavePhase = t * 0.65 + uPhase - spineT * 6.8 + 0.68 * uSonarExcite;
+  float wavePhase = t * 0.65 + uPhase - spineT * 6.8;
   float beat = sin(spineT * 18.0 - t * 1.65 + uPhase * 2.0);
   pos.xy *= 1.0 + 0.14 * beat;
   pos += (uLocalGust * mat3(modelMatrix)) * (0.078 * spineT * spineT / max(length(modelMatrix[0].xyz), 0.001));
@@ -1255,8 +1224,7 @@ void main() {
 
   float heartWave = 0.5 + 0.5 * sin(spineT * 18.0 - uTime * 1.65 + uPhase * 2.0);
   float pulseBeat = safePow(heartWave, 3.2);
-  float sonarWave = evalSonarWave(vWorldPos);
-  float excite = clamp(max(sonarWave * 1.45, max(uSonarExcite * 0.9, uCallPulse * 1.15)), 0.0, 1.6);
+  float excite = clamp(uCallPulse * 1.15, 0.0, 1.6);
 
   vec3 nodeA = mix(vec3(0.16, 1.75, 2.25), uAuroraColorA * 2.2, uAuroraStrength * 0.72);
   vec3 nodeB = mix(vec3(2.15, 1.25, 0.32), uAccentColor * 2.2, 0.42);
@@ -1269,13 +1237,13 @@ void main() {
   vec3 nodeEmission = nodeCore * nodeMask * diffusion * uBiolumMult
     * (0.36 + 0.82 * pulseBeat + 0.18 * uAuroraStrength + 0.46 * excite);
 
-  vec3 sonarRibbon = mix(vec3(0.18, 1.75, 2.25), vec3(2.05, 1.35, 0.38), 0.5 + 0.5 * sin(spineT * 24.0 - uTime * 6.0))
+  vec3 callRibbon = mix(vec3(0.18, 1.75, 2.25), vec3(2.05, 1.35, 0.38), 0.5 + 0.5 * sin(spineT * 24.0 - uTime * 6.0))
                    * (edgeFilament * 0.95 + nodeMask * 1.2) * excite * 0.95;
 
   vec3 boltDiff, boltSpec;
   evalLightning(vWorldPos, N, V, 32.0, 0.28, boltDiff, boltSpec);
 
-  vec3 color = litVeil + veilBase * boltDiff + boltSpec + evalAuroraBounce(vWorldPos, N, V, 0.45) + finGlow + nodeEmission + sonarRibbon;
+  vec3 color = litVeil + veilBase * boltDiff + boltSpec + evalAuroraBounce(vWorldPos, N, V, 0.45) + finGlow + nodeEmission + callRibbon;
   color = applyAerialIntegration(color, vWorldPos, V, 0.68);
   fragColor = vec4(sanitizeOut(color), 1.0);
 }
@@ -1396,8 +1364,7 @@ void main() {
 
   // Propagate the flash out from the cells and along the branching shell.
   float pulse = smoothstep(-0.15, 1.0, sin(uTime * 1.17 + uPhase - length(vLocalPos) * 3.0 - vLocalPos.y * 1.8));
-  float sonarWave = evalSonarWave(vWorldPos);
-  float excite = clamp(max(sonarWave * 1.65, max(uSonarExcite * 0.95, uCallPulse * 1.45)), 0.0, 1.8);
+  float excite = clamp(uCallPulse * 1.45, 0.0, 1.8);
 
   vec3 coreHue = mix(vec3(0.18, 1.65, 2.35), mix(vec3(1.15, 0.52, 2.35), prism * 2.1, 0.55), uDiamondRain * 0.6 + 0.25 * sin(uTime * 0.9 + uPhase));
   vec3 emission = vec3(0.0);
@@ -1439,7 +1406,6 @@ uniform float uTime;
 uniform vec3 uLocalGust;
 uniform float uPhase;
 uniform float uStormIntensity;
-uniform float uSonarExcite;
 
 out vec3 vWorldPos;
 out vec3 vWorldNormal;
@@ -1522,15 +1488,14 @@ void main() {
   // Travelling arterial heat-exchange pulses racing from spine out to wingtips & trailing wake ribbons!
   float pulseWave = 0.5 + 0.5 * sin(span * 10.0 - uTime * 1.75 + uPhase * 2.0);
   float arterial = safePow(pulseWave, 2.8) * veinSignal * sail;
-  float sonarWave = evalSonarWave(vWorldPos);
-  float excite = clamp(max(sonarWave * 1.6, max(uSonarExcite * 0.95, uCallPulse * 1.3)), 0.0, 1.8);
+  float excite = clamp(uCallPulse * 1.3, 0.0, 1.8);
 
   // Glowing hammerhead cranial sensory slits (front head: local z < -0.32 & span < 0.28)
   float eyeSlit = smoothstep(-0.33, -0.44, vLocalPos.z) * (1.0 - smoothstep(0.14, 0.26, abs(vLocalPos.x)));
 
   vec3 emberGlow = mix(vec3(2.2, 0.85, 0.14), vec3(2.1, 0.28, 0.55), clamp(uSpriteStorm * 0.8, 0.0, 0.8))
                  * (arterial * 1.45 + eyeSlit * 2.4 + ribbonT * (0.65 + 0.75 * fresnel) * (1.0 - ribbonT * 0.45));
-  vec3 sonarFlash = mix(vec3(2.2, 1.35, 0.28), vec3(0.32, 1.85, 2.35), 0.5) * (veinSignal * sail + fresnel * 0.85 + ribbonT) * excite * 1.25;
+  vec3 callFlash = mix(vec3(2.2, 1.35, 0.28), vec3(0.32, 1.85, 2.35), 0.5) * (veinSignal * sail + fresnel * 0.85 + ribbonT) * excite * 1.25;
 
   vec3 boltDiff, boltSpec;
   evalLightning(vWorldPos, N, V, 48.0, 0.55, boltDiff, boltSpec);
@@ -1540,7 +1505,7 @@ void main() {
   vec3 lit = baseCol * (uSunColor * wrapDiff * 0.26 * stormDim + (uAmbientTop * 0.36 + uAmbientBottom * 0.55) * shadowGround + boltDiff)
            + uSunColor * spec * 0.38 * stormDim + boltSpec
            + evalChiaroscuroRim(N, V, L, stormDim, 1.25)
-           + emberSSS + emberGlow + sonarFlash
+           + emberSSS + emberGlow + callFlash
            + evalBiomeUnderlight(N, V, 0.85);
 
   if (ribbonT > 0.1) {
@@ -1680,8 +1645,7 @@ void main() {
   vec3 defaultCrown = mix(vec3(1.25, 0.84, 0.46), uAccentColor * 1.35, clamp(0.42 + uBiolumMult * 0.20, 0.0, 0.78));
   vec3 crownBioCol = mix(defaultCrown, auroraGlow, clamp(uAuroraStrength * 0.88, 0.0, 0.9));
 
-  float sonarWave = evalSonarWave(vWorldPos);
-  float excite = clamp(max(sonarWave * 1.6, max(uSonarExcite * 0.95, uCallPulse * 1.4)), 0.0, 1.8);
+  float excite = clamp(uCallPulse * 1.4, 0.0, 1.8);
 
   float ciliaGlow = safePow(clamp(cilia, 0.0, 1.0), 1.4) * (1.25 + 1.65 * ringPulse + 1.2 * fastSpark);
   float haloRim = fresnel * (0.65 + 0.65 * ringPulse) * (1.0 - hangT * 0.55);
@@ -1770,16 +1734,13 @@ void main() {
   float twinkle = 0.65 + 0.35 * sin(uTime * 4.2 + seed * 43.1 + trailT * 8.0);
   float lifeFade = smoothstep(0.0, 0.14, trailT) * smoothstep(1.0, 0.22, trailT);
 
-  float sonarWave = evalSonarWave(vWorldPos);
-
   vec3 cCyan = vec3(0.14, 1.55, 2.25);
   vec3 cViolet = vec3(1.55, 0.32, 2.10);
   vec3 baseHue = mix(cCyan, cViolet, fract(seed * 3.7));
   vec3 biomeHue = mix(baseHue, uAccentColor * 2.05, clamp(0.25 + uAuroraStrength * 0.55 + uSpriteStorm * 0.45, 0.0, 0.78));
   biomeHue = mix(biomeHue, thinFilmPalette(seed + uTime * 0.12) * 1.9, uDiamondRain * 0.55 + uIridescence * 0.35);
-  biomeHue = mix(biomeHue, vec3(0.35, 2.2, 2.4), clamp(sonarWave * 0.85, 0.0, 1.0));
 
-  float intensity = (0.72 + uBiolumMult * 0.42 + uAuroraStrength * 0.32 + sonarWave * 2.2)
+  float intensity = (0.72 + uBiolumMult * 0.42 + uAuroraStrength * 0.32)
                   * (core + halo) * twinkle * lifeFade * exciteFade;
 
   fragColor = vec4(sanitizeOut(biomeHue * intensity), 0.0);
@@ -1865,12 +1826,10 @@ void main() {
   if (alpha < 0.008) discard;
 
   float sunAlign = safePow(max(dot(-V, uSunDir), 0.0), 3.0);
-  float sonarWave = evalSonarWave(vWorldPos);
   vec3 mistCol = mix(uFogColor * 0.62, uSkyHorizon * 0.56 + uAmbientBottom * 0.35, 0.45)
                + uSunColor * (0.07 + sunAlign * 0.20) * (1.0 - uStormIntensity * 0.35)
                + uAuroraColorA * uAuroraStrength * 0.16
-               + uAccentColor * (0.05 + uSpriteStorm * 0.10 + uIridescence * 0.08)
-               + vec3(0.22, 1.35, 1.75) * sonarWave * 0.75;
+               + uAccentColor * (0.05 + uSpriteStorm * 0.10 + uIridescence * 0.08);
 
   fragColor = vec4(sanitizeOut(mistCol) * alpha, alpha);
 }

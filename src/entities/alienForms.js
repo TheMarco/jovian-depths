@@ -55,174 +55,250 @@ function tissue(geometry, thinness, phase, mobility) {
   return geometry.setAttribute('aTissue', data);
 }
 
+// Surface coordinates and tissue type for the fragment shader. Lace is measured
+// in cells, so its holes keep one size however far the sheet is stretched.
+export const TISSUE = { body: 0, lace: 1, horn: 2, plasma: 3 };
+function surface(geometry, kind, seed, along = 1, across = 1) {
+  const { uv, normal } = geometry.attributes;
+  const data = new Float32Array(uv.count * 4);
+  for (let i = 0; i < uv.count; i++) {
+    data.set([uv.getX(i) * along, uv.getY(i) * across, kind, seed], i * 4);
+  }
+  // A sheet or horn that tapers to nothing has no tangent plane at its tip.
+  const n = new THREE.Vector3(0, 0, 1), next = new THREE.Vector3();
+  for (let i = 0; i < normal.count; i++) {
+    next.fromBufferAttribute(normal, i);
+    if (next.lengthSq() > 0.5) n.copy(next).normalize();
+    normal.setXYZ(i, n.x, n.y, n.z);
+  }
+  return geometry.setAttribute('aSurf', new THREE.BufferAttribute(data, 4));
+}
+
+const hash = n => {
+  const x = sin(n * 127.1 + 11.7) * 43758.5453;
+  return x - Math.floor(x);
+};
+
+// A round section swept along a path, for horns, cords and filaments.
+function sweep(path, radius, segments, sides) {
+  const p0 = new THREE.Vector3(), p1 = new THREE.Vector3();
+  const side = new THREE.Vector3(), up = new THREE.Vector3();
+  return new ParametricGeometry((u, v, p) => {
+    path(Math.max(0, u - 0.004), p0);
+    path(Math.min(1, u + 0.004), p1);
+    p1.sub(p0).normalize();
+    side.set(-p1.y, p1.x, 0.31).cross(p1).normalize();
+    up.crossVectors(p1, side);
+    const r = radius(u), b = v * tau;
+    path(u, p);
+    p.addScaledVector(side, r * cos(b)).addScaledVector(up, r * sin(b));
+  }, segments, sides);
+}
+
+// A twisted wreath of overlapping blades. The free edge of each blade tears
+// into swept, lace-thin flames wherever the twist carries it to the outside.
 export function helixCrown() {
   const parts = [];
-  for (let strand = 0; strand < 3; strand++) {
-    parts.push(tissue(new ParametricGeometry((u, v, p) => {
+  const blades = 7, major = 0.292;
+  const frame = (a, k) => {
+    const phi = 2 * a + k * tau / blades + 0.17 * sin(3 * a + k);
+    const d = 0.062 + 0.012 * sin(3 * a + 1.3 * k);
+    const c = cos(phi), s = sin(phi);
+    // The long axis leans out of the tube, so each blade shingles the next.
+    const lean = 0.62 + 0.13 * sin(2 * a + 2.1 * k);
+    const lx = -s * cos(lean) + c * sin(lean), lz = c * cos(lean) + s * sin(lean);
+    return { c, s, d, lx, lz, width: 0.073 + 0.013 * sin(4 * a + 2.4 * k), warp: 0.034 * cos(3 * a) };
+  };
+  const place = (a, radial, z, p) => p.set((major + radial) * cos(a), (major + radial) * sin(a), z);
+  for (let k = 0; k < blades; k++) {
+    parts.push(surface(tissue(new ParametricGeometry((u, v, p) => {
+      const a = u * tau, b = v * tau;
+      const f = frame(a, k);
+      const along = f.width * cos(b);
+      const thick = (0.020 + 0.0035 * cos(9 * b + 5 * a)) * sin(b) * (1.15 - 0.55 * cos(b));
+      place(a, f.c * f.d + f.lx * along + f.lz * thick, f.s * f.d + f.lz * along - f.lx * thick + f.warp, p);
+    }, 210, 26), 0.2, k * tau / blades, (u, v) => 0.10 + 0.13 * (0.5 + 0.5 * cos(tau * v))),
+    TISSUE.body, k, 1, 1));
+
+    const teeth = 23 + (k % 3) * 4;
+    const flame = (u, v, p) => {
       const a = u * tau;
-      const b = v * tau;
-      const coil = 3 * a + strand * tau / 3 + 0.13 * sin(4 * a);
-      const ridge = 0.5 + 0.5 * cos(5 * (b + coil - a) + sin(4 * a));
-      const frill = 0.5 + 0.5 * cos(b + a);
-      const growth = 0.5 + 0.5 * sin(4 * a + 1.3 * sin(3 * a) + 2.1 * strand);
-      const r = 0.072 + 0.021 * growth + 0.006 * ridge + 0.018 * frill;
-      const rad = 0.305 + 0.019 * sin(a * 4) + 0.051 * cos(coil) + r * cos(coil + b);
-      p.set(rad * cos(a), rad * sin(a), 0.055 * sin(coil) + r * sin(b + coil) + 0.044 * cos(3 * a));
-    }, 240, 52), 0.12, strand * tau / 3, (u, v) => 0.17 + 0.15 * cos(tau * (v + u))));
-  }
-  // Uneven arcs of pleated filter tissue. The longer folds carry tiny
-  // gas-filled beads along the margin. Gaps leave the braided muscle visible.
-  for (let i = 0; i < 11; i++) {
-    const seed = i * 2.39996;
-    const start = i * tau / 11 + 0.082 * sin(seed);
-    const span = 0.44 + 0.17 * sin(1.7 * seed) + (i % 3) * 0.093;
-    const reach = 0.136 + 0.044 * sin(seed * 3.1);
-    const mantle = (latitude, v, p) => {
-      const u = easePole(latitude);
-      const a = start + span * u;
-      const lobe = sin(Math.PI * latitude);
-      const s = easePole(v * 2) * lobe;
-      const pleat = tau * (u * 4 + 0.076 * sin(13 * u + seed)) + 1.4 * s;
-      const r = 0.332 + 0.016 * sin(4 * a) + s * (reach + 0.009 * cos(pleat) + 0.009 * sin(15 * u));
-      const theta = a + s * (0.068 + 0.045 * cos(seed));
-      const z = 0.056 * cos(3 * a) + s * (0.092 * sin(seed + 2 * u) + 0.016 * sin(pleat))
-        + 0.029 * sin(s * Math.PI) * cos(seed) + 0.032 * sin(tau * v) * lobe;
-      p.set(r * cos(theta), r * sin(theta), z);
+      const f = frame(a, k);
+      const n = u * teeth + 0.37 * k;
+      const cell = Math.floor(n) % teeth, t = n - Math.floor(n);
+      const outside = THREE.MathUtils.smoothstep(f.c * f.d + f.lx * f.width, 0.018, 0.092);
+      const long = hash(cell * 3.7 + k * 19.3);
+      const rise = Math.pow(t, 1.35) * (1 - THREE.MathUtils.smoothstep(t, 0.80, 1));
+      const h = 0.005 + outside * (0.012 + rise * (0.048 + 0.175 * long ** 3));
+      // The tips lean downstream and curl a little out of the plane.
+      const lean = v * v * h * (0.95 + 0.7 * long);
+      const edge = f.width * 0.97 + h * v;
+      place(a + lean, f.c * f.d + f.lx * edge + 0.36 * h * v * v, f.s * f.d + f.lz * edge * (1 - 0.35 * v * outside)
+        + f.warp + 0.24 * h * v * v * sin(cell * 2.4 + k), p);
     };
-    parts.push(tissue(roundedLobe(mantle, 54, 20), 0.92, seed, (u, v) => easePole(v * 2) * sin(Math.PI * u)));
-    for (let j = 0; j < 3; j++) {
-      const attach = 0.33 + j * 0.17 + 0.045 * sin(seed + j);
-      const foot = new THREE.Vector3();
-      mantle(attach, 0.5, foot);
-      const size = 0.009 + 0.004 * cos(j * 3.7 + seed);
-      const rootFlex = sin(Math.PI * attach);
-      parts.push(tissue(roundedLobe((u, v, p) => {
-        const r = size * sin(Math.PI * u);
-        p.set(r * cos(tau * v), r * sin(tau * v), size * 1.29 * cos(Math.PI * u)).add(foot);
-      }, 8, 12), 0.78, seed, () => rootFlex));
-    }
+    parts.push(surface(tissue(new ParametricGeometry(flame, 460, 7), 0.94, k * tau / blades,
+      (u, v) => 0.23 + 0.62 * v * v), TISSUE.lace, k, 72, 5));
   }
-  for (let i = 0; i < 4; i++) {
-    parts.push(tissue(new ParametricGeometry((u, v, p) => {
-      const a = tau * u;
-      const b = tau * v;
-      const theta = a * (i % 2 ? 4 : -3) + i * 2.4;
-      const width = 0.0045 + 0.0016 * sin(7 * a - i);
-      const d = 0.138 + 0.016 * sin(6 * a + i) + width * cos(b);
-      const rad = 0.305 + d * cos(theta) + 0.014 * sin(4 * a);
-      p.set(rad * cos(a), rad * sin(a), d * sin(theta) + 0.044 * cos(3 * a) + width * sin(b));
-    }, 208, 8), 0.64, i, u => 0.24 * sin(4 * tau * u + i) ** 2));
+  // Loose strings of light stream off the trailing side.
+  for (let i = 0; i < 18; i++) {
+    const group = i % 3, r = hash(i * 7.7);
+    const start = -0.10 + group * 0.34 + 0.13 * r;
+    const reach = 0.15 + 0.17 * hash(i * 3.1), spread = (hash(i * 5.9) - 0.5) * 0.36;
+    parts.push(surface(tissue(sweep((u, p) => {
+      const a = start + spread * u * u + 0.018 * sin(9 * u + i);
+      place(a, 0.045 + reach * u, 0.05 * sin(i * 2.2) + 0.09 * u * u * (hash(i * 2.3) - 0.5), p);
+    }, u => 0.0021 * (1 - u) + 0.0005, 26, 4), 1, i, u => 0.1 + 0.8 * u * u), TISSUE.plasma, i, 1, 1));
   }
   return combine(parts).rotateZ(-0.22);
 }
 
+// An open cage: twelve round windows in a web of fused struts, long curved
+// spines at the twenty joints and a sun of trapped plasma at the centre.
 export function ionLattice() {
   const parts = [];
-  // Each face grows inwards from shared boundaries, rolling back around an
-  // opening. Apply the same growth field on both sides of every junction.
   const shell = new THREE.IcosahedronGeometry(1);
   const v = shell.attributes.position;
-  const nodes = new Map();
-  const grow = (p, height) => {
-    const { x, y, z } = p;
-    const r = 0.326 + 0.046 * sin(3 * x + 2 * y) * cos(4 * z - y)
-      + 0.021 * sin(6 * y + 3 * z + x) + height;
-    p.set(r * (x + 0.21 * y * y), r * 1.21 * y, r * (z * 0.85 + 0.22 * x * y));
-  };
+  const centers = new Map(), nodes = [];
   for (let i = 0; i < v.count; i += 3) {
-    const corners = [0, 1, 2].map(j => new THREE.Vector3().fromBufferAttribute(v, i + j));
-    for (const a of corners) nodes.set(a.toArray().join(), a);
-    const center = corners[0].clone().add(corners[1]).add(corners[2]).normalize();
-    // Shared boundaries stay on the original cage, but the inner edge rolls
-    // back on itself in a smooth oval. No triangular corners at the opening.
-    const opening = 0.258 + 0.033 * sin(i * 1.57 + center.y * 3);
-    const side = corners[0].clone().addScaledVector(center, -corners[0].dot(center)).normalize();
-    const up = new THREE.Vector3().crossVectors(center, side);
-    const bends = corners.map((c, j) => corners[(j + 1) % 3].clone()
-      .add(corners[(j + 2) % 3]).addScaledVector(c, -2));
-    const lip = new THREE.Vector3();
-    parts.push(tissue(new ParametricGeometry((u, t, p) => {
-      const edge = Math.min(2, Math.floor(3 * u));
-      const s = 3 * u - edge;
-      const next = (edge + 1) % 3;
-      p.lerpVectors(corners[edge], corners[next], s);
-      // Quadratic corner fillets widen from zero at the shared boundary.
-      const inset = 0.43 * sin(Math.PI * 0.5 * Math.min(1, t * 2));
-      const cornerDistance = Math.min(s, 1 - s);
-      if (cornerDistance < inset) {
-        p.addScaledVector(bends[s < 0.5 ? edge : next], (inset - cornerDistance) ** 2 / (4 * inset));
-      }
-      p.normalize();
-      const a = tau * u;
-      const throat = opening + 0.016 * sin(3 * a + i) + 0.009 * cos(5 * a - i);
-      const curl = Math.max(0, (t - 0.46) / 0.54) * Math.PI;
-      const width = throat + 0.043 * (1 - cos(curl));
-      lip.copy(center).addScaledVector(side, width * cos(a)).addScaledVector(up, width * sin(a)).normalize();
-      p.lerp(lip, sin(Math.PI * 0.5 * t)).normalize();
-      const pleat = 0.5 + 0.5 * cos(7 * a + sin(a * 3 + i) + 3 * t);
-      // Start turning inward before the opening reaches its narrowest
-      // radius, so its lip stays round even on the widest chamber.
-      grow(p, sin(Math.PI * t) ** 2 * (0.017 + pleat * 0.006) - 0.084 * THREE.MathUtils.smoothstep(t, 0.3, 1));
-    }, 60, 22), 0.54, i * 1.414, (u, t) => t * t));
+    const face = [0, 1, 2].map(j => new THREE.Vector3().fromBufferAttribute(v, i + j));
+    for (const c of face) centers.set(c.toArray().map(x => x.toFixed(4)).join(), c);
+    nodes.push(face[0].clone().add(face[1]).add(face[2]).normalize());
   }
   shell.dispose();
-  // An offset, pleated gas sac is suspended on curved, tapered fibres.
-  const sac = new THREE.Vector3(-0.035, 0.034, 0.018);
-  parts.push(tissue(roundedLobe((u, v, p) => {
-    const a = tau * u + v * 2.4;
-    const r = sin(Math.PI * v) * (0.094 + 0.017 * cos(5 * a - v * 9) + 0.008 * sin(3 * a));
-    p.set(r * cos(a), 0.154 * cos(Math.PI * v) + 0.19 * r * sin(a), r * sin(a)).add(sac);
-  }, 48, 24, true), 0.27, 0, () => 0));
-  for (const a of nodes.values()) {
-    const end = a.clone();
-    grow(end, 0.008);
-    const side = new THREE.Vector3(-a.z, 0, a.x).normalize();
-    const up = new THREE.Vector3().crossVectors(a, side);
-    const phase = 3 * a.x + 5 * a.y + 7 * a.z;
-    parts.push(tissue(new ParametricGeometry((u, v, p) => {
-      const r = 0.003 + 0.017 * u ** 5 + 0.027 * (1 - u) ** 4;
-      p.lerpVectors(sac, end, u);
-      p.addScaledVector(side, r * cos(tau * v) + 0.057 * sin(Math.PI * u));
-      p.addScaledVector(up, r * sin(tau * v) + 0.016 * sin(tau * u));
-    }, 16, 7), 0.81, phase, u => 0.38 * sin(Math.PI * u)));
-    // Rounded reservoirs at the junctions of the mantle and the fibres.
-    const length = 0.037 + 0.012 * sin(4 * a.x + 7 * a.y - 5 * a.z);
-    parts.push(tissue(roundedLobe((u, v, p) => {
-      const angle = v * tau + u * 0.52;
-      const r = (0.046 + 0.004 * sin(3 * angle)) * sin(Math.PI * u);
-      p.copy(end).addScaledVector(a, length * (0.12 - cos(Math.PI * u)));
-      p.addScaledVector(side, cos(angle) * r - easePole(u) * length * 0.31);
-      p.addScaledVector(up, sin(angle) * r);
-    }, 14, 18), 0.65, phase, u => 0.22 * easePole(u)));
+  const grow = (p, height) => {
+    const { x, y, z } = p;
+    const r = 0.312 + 0.022 * sin(3 * x + 2 * y) * cos(4 * z - y) + height;
+    return p.set(r * (x + 0.10 * y * y), r * 1.10 * y, r * (z * 0.95 + 0.10 * x * y));
+  };
+  const plasma = new THREE.Vector3(-0.035, 0.034, 0.018);
+  let index = 0;
+  for (const c of centers.values()) {
+    const i = index++;
+    const side = new THREE.Vector3(-c.z, 0.23, c.x).cross(c).normalize();
+    const up = new THREE.Vector3().crossVectors(c, side);
+    const angle = p => Math.atan2(p.dot(up), p.dot(side));
+    const corners = nodes.slice().sort((a, b) => b.dot(c) - a.dot(c)).slice(0, 5).sort((a, b) => angle(a) - angle(b));
+    const hole = 0.525 + 0.022 * sin(i * 2.7);
+    const lip = new THREE.Vector3(), rim = new THREE.Vector3();
+    parts.push(surface(tissue(new ParametricGeometry((u, t, p) => {
+      const s = Math.min(4.99999, u * 5), edge = Math.floor(s);
+      rim.lerpVectors(corners[edge], corners[(edge + 1) % 5], s - edge).normalize();
+      const a = angle(rim), joint = Math.abs(2 * (s - edge) - 1) ** 3;
+      const width = hole * (1 + 0.035 * sin(3 * a + i));
+      lip.copy(c).addScaledVector(side, width * cos(a)).addScaledVector(up, width * sin(a)).normalize();
+      p.lerpVectors(rim, lip, sin(Math.PI * t) ** 0.8).normalize();
+      grow(p, (0.019 + 0.019 * joint) * cos(Math.PI * t) + 0.0022 * cos(11 * a + 5 * t));
+    }, 80, 16), 0.3, i * 1.414, (u, t) => 0.35 * sin(Math.PI * t) ** 2), TISSUE.body, i, 1, 1));
+    // Some windows are part closed by an older, torn web.
+    if (i % 2 === 0) {
+      parts.push(surface(tissue(new ParametricGeometry((u, t, p) => {
+        const a = u * tau;
+        const inner = hole * (1.02 - t * (0.40 + 0.13 * sin(2 * a + i) + 0.07 * sin(7 * a)));
+        p.copy(c).addScaledVector(side, inner * cos(a)).addScaledVector(up, inner * sin(a)).normalize();
+        grow(p, -0.022 - 0.035 * t * t);
+      }, 64, 6), 0.95, i * 1.414, (u, t) => 0.3 + 0.5 * t), TISSUE.lace, i, 21, 4.2));
+    }
+  }
+  nodes.forEach((a, i) => {
+    const base = grow(a.clone(), 0.018);
+    const out = base.clone().normalize();
+    const bend = new THREE.Vector3(-a.y, a.x + 0.4, a.z * 0.3).cross(a).normalize();
+    const main = i % 5 < 3;
+    const length = main ? 0.15 + 0.13 * hash(i * 4.1) : 0.06 + 0.03 * hash(i);
+    const horn = (from, dir, curl, len, r) => surface(tissue(sweep((u, p) => {
+      p.copy(from).addScaledVector(dir, len * (u - 0.08)).addScaledVector(curl, len * 0.36 * u * u);
+    }, u => r * ((1 - u) ** 1.25 + 0.9 * (1 - u) ** 7) + 0.0003, 18, 9), 0.42, i, u => 0.75 * u * u),
+    TISSUE.horn, i, 1, 1);
+    parts.push(horn(base, out, bend, length, main ? 0.0165 : 0.012));
+    for (let j = 0; j < 3; j++) {
+      const near = nodes.filter(b => b !== a && b.dot(a) > 0.7)[j];
+      if (!near || nodes.indexOf(near) < i) continue;
+      const mid = a.clone().lerp(near, 0.36 + 0.3 * hash(i + j * 7)).normalize();
+      const foot = grow(mid.clone(), 0.012);
+      parts.push(horn(foot, foot.clone().normalize(), bend, 0.03 + 0.035 * hash(i * 2 + j), 0.0065));
+    }
+  });
+  parts.push(surface(tissue(roundedLobe((u, t, p) => {
+    const a = tau * u;
+    const r = 0.074 + 0.006 * sin(5 * a + 7 * t) * sin(Math.PI * t);
+    p.set(r * sin(Math.PI * t) * cos(a), r * cos(Math.PI * t), r * sin(Math.PI * t) * sin(a)).add(plasma);
+  }, 40, 22, true), 0.3, 0, () => 0), TISSUE.plasma, 99, 1, 1));
+  // Forked arcs jump from the core to the cage.
+  for (let i = 0; i < 26; i++) {
+    const node = nodes[i % 20], end = grow(node.clone().lerp(nodes[(i * 7 + 3) % 20], 0.22 * hash(i)).normalize(), -0.012);
+    const kink = [1, 2, 3, 4, 5, 6, 7].map(j => new THREE.Vector3(hash(i * 9 + j) - 0.5, hash(i * 5 + j * 3) - 0.5, hash(i * 3 + j * 7) - 0.5));
+    parts.push(surface(tissue(sweep((u, p) => {
+      p.lerpVectors(plasma, end, 0.16 + 0.84 * u);
+      const x = u * 6, k = Math.min(5, Math.floor(x));
+      const s = x - k;
+      p.addScaledVector(kink[k], 0.075 * (1 - s) * sin(Math.PI * u)).addScaledVector(kink[k + 1], 0.075 * s * sin(Math.PI * u));
+    }, u => 0.0034 - 0.0022 * u, 24, 4), 1, i, u => 0.2 * sin(Math.PI * u)), TISSUE.plasma, i, 1, 1));
   }
   return combine(parts);
 }
 
+// A pagoda of upswept lace sails around a lightning-bright spindle.
 export function fluxSpire() {
   const parts = [];
-  for (let layer = 0; layer < 3; layer++) {
-    parts.push(tissue(roundedLobe((latitude, section, p) => {
-      const u = easePole(latitude);
-      const t = u * tau;
-      const v = easePole(2 * section);
-      const flare = sin(Math.PI * latitude);
-      const fold = sin(t * 3 + 2.1 * layer + v);
-      const r = (0.024 + 0.336 * v) * flare * (0.95 + 0.12 * fold + 0.056 * sin(t * 6 + v * 3));
-      const theta = t * 1.24 + layer * tau / 3 + v * (0.81 + 0.16 * fold);
-      const y = u - 0.5 + flare * v * 0.027 * sin(t * 4 + layer);
-      const h = 0.045 * sin(tau * section) * flare;
-      p.set(r * cos(theta) - h * sin(theta), y - 1.35 * h, r * sin(theta) + h * cos(theta));
-    }, 138, 36), 0.82, layer * tau / 3, (u, v) => easePole(v * 2) ** 2 * sin(Math.PI * u)));
+  const sails = [
+    [-0.355, 0.125, 0.4], [-0.215, 0.225, 2.9], [-0.045, 0.325, 5.0],
+    [0.135, 0.250, 7.6], [0.290, 0.150, 9.9],
+  ];
+  sails.forEach(([height, reach, turn], i) => {
+    const span = tau * (1.08 + 0.06 * sin(i * 1.9));
+    const corners = 3 + (i % 2);
+    const sheet = (u, v, p) => {
+      const theta = turn + (u - 0.5) * span;
+      // Sails are cut to points, and both ends of a turn taper into the mast.
+      const point = Math.abs(cos(0.5 * corners * (theta + i))) ** 5;
+      const taper = Math.min(1, 5.5 * u, 5.5 * (1 - u)) ** 0.7;
+      const r = 0.016 + v * taper * reach * (0.68 + 0.42 * point);
+      const lift = v * v * (0.018 + 0.085 * point) * taper - 0.036 * v * (1 - v) * 2;
+      p.set(r * cos(theta), height + 0.115 * (u - 0.5) + lift * (0.6 + reach) + 0.010 * v * sin(6 * theta + i), r * sin(theta));
+    };
+    const loose = v => 0.72 * v * v;
+    parts.push(surface(tissue(new ParametricGeometry(sheet, 132, 14), 0.88, turn, (u, v) => loose(v)),
+      TISSUE.lace, i, span * reach / 0.026, reach / 0.026));
+    parts.push(surface(tissue(sweep((u, p) => sheet(0.02 + 0.96 * u, 1, p),
+      u => 0.0042 + 0.0024 * sin(Math.PI * u), 150, 6), 0.5, turn, () => loose(1)), TISSUE.horn, i, 1, 1));
+    for (let c = 0; c < corners; c++) {
+      // Continue each point of the sail into a curled barb.
+      const theta = -i + c * tau / corners;
+      const u = 0.5 + (((theta - turn) % tau + 1.5 * tau) % tau - 0.5 * tau) / span;
+      if (u < 0.14 || u > 0.86) continue;
+      const tip = new THREE.Vector3(), inner = new THREE.Vector3();
+      sheet(u, 1, tip);
+      sheet(u, 0.86, inner);
+      const out = tip.clone().sub(inner).normalize();
+      const length = 0.32 * reach;
+      parts.push(surface(tissue(sweep((t, p) => {
+        p.copy(tip).addScaledVector(out, length * (t - 0.06) * (1 - 0.35 * t));
+        p.y += length * 0.55 * t * t;
+      }, t => 0.0058 * (1 - t) + 0.0004, 14, 6), 0.45, turn, () => loose(1)), TISSUE.horn, i, 1, 1));
+    }
+  });
+  // Mast: a braided spindle with needle ends, wrapped in discharge.
+  parts.push(surface(tissue(roundedLobe((u, v, p) => {
+    const y = easePole(u) - 0.5;
+    const body = sin(Math.PI * u) ** 1.6;
+    const r = 0.036 * body * (1 + 0.24 * sin(3 * v * tau + 26 * y) + 0.12 * sin(41 * y));
+    p.set(r * cos(v * tau), 1.18 * y, r * sin(v * tau));
+  }, 120, 14), 0.14, 0, () => 0), TISSUE.body, 7, 1, 1));
+  for (let i = 0; i < 9; i++) {
+    const kink = Array.from({ length: 20 }, (_, j) => [hash(i * 31 + j) - 0.5, hash(i * 17 + j * 3) - 0.5]);
+    parts.push(surface(tissue(sweep((u, p) => {
+      const x = u * 18, k = Math.min(17, Math.floor(x)), s = x - k;
+      const body = sin(Math.PI * u) ** 0.8;
+      const jx = kink[k][0] * (1 - s) + kink[k + 1][0] * s, jz = kink[k][1] * (1 - s) + kink[k + 1][1] * s;
+      const theta = i * tau / 9 + u * (4 + 3 * hash(i));
+      p.set((0.034 * cos(theta) + 0.062 * jx) * body, 1.0 * (u - 0.5), (0.034 * sin(theta) + 0.062 * jz) * body);
+    }, () => 0.0032, 74, 4), 0.9, i, () => 0.02), TISSUE.plasma, i, 1, 1));
   }
-  parts.push(tissue(roundedLobe((u, v, p) => {
-    const r = 0.059 * sin(Math.PI * u) * (1.0 + 0.08 * sin(48 * u));
-    p.set(r * cos(v * tau), easePole(u) - 0.5, r * sin(v * tau));
-  }, 96, 16), 0.14, 0, () => 0));
   return combine(parts);
 }
 
 // Radial and helical locomotion for the smaller members of the ecosystem.
-// Preserve the native data channels used for bioluminescence and sonar response.
+// Preserve the native data channels used for bioluminescence.
 export function windSpiral(attribute, channels, lobes, radius, length, turns, detail = 32) {
   const parts = [];
   for (let i = 0; i < lobes; i++) {

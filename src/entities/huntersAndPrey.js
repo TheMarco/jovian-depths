@@ -1,5 +1,6 @@
 import { gasCells, windSpiral } from './alienForms.js';
 import * as THREE from 'three';
+import { AIR_END, airFade } from './visibility.js';
 import {
   PREY_SHOAL_VERT,
   PREY_SHOAL_FRAG,
@@ -21,7 +22,7 @@ import {
  *    - Shoal A: Glacial/Prismatic Crystal-Darts (twisted vanes) — Turquoise (3), Diamond Rain (9), Ammonia (0), Rose-Gold (2)
  *    - Shoal B: Phosphine Neon-Polyp Darts (paired gas cells) — Sulfur Aurora (4), Emerald Phosphine (7), Obsidian Supercell (6)
  *    - Shoal C: Ember-Glider Spindles (five fluted vanes) — Great Red Cyclone (1), Amber Abyss (5), Crimson Squall (8)
- *    Real 3D Boids AI (cohesion, alignment, separation, curved 3D canyon patrol, explosive starburst evasion < 95m, sonar spiral).
+ *    Real 3D Boids AI (cohesion, alignment, separation, curved 3D canyon patrol, explosive starburst evasion < 95m).
  *
  * 2. THE HUNTERS — 2 Distinct Fast Alien Apex Predator Species:
  *    - Abyssal Comb-Dragons (4 solitary territorial segmented apex predators, 46–68m long, 48 m/s cruise / 125 m/s lunge!)
@@ -33,7 +34,7 @@ import {
  * Every biome 0..9 hosts at least 1 thriving Hunter species + 1 thriving Flocking Prey species!
  */
 
-const WRAP_SIZE = 1400;
+const WRAP_SIZE = 1500; // half of it lies beyond AIR_END
 const HALF_WRAP = WRAP_SIZE * 0.5;
 const TWO_PI = Math.PI * 2;
 const BOIDS_PER_SHOAL = 11;
@@ -84,14 +85,6 @@ function mulberry32(seed) {
 
 function wrapAxis(delta) {
   return (((delta + HALF_WRAP) % WRAP_SIZE) + WRAP_SIZE) % WRAP_SIZE - HALF_WRAP;
-}
-
-function computeEdgeFade(rx, ry, rz) {
-  const maxAxis = Math.max(Math.abs(rx), Math.abs(ry), Math.abs(rz)) / HALF_WRAP;
-  const radial = Math.sqrt(rx * rx + ry * ry + rz * rz) / (HALF_WRAP * 1.14);
-  const axisFade = 1.0 - smoothstep(0.74, 0.985, maxAxis);
-  const radFade = 1.0 - smoothstep(0.76, 0.99, radial);
-  return axisFade * radFade;
 }
 
 function evalBiomeAffinity(weights, dominantId, affinityArr) {
@@ -587,6 +580,10 @@ const _tmpWingTipR = new THREE.Vector3();
 const _tmpTrailEmitter = new THREE.Vector3();
 const _tmpMat4 = new THREE.Matrix4();
 const _tmpLookMat = new THREE.Matrix4();
+const _stageHeading = new THREE.Vector3();
+const _stageGoal = new THREE.Vector3();
+const _stageShift = new THREE.Vector3();
+const _stageAttack = new THREE.Vector3();
 const _tmpQuat = new THREE.Quaternion();
 const _tmpRollQuat = new THREE.Quaternion();
 const _tmpScale = new THREE.Vector3();
@@ -641,7 +638,7 @@ export class HuntersAndPreySystem {
     const crystalNormFallback = this._makeFallbackTexture(128, 128, 255, false);
     const crystalRoughFallback = this._makeFallbackTexture(69, 69, 69, false);
 
-    // Shared global HDR atmospheric / lighting / sonar / lightning / PBR micro-texture uniforms
+    // Shared global HDR atmospheric / lighting / lightning / PBR micro-texture uniforms
     this.sharedUniforms = {
       uTime: { value: 0 },
       uSunDir: { value: new THREE.Vector3(0.36, 0.42, -0.83).normalize() },
@@ -686,18 +683,15 @@ export class HuntersAndPreySystem {
           new THREE.Color(0x9ce0ff),
         ],
       },
-      uSonarOrigin: { value: new THREE.Vector3() },
-      uSonarRadius: { value: 0 },
-      uSonarStrength: { value: 0 },
     };
 
     // Asynchronously load seamless 1024^2 Scenario PBR micro-textures (chitin & crystal)
-    this._loadMicroTexture('/assets/textures/chitin-albedo.png', this.sharedUniforms.uChitinAlbedo, true);
-    this._loadMicroTexture('/assets/textures/chitin-normal.png', this.sharedUniforms.uChitinNormal, false);
-    this._loadMicroTexture('/assets/textures/chitin-roughness.png', this.sharedUniforms.uChitinRoughness, false);
-    this._loadMicroTexture('/assets/textures/crystal-albedo.png', this.sharedUniforms.uCrystalAlbedo, true);
-    this._loadMicroTexture('/assets/textures/crystal-normal.png', this.sharedUniforms.uCrystalNormal, false);
-    this._loadMicroTexture('/assets/textures/crystal-roughness.png', this.sharedUniforms.uCrystalRoughness, false);
+    this._loadMicroTexture('/assets/textures/chitin-albedo.webp', this.sharedUniforms.uChitinAlbedo, true);
+    this._loadMicroTexture('/assets/textures/chitin-normal.avif', this.sharedUniforms.uChitinNormal, false);
+    this._loadMicroTexture('/assets/textures/chitin-roughness.webp', this.sharedUniforms.uChitinRoughness, false);
+    this._loadMicroTexture('/assets/textures/crystal-albedo.webp', this.sharedUniforms.uCrystalAlbedo, true);
+    this._loadMicroTexture('/assets/textures/crystal-normal.avif', this.sharedUniforms.uCrystalNormal, false);
+    this._loadMicroTexture('/assets/textures/crystal-roughness.webp', this.sharedUniforms.uCrystalRoughness, false);
 
     // Sculpted procedural alien geometries (built once, zero texture fetch latency)
     this.geometries = {
@@ -717,6 +711,10 @@ export class HuntersAndPreySystem {
     this._lastCameraPos = new THREE.Vector3(0, 0, 0);
     this._camForward = new THREE.Vector3(0, 0, -1);
     this._stageTimer = 0;
+    // Half the width of the view and of the cone around it. The encounter director keeps these current.
+    this.viewSide = 0.8;
+    this.viewCone = 0.9;
+    this.staged = 0; // seconds for which a chase that was just staged may enter
 
     this.shoals = [];
     this.combDragons = [];
@@ -785,7 +783,6 @@ export class HuntersAndPreySystem {
         ...this.sharedUniforms,
         uPhase: { value: extraUniforms.uPhase ?? 0 },
         uVariant: { value: extraUniforms.uVariant ?? 0.5 },
-        uSonarExcite: { value: 0 },
         uScaleFade: { value: 1 },
         uBiomePresence: { value: 1 },
         ...extraUniforms,
@@ -932,8 +929,6 @@ export class HuntersAndPreySystem {
         patrolRz: cfg.patrolRz,
         patrolSpeed: cfg.patrolSpeed,
         cruiseSpeed: cfg.cruiseSpeed,
-        sonarSpiral: 0,
-        sonarExcite: 0,
         visibleCount: 0,
       });
     }
@@ -1028,10 +1023,8 @@ export class HuntersAndPreySystem {
         pitchCurve: 0,
         lungeFactor: 0,
         strikeFlash: 0,
-        sonarExcite: 0,
         patrolCenter: new THREE.Vector3(cfg.pos[0], cfg.pos[1], cfg.pos[2]),
         patrolPhase: rng() * TWO_PI,
-        edgeFade: 1.0,
       });
     }
   }
@@ -1156,8 +1149,6 @@ export class HuntersAndPreySystem {
           bankAngle: 0,
           lungeFactor: 0,
           strikeFlash: 0,
-          sonarExcite: 0,
-          edgeFade: 1.0,
         };
 
         pack.members.push(shrike);
@@ -1376,218 +1367,144 @@ export class HuntersAndPreySystem {
     return bestIdx;
   }
 
-  // Smoothly re-stage one active hunt in the player's 160m-380m forward hemisphere on instant biome snap or drift
+  // Bring a chase past the player. Everything that has to be moved is moved out
+  // of sight, just past the edge of the view, and flies in from there: first the
+  // shoal, then its hunter. A creature that can be seen is only ever steered.
   _stageForwardHunt(camPos, forwardDir, immediateLaunch = false) {
     const fwd = _tmpFwdArg.copy(forwardDir);
     safeNormalizeVec(fwd, 0, 0, -1);
-
     const upRef = Math.abs(fwd.y) > 0.9 ? _altUp : _worldUp;
     const right = _tmpRight.crossVectors(fwd, upRef);
     safeNormalizeVec(right, 1, 0, 0);
     const up = _tmpUp.crossVectors(right, fwd);
     safeNormalizeVec(up, 0, 1, 0);
 
-    // 1. Pick best active prey shoal for current biome
-    let bestShoalIdx = 0;
-    let bestShoalPres = -1;
-    for (let s = 0; s < this.shoals.length; s++) {
-      if (this.shoals[s].presence > bestShoalPres) {
-        bestShoalPres = this.shoals[s].presence;
-        bestShoalIdx = s;
-      }
-    }
-    const shoal = this.shoals[bestShoalIdx];
-
-    // Place or pull shoal into majestic mid-canyon chasm (220m–440m) leaving monumental sky cliffs wide open!
-    const targetShoalCenter = _tmpTargetPos
-      .copy(camPos)
-      .addScaledVector(fwd, immediateLaunch ? 245 : 316)
-      .addScaledVector(right, immediateLaunch ? 48 : 96)
-      .addScaledVector(up, immediateLaunch ? 4 : -14);
-
-    if (immediateLaunch) {
-      const shiftX = targetShoalCenter.x - shoal.center.x;
-      const shiftY = targetShoalCenter.y - shoal.center.y;
-      const shiftZ = targetShoalCenter.z - shoal.center.z;
-      shoal.center.copy(targetShoalCenter);
-      // Align patrol anchor so the shoal's current patrolTarget sits smoothly across the forward showcase arc
-      const pAng = shoal.patrolPhase;
-      shoal.anchor.set(
-        targetShoalCenter.x - (Math.cos(pAng) * shoal.patrolRx + Math.sin(pAng * 0.5) * 42) - right.x * 32,
-        targetShoalCenter.y - Math.sin(pAng * 1.45) * shoal.patrolRy,
-        targetShoalCenter.z - Math.sin(pAng) * shoal.patrolRz - right.z * 32
-      );
-      shoal.patrolTarget.copy(targetShoalCenter).addScaledVector(right, -32);
-      // Tighten school neatly around target center gliding gracefully across screen
-      const boids = shoal.boids;
-      for (let i = 0; i < boids.length; i++) {
-        const b = boids[i];
-        b.pos.x += shiftX;
-        b.pos.y += shiftY;
-        b.pos.z += shiftZ;
-        // Pull stragglers back inside a crisp 26m school radius for dramatic visual contrast
-        _tmpVecA.subVectors(b.pos, shoal.center);
-        if (_tmpVecA.lengthSq() > 28 * 28) {
-          safeNormalizeVec(_tmpVecA, 1, 0, 0);
-          b.pos.copy(shoal.center).addScaledVector(_tmpVecA, 10 + (i % 7) * 2.5);
-        }
-        b.vel.copy(right).multiplyScalar(-15).addScaledVector(up, Math.sin(b.phase) * 3);
-        b.starburstTimer = 0;
-        b.alarm = Math.max(b.alarm, 0.45);
-      }
-    } else {
-      // ONLY relocate a shoal if it is safely OFF-SCREEN behind the camera (>110 deg) or dissolved in far mist (>640m)
-      _tmpVecA.subVectors(shoal.center, camPos);
-      const cDist = _tmpVecA.length();
-      const fwdDot = cDist > 1 ? _tmpVecA.dot(fwd) / cDist : 0;
-      const isOffscreen = fwdDot < -0.35 || cDist > 640;
-      if (isOffscreen) {
-        const shiftX = targetShoalCenter.x - shoal.center.x;
-        const shiftY = targetShoalCenter.y - shoal.center.y;
-        const shiftZ = targetShoalCenter.z - shoal.center.z;
-        shoal.center.copy(targetShoalCenter);
-        shoal.anchor.copy(targetShoalCenter);
-        for (let i = 0; i < shoal.boids.length; i++) {
-          shoal.boids[i].pos.x += shiftX;
-          shoal.boids[i].pos.y += shiftY;
-          shoal.boids[i].pos.z += shiftZ;
-        }
-      }
-      shoal.patrolTarget.copy(targetShoalCenter);
-    }
-
-    // Helper: check if a world position is safely behind the player (>110 deg, ultra-wide safe!) or dissolved in far mist
-    const isSafelyHidden = (pos) => {
+    const hidden = (pos, reach) => {
       _tmpVecA.subVectors(pos, camPos);
       const dist = _tmpVecA.length();
-      if (dist > 640) return true;
-      if (dist < 1) return false;
-      const dot = _tmpVecA.dot(fwd) / dist;
-      return dot < -0.35;
+      if (dist - reach > AIR_END) return true;
+      if (dist < reach + 1) return false;
+      return Math.acos(clamp(_tmpVecA.dot(fwd) / dist, -1, 1)) > this.viewCone + Math.asin(reach / dist) + 0.04;
     };
+    // A spot beside the view: `past` is the angle beyond its left or right edge.
+    const beside = (out, distance, past, side, lift) => out.copy(camPos)
+      .addScaledVector(fwd, Math.cos(this.viewSide + past) * distance)
+      .addScaledVector(right, Math.sin(this.viewSide + past) * distance * side)
+      .addScaledVector(up, lift);
 
-    // 2. Choose dominant active predator species for current biome (Comb-Dragon vs Storm-Shrike pack)
+    let bestShoalIdx = 0;
+    for (let s = 1; s < this.shoals.length; s++) {
+      if (this.shoals[s].presence > this.shoals[bestShoalIdx].presence) bestShoalIdx = s;
+    }
+    const shoal = this.shoals[bestShoalIdx];
+    let side = this._stageSide = -(this._stageSide || 1);
+    const heading = _stageHeading;
+
+    if (!shoal.here || hidden(shoal.center, 45)) {
+      const range = immediateLaunch ? 165 : 250;
+      const centre = beside(_tmpTargetPos, range, immediateLaunch ? 0.36 : 0.26, side, 6);
+      const goal = _stageGoal.copy(camPos).addScaledVector(fwd, range * 1.1).addScaledVector(right, -side * range * 0.55);
+      heading.subVectors(goal, centre).normalize();
+      const pace = immediateLaunch ? 46 : shoal.cruiseSpeed;
+      _stageShift.subVectors(centre, shoal.center);
+      for (const [i, b] of shoal.boids.entries()) {
+        b.pos.add(_stageShift);
+        // Keep stragglers with the school, or they would be in view already.
+        _tmpVecA.subVectors(b.pos, centre);
+        if (_tmpVecA.lengthSq() > 28 * 28) {
+          safeNormalizeVec(_tmpVecA, 1, 0, 0);
+          b.pos.copy(centre).addScaledVector(_tmpVecA, 10 + (i % 7) * 2.5);
+        }
+        b.vel.copy(heading).multiplyScalar(pace).addScaledVector(up, Math.sin(b.phase) * 3);
+        b.starburstTimer = immediateLaunch ? 2.6 : 0;
+        if (immediateLaunch) b.alarm = Math.max(b.alarm, 0.8);
+      }
+      shoal.center.copy(centre);
+      // The patrol loop now runs through the goal, across the view.
+      const pAng = shoal.patrolPhase;
+      shoal.anchor.set(
+        goal.x - (Math.cos(pAng) * shoal.patrolRx + Math.sin(pAng * 0.5) * 42),
+        goal.y - Math.sin(pAng * 1.45) * shoal.patrolRy,
+        goal.z - Math.sin(pAng) * shoal.patrolRz
+      );
+      shoal.patrolTarget.copy(goal);
+    } else {
+      // Come in on the side that the school swims away from.
+      side = shoal.avgVel.dot(right) > 0 ? -1 : 1;
+      heading.set(0, 0, 0);
+    }
+
+    // The dominant hunter here: a Comb-Dragon or a pack of Storm-Shrikes.
     const dragonPres = this.combDragons[0]?.presence ?? 0;
     const shrikePres = this.stormShrikes[0]?.presence ?? 0;
     const useDragon = dragonPres >= shrikePres && dragonPres > 0.18;
-
-    const launchOrigin = _tmpVecB
-      .copy(camPos)
-      .addScaledVector(fwd, immediateLaunch ? 268 : 390)
-      .addScaledVector(right, immediateLaunch ? -96 : -195)
-      .addScaledVector(up, immediateLaunch ? 30 : 48);
-
-    const attackDir = _tmpVecA.subVectors(shoal.center, launchOrigin);
+    const launch = _tmpVecB;
+    if (heading.lengthSq() > 0) launch.copy(shoal.center).addScaledVector(heading, -78).addScaledVector(up, 12);
+    else beside(launch, immediateLaunch ? 210 : 270, 0.42, side, 22);
+    const attackDir = _stageAttack.subVectors(shoal.center, launch);
     safeNormalizeVec(attackDir, right.x, right.y, right.z);
 
-    if (useDragon) {
-      // Pick an OFF-SCREEN / far Comb-Dragon first so we NEVER yank a visible predator out of view!
-      let candidate = null;
-      let bestHiddenScore = -Infinity;
-      for (let i = 0; i < this.combDragons.length; i++) {
-        const d = this.combDragons[i];
-        if (isSafelyHidden(d.pos)) {
-          const dist = d.pos.distanceTo(camPos);
-          if (dist > bestHiddenScore) {
-            bestHiddenScore = dist;
-            candidate = d;
-          }
-        }
+    // Send one hunter off from `pos`, with its wake already streaming behind it.
+    const release = (hunter, fast, roll, trails) => {
+      hunter.dir.copy(attackDir);
+      hunter.vel.copy(attackDir).multiplyScalar(immediateLaunch ? fast * 0.94 : hunter.cruiseSpeed * 1.25);
+      hunter.lungeFactor = immediateLaunch ? 0.95 : 0.35;
+      setOrientedQuat(_tmpQuat, hunter.dir, roll, hunter.right, hunter.up);
+      _tmpBackDir.copy(hunter.dir).negate();
+      for (const [trail, across, aft, step, energy, width] of trails) {
+        _tmpTrailEmitter.copy(hunter.pos).addScaledVector(hunter.right, across).addScaledVector(_tmpBackDir, aft);
+        trail.resetAt(_tmpTrailEmitter, _tmpBackDir, hunter.right, hunter.up, step, energy, width);
       }
+    };
 
-      if (candidate) {
-        candidate.pos.copy(launchOrigin);
-        candidate.patrolCenter.copy(shoal.center);
-        candidate.dir.copy(attackDir);
-        const speed = immediateLaunch ? candidate.lungeSpeed * 0.94 : candidate.cruiseSpeed * 1.25;
-        candidate.vel.copy(attackDir).multiplyScalar(speed);
-        candidate.state = immediateLaunch ? STATE_LUNGE : STATE_STALK;
-        candidate.stateTimer = 0;
-        candidate.cooldown = 0;
-        candidate.targetShoalIdx = bestShoalIdx;
-        candidate.lungeFactor = immediateLaunch ? 0.95 : 0.35;
-        setOrientedQuat(_tmpQuat, candidate.dir, 0.32, candidate.right, candidate.up);
-        _tmpBackDir.copy(candidate.dir).negate();
-        candidate.trail.resetAt(
-          _tmpTrailEmitter.copy(candidate.pos).addScaledVector(_tmpBackDir, candidate.baseScale * 0.42),
-          _tmpBackDir,
-          candidate.right,
-          candidate.up,
-          immediateLaunch ? 3.8 : 2.2,
-          immediateLaunch ? 1.85 : 0.72,
-          immediateLaunch ? 1.55 : 1.15
-        );
+    if (useDragon) {
+      let dragon = null, farthest = -1;
+      for (const d of this.combDragons) {
+        const dist = d.pos.distanceToSquared(camPos);
+        if ((!d.here || hidden(d.pos, d.baseScale + 70)) && dist > farthest) { farthest = dist; dragon = d; }
+      }
+      if (dragon) {
+        dragon.pos.copy(launch);
+        dragon.patrolCenter.copy(shoal.center);
+        release(dragon, dragon.lungeSpeed, 0.32, [[dragon.trail, 0, dragon.baseScale * 0.42,
+          immediateLaunch ? 3.8 : 2.2, immediateLaunch ? 1.85 : 0.72, immediateLaunch ? 1.55 : 1.15]]);
+        dragon.state = STATE_PATROL;
       } else {
-        // All dragons are currently nearby/visible: NEVER teleport — smoothly steer the nearest one into a live hunt!
-        let nearest = this.combDragons[0];
-        let bestDist = Infinity;
-        for (let i = 0; i < this.combDragons.length; i++) {
-          const dist = this.combDragons[i].pos.distanceTo(shoal.center);
-          if (dist < bestDist) {
-            bestDist = dist;
-            nearest = this.combDragons[i];
-          }
-        }
-        nearest.targetShoalIdx = bestShoalIdx;
-        nearest.cooldown = 0;
-        if (immediateLaunch || nearest.state === STATE_PATROL) {
-          nearest.state = immediateLaunch ? STATE_LUNGE : STATE_STALK;
-          nearest.stateTimer = 0;
-        }
+        dragon = this.combDragons.reduce((a, b) =>
+          b.pos.distanceToSquared(shoal.center) < a.pos.distanceToSquared(shoal.center) ? b : a);
+      }
+      dragon.targetShoalIdx = bestShoalIdx;
+      dragon.cooldown = 0;
+      if (immediateLaunch || dragon.state === STATE_PATROL) {
+        dragon.state = immediateLaunch ? STATE_LUNGE : STATE_STALK;
+        dragon.stateTimer = 0;
       }
       return { hunterType: 'comb-dragon', shoalType: shoal.name, targetPos: shoal.center.clone() };
-    } else {
-      // Pick a Storm-Shrike pack where ALL 3 wingmen are safely off-screen/far before relocating
-      let hiddenPack = null;
-      for (let p = 0; p < this.shrikePacks.length; p++) {
-        const pk = this.shrikePacks[p];
-        if (pk.members.every((sr) => isSafelyHidden(sr.pos))) {
-          hiddenPack = pk;
-          break;
-        }
-      }
-
-      if (hiddenPack) {
-        hiddenPack.state = immediateLaunch ? STATE_LUNGE : STATE_STALK;
-        hiddenPack.stateTimer = 0;
-        hiddenPack.cooldown = 0;
-        hiddenPack.targetShoalIdx = bestShoalIdx;
-
-        for (let m = 0; m < hiddenPack.members.length; m++) {
-          const sr = hiddenPack.members[m];
-          const slot = sr.slot;
-          sr.pos
-            .copy(launchOrigin)
-            .addScaledVector(right, -slot.lag * 0.8)
-            .addScaledVector(up, slot.vert * 1.2)
-            .addScaledVector(fwd, slot.lat * 0.9);
-          sr.dir.copy(attackDir);
-          const speed = immediateLaunch ? sr.diveSpeed * 0.94 : sr.cruiseSpeed * 1.25;
-          sr.vel.copy(attackDir).multiplyScalar(speed);
-          sr.lungeFactor = immediateLaunch ? 0.95 : 0.35;
-
-          setOrientedQuat(_tmpQuat, sr.dir, 0.36, sr.right, sr.up);
-          _tmpBackDir.copy(sr.dir).negate();
-          const wingSpan = sr.baseScale * 1.05;
-          _tmpWingTipL.copy(sr.pos).addScaledVector(sr.right, -wingSpan).addScaledVector(_tmpBackDir, sr.baseScale * 0.25);
-          _tmpWingTipR.copy(sr.pos).addScaledVector(sr.right, wingSpan).addScaledVector(_tmpBackDir, sr.baseScale * 0.25);
-
-          const energy = immediateLaunch ? 1.75 : 0.75;
-          sr.trailL.resetAt(_tmpWingTipL, _tmpBackDir, sr.right, sr.up, immediateLaunch ? 3.4 : 2.0, energy, 1.3);
-          sr.trailR.resetAt(_tmpWingTipR, _tmpBackDir, sr.right, sr.up, immediateLaunch ? 3.4 : 2.0, energy, 1.3);
-        }
-      } else {
-        // Both packs are currently visible: NEVER teleport — smoothly direct Pack 0 into a hunt organically!
-        const pk = this.shrikePacks[0];
-        pk.targetShoalIdx = bestShoalIdx;
-        pk.cooldown = 0;
-        if (immediateLaunch || pk.state === STATE_PATROL) {
-          pk.state = immediateLaunch ? STATE_LUNGE : STATE_STALK;
-          pk.stateTimer = 0;
-        }
-      }
-      return { hunterType: 'storm-shrike-pack', shoalType: shoal.name, targetPos: shoal.center.clone() };
     }
+
+    let pack = this.shrikePacks.find(pk => pk.members.every(sr => !sr.here || hidden(sr.pos, sr.baseScale + 60)));
+    if (pack) {
+      for (const sr of pack.members) {
+        // Wingmen trail the leader, so none of them starts inside the view.
+        sr.pos.copy(launch).addScaledVector(attackDir, -sr.slot.lag * 0.8)
+          .addScaledVector(up, sr.slot.vert * 1.2).addScaledVector(fwd, -Math.abs(sr.slot.lat) * 0.9);
+        const span = sr.baseScale * 1.05, step = immediateLaunch ? 3.4 : 2.0, energy = immediateLaunch ? 1.75 : 0.75;
+        release(sr, sr.diveSpeed, 0.36, [
+          [sr.trailL, -span, sr.baseScale * 0.25, step, energy, 1.3],
+          [sr.trailR, span, sr.baseScale * 0.25, step, energy, 1.3],
+        ]);
+      }
+      pack.state = STATE_PATROL;
+    } else {
+      pack = this.shrikePacks[0];
+    }
+    pack.targetShoalIdx = bestShoalIdx;
+    pack.cooldown = 0;
+    if (immediateLaunch || pack.state === STATE_PATROL) {
+      pack.state = immediateLaunch ? STATE_LUNGE : STATE_STALK;
+      pack.stateTimer = 0;
+    }
+    return { hunterType: 'storm-shrike-pack', shoalType: shoal.name, targetPos: shoal.center.clone() };
   }
 
   // --------------------------------------------------------------------------
@@ -1599,6 +1516,7 @@ export class HuntersAndPreySystem {
     if (forwardDir && forwardDir.lengthSq() > 0.001) {
       this._camForward.copy(forwardDir).normalize();
     }
+    this.staged = 6;
     return this._stageForwardHunt(camPos, fwd, true);
   }
 
@@ -1606,7 +1524,7 @@ export class HuntersAndPreySystem {
   // MAIN FRAME UPDATE
   // Returns { nearbyBioCount, activeHuntCount, huntStrikeEvent }
   // --------------------------------------------------------------------------
-  update(dt, elapsed, cameraPos, biome, sonar, stormIntensity, biolumMult, activeBolts, cameraForward = null, weather = null) {
+  update(dt, elapsed, cameraPos, biome, stormIntensity, biolumMult, activeBolts, cameraForward = null, weather = null) {
     const safeDt = Math.min(Math.max(dt || 0.016, 0.0005), 0.06);
     const t = elapsed || 0;
     const camX = cameraPos ? cameraPos.x : 0;
@@ -1639,7 +1557,7 @@ export class HuntersAndPreySystem {
       this._lastCameraPos.set(camX, camY, camZ);
     }
 
-    // 1. Sync shared HDR atmosphere, lighting, lightning & sonar uniforms
+    // 1. Sync shared HDR atmosphere, lighting, lightning uniforms
     const storm = clamp(stormIntensity ?? 0.35, 0, 2);
     const bioMult = clamp((biolumMult ?? 1.0) * (biome?.biolumBoost ?? 1.0), 0.1, 4.5);
 
@@ -1681,14 +1599,6 @@ export class HuntersAndPreySystem {
         su.uLightningPos.value[i].set(0, 0, 0, 0);
       }
     }
-
-    const sonarActive = Boolean(sonar && sonar.active && sonar.strength > 0.005);
-    const sonarOrigin = sonar && sonar.origin ? sonar.origin : camPos;
-    const sonarRadius = sonar ? sonar.radius || 0 : 0;
-    const sonarStrength = sonarActive ? sonar.strength : 0;
-    su.uSonarOrigin.value.copy(sonarOrigin);
-    su.uSonarRadius.value = sonarRadius;
-    su.uSonarStrength.value = sonarStrength;
 
     // 2. Compute Biome-Endemic Species Presence from biome.weights (11-element array, graceful fallback!)
     const weights = biome?.weights;
@@ -1748,7 +1658,6 @@ export class HuntersAndPreySystem {
       if (sr.presence > 0.14) activeThreats.push(sr);
     }
 
-    const decaySonar = Math.exp(-safeDt * 0.42);
     const decayAlarm = Math.exp(-safeDt * 0.95);
     const decayStrike = Math.exp(-safeDt * 3.8);
 
@@ -1757,13 +1666,10 @@ export class HuntersAndPreySystem {
     let huntStrikeEvent = null;
     let closestStrikeDistSq = Infinity;
 
-    // 3. UPDATE THE HUNTED — 3D Boids Flocking AI + Starburst Predator Evasion + Sonar Spiral!
+    // 3. UPDATE THE HUNTED — 3D Boids Flocking AI + Starburst Predator Evasion!
     for (let s = 0; s < this.shoals.length; s++) {
       const sh = this.shoals[s];
       this._wrapShoalAroundCamera(sh, camX, camY, camZ);
-
-      sh.sonarExcite *= decaySonar;
-      sh.sonarSpiral *= Math.exp(-safeDt * 0.38);
 
       // Curved 3D canyon patrol waypoint orbiting smoothly around shoal.anchor
       sh.patrolPhase += sh.patrolSpeed * safeDt;
@@ -1774,19 +1680,8 @@ export class HuntersAndPreySystem {
         sh.anchor.z + Math.sin(pAng) * sh.patrolRz
       );
 
-      // Check expanding Sonar shell intersection -> swirling luminous spiral!
-      if (sonarActive) {
-        const dSonar = sh.center.distanceTo(sonarOrigin);
-        if (Math.abs(dSonar - sonarRadius) < 72) {
-          sh.sonarExcite = Math.max(sh.sonarExcite, Math.min(1.0, sonarStrength * 1.35));
-          sh.sonarSpiral = Math.max(sh.sonarSpiral, 1.0);
-        }
-      }
-
-      const shoalActive = sh.presence > 0.015;
+      const shoalActive = sh.here || sh.presence > 0.015;
       sh.instMesh.visible = shoalActive;
-      sh.mat.uniforms.uBiomePresence.value = sh.presence;
-      sh.mat.uniforms.uSonarExcite.value = sh.sonarExcite;
 
       if (!shoalActive) {
         sh.visibleCount = 0;
@@ -1802,13 +1697,6 @@ export class HuntersAndPreySystem {
       let sumVy = 0;
       let sumVz = 0;
       let visibleNear = 0;
-
-      // Compute centroid edgeFade for smooth shoal mist dissolution
-      const cRx = sh.center.x - camX;
-      const cRy = sh.center.y - camY;
-      const cRz = sh.center.z - camZ;
-      const shoalEdgeFade = computeEdgeFade(cRx, cRy, cRz);
-      sh.mat.uniforms.uScaleFade.value = shoalEdgeFade;
 
       // Boids pairwise forces (11 * 10 = 110 lightweight scalar checks per shoal)
       const sepRadiusSq = 17 * 17;
@@ -1880,16 +1768,6 @@ export class HuntersAndPreySystem {
           b.acc.addScaledVector(_tmpVecA, (0.25 + Math.min(0.70, patrolDist * 0.0024)) * (0.28 + 0.72 * starburstSuppress));
         }
 
-        // Sonar spiral reaction: serene corkscrew vortex + luminous bioluminescence
-        if (sh.sonarSpiral > 0.05) {
-          _tmpVecA.subVectors(b.pos, sh.center);
-          _tmpVecB.crossVectors(_tmpVecA, _worldUp);
-          safeNormalizeVec(_tmpVecB, 1, 0, 0);
-          b.acc.addScaledVector(_tmpVecB, 36.0 * sh.sonarSpiral);
-          b.acc.addScaledVector(_tmpVecA, -0.50 * sh.sonarSpiral);
-          b.alarm = Math.max(b.alarm, sh.sonarSpiral * (0.65 + 0.35 * Math.sin(t * 5.8 + b.phase)));
-        }
-
         // Explosive Starburst Predator-Evasion Splitting when ANY Hunter closes within 95m!
         let maxThreat = 0;
         for (let h = 0; h < activeThreats.length; h++) {
@@ -1921,7 +1799,7 @@ export class HuntersAndPreySystem {
 
         // Integrate velocity & clamp speeds (graceful oceanic murmuration ~17-20 m/s, fluid scatter up to ~64 m/s)
         b.vel.addScaledVector(b.acc, safeDt);
-        const maxSpd = sh.cruiseSpeed + maxThreat * 36 + (b.starburstTimer > 0 ? 30 : 0) + sh.sonarSpiral * 15;
+        const maxSpd = sh.cruiseSpeed + maxThreat * 36 + (b.starburstTimer > 0 ? 30 : 0);
         const minSpd = sh.cruiseSpeed * 0.65;
         const spd = b.vel.length();
         if (spd > maxSpd) {
@@ -1952,17 +1830,12 @@ export class HuntersAndPreySystem {
           b.bank += (targetBank - b.bank) * Math.min(1, safeDt * 3.6);
         }
 
-        // Instance transform + smooth scale fade from biome presence & toroidal edge
         const brx = b.pos.x - camX;
         const bry = b.pos.y - camY;
         const brz = b.pos.z - camZ;
-        const bEdge = computeEdgeFade(brx, bry, brz);
-        const combinedFade = bEdge * sh.presence;
-        const smoothPresence = smoothstep(0.0, 0.14, combinedFade);
-        const renderScale = combinedFade > 0.008 ? b.baseScale * smoothPresence * (0.18 + 0.82 * combinedFade) : 0.0001;
 
         setOrientedQuat(_tmpQuat, _tmpForward, b.bank, _tmpRight, _tmpUp);
-        _tmpScale.setScalar(renderScale);
+        _tmpScale.setScalar(b.baseScale);
         _tmpMat4.compose(b.pos, _tmpQuat, _tmpScale);
         sh.instMesh.setMatrixAt(i, _tmpMat4);
 
@@ -1975,7 +1848,7 @@ export class HuntersAndPreySystem {
         sh.instMetaArray[i * 4 + 1] = clamp(b.alarm + Math.sin(shimmerPhase) * shimmerAmp, 0, 1.5);
         sh.instMetaArray[i * 4 + 2] = b.speedNorm;
 
-        if (combinedFade > 0.15 && brx * brx + bry * bry + brz * brz < 540 * 540) {
+        if (brx * brx + bry * bry + brz * brz < 540 * 540) {
           visibleNear++;
         }
       }
@@ -2012,19 +1885,9 @@ export class HuntersAndPreySystem {
         d.trail.shiftAll(wrapShiftX, wrapShiftY, wrapShiftZ);
       }
 
-      d.edgeFade = computeEdgeFade(rx, ry, rz);
-      d.sonarExcite *= decaySonar;
       d.strikeFlash *= decayStrike;
 
-      if (sonarActive) {
-        const dSonar = d.pos.distanceTo(sonarOrigin);
-        if (Math.abs(dSonar - sonarRadius) < d.baseScale * 0.9 + 55) {
-          d.sonarExcite = Math.max(d.sonarExcite, Math.min(1.0, sonarStrength * 1.45));
-        }
-      }
-
-      const combinedFade = d.edgeFade * d.presence;
-      const isVisible = combinedFade > 0.01;
+      const isVisible = d.here || d.presence > 0.01;
       d.mesh.visible = isVisible;
       d.trail.mesh.visible = isVisible;
 
@@ -2117,7 +1980,7 @@ export class HuntersAndPreySystem {
             d.stateTimer = 0;
             d.strikeFlash = 1.0;
             this._triggerShoalStarburst(targetShoal, d.pos, 48);
-            if (d.presence > 0.22) {
+            if (d.here) {
               this._spawnStunFlash(d.pos, 1.25, biome, targetShoal.type, d.vel);
               const dCamSq = rx * rx + ry * ry + rz * rz;
               if (dCamSq < 680 * 680 && dCamSq < closestStrikeDistSq) {
@@ -2197,9 +2060,7 @@ export class HuntersAndPreySystem {
       setOrientedQuat(_tmpQuat, d.dir, d.bankAngle, d.right, d.up);
       d.mesh.position.copy(d.pos);
       d.mesh.quaternion.copy(_tmpQuat);
-      const smoothPresence = smoothstep(0.0, 0.14, combinedFade);
-      const renderScale = d.baseScale * smoothPresence * (0.18 + 0.82 * combinedFade);
-      d.mesh.scale.setScalar(Math.max(0.0001, renderScale));
+      d.mesh.scale.setScalar(d.baseScale);
 
       const speedNorm = clamp((nextSpd - 20) / 52, 0, 1);
       const bu = d.bodyMat.uniforms;
@@ -2209,16 +2070,12 @@ export class HuntersAndPreySystem {
       bu.uStrikeFlash.value = d.strikeFlash * (1.0 + 0.10 * Math.sin(t * 9.0 + d.phase));
       bu.uTurnCurve.value = d.turnCurve + Math.sin(t * 3.1 + d.phase) * (0.03 + d.lungeFactor * 0.05);
       bu.uPitchCurve.value = d.pitchCurve;
-      bu.uSonarExcite.value = d.sonarExcite;
-      bu.uScaleFade.value = d.edgeFade;
-      bu.uBiomePresence.value = d.presence;
 
       // Update blazing HDR plasma slipstream trail trailing behind the dragon's tail-spine!
-      d.trailMat.uniforms.uScaleFade.value = d.edgeFade;
-      d.trailMat.uniforms.uBiomePresence.value = d.presence;
+      d.trailMat.uniforms.uScaleFade.value = airFade(Math.hypot(rx, ry, rz));
       _tmpBackDir.copy(d.dir).negate();
-      _tmpTrailEmitter.copy(d.pos).addScaledVector(_tmpBackDir, renderScale * 0.34);
-      const trailEnergy = (0.38 + d.lungeFactor * 1.48 + d.strikeFlash * 1.35 + d.sonarExcite * 0.55)
+      _tmpTrailEmitter.copy(d.pos).addScaledVector(_tmpBackDir, d.baseScale * 0.34);
+      const trailEnergy = (0.38 + d.lungeFactor * 1.48 + d.strikeFlash * 1.35)
         * (1.0 + d.lungeFactor * 0.12 * Math.sin(t * 6.0 + d.phase * 2.0));
       const trailWidthMult = 0.85 + d.lungeFactor * 0.78 + d.strikeFlash * 0.55;
       d.trail.pushSample(_tmpTrailEmitter, d.right, d.up, trailEnergy, trailWidthMult, safeDt, 0.042);
@@ -2320,19 +2177,9 @@ export class HuntersAndPreySystem {
         const ry = sr.pos.y - camY;
         const rz = sr.pos.z - camZ;
 
-        sr.edgeFade = computeEdgeFade(rx, ry, rz);
-        sr.sonarExcite *= decaySonar;
         sr.strikeFlash *= decayStrike;
 
-        if (sonarActive) {
-          const dSonar = sr.pos.distanceTo(sonarOrigin);
-          if (Math.abs(dSonar - sonarRadius) < 58) {
-            sr.sonarExcite = Math.max(sr.sonarExcite, Math.min(1.0, sonarStrength * 1.45));
-          }
-        }
-
-        const combinedFade = sr.edgeFade * sr.presence;
-        const isVisible = combinedFade > 0.01;
+        const isVisible = sr.here || sr.presence > 0.01;
         sr.mesh.visible = isVisible;
         sr.trailL.mesh.visible = isVisible;
         sr.trailR.mesh.visible = isVisible;
@@ -2395,7 +2242,7 @@ export class HuntersAndPreySystem {
               pack.members[k].strikeFlash = 1.0;
             }
             this._triggerShoalStarburst(targetShoal, sr.pos, 50);
-            if (sr.presence > 0.22) {
+            if (sr.here) {
               this._spawnStunFlash(sr.pos, 1.35, biome, targetShoal.type, sr.vel);
               const dCamSq = rx * rx + ry * ry + rz * rz;
               if (dCamSq < 680 * 680 && dCamSq < closestStrikeDistSq) {
@@ -2468,9 +2315,7 @@ export class HuntersAndPreySystem {
         setOrientedQuat(_tmpQuat, sr.dir, sr.bankAngle, sr.right, sr.up);
         sr.mesh.position.copy(sr.pos);
         sr.mesh.quaternion.copy(_tmpQuat);
-        const smoothPresence = smoothstep(0.0, 0.14, combinedFade);
-        const renderScale = sr.baseScale * smoothPresence * (0.18 + 0.82 * combinedFade);
-        sr.mesh.scale.setScalar(Math.max(0.0001, renderScale));
+        sr.mesh.scale.setScalar(sr.baseScale);
 
         const speedNorm = clamp((nextSpd - 28) / 62, 0, 1);
         const bu = sr.bodyMat.uniforms;
@@ -2479,20 +2324,16 @@ export class HuntersAndPreySystem {
         bu.uStrikeFlash.value = sr.strikeFlash * (1.0 + 0.10 * Math.sin(t * 9.6 + sr.phase));
         // The spiral tightens in small contractions during pursuit.
         bu.uBankAngle.value = sr.bankAngle + Math.sin(t * 7.0 + sr.phase) * 0.045 * sr.lungeFactor;
-        bu.uSonarExcite.value = sr.sonarExcite;
-        bu.uScaleFade.value = sr.edgeFade;
-        bu.uBiomePresence.value = sr.presence;
 
         // Twin Razor Wingtip Ionized Vapor Ribbons attached accurately to flexed crescent wingtips!
-        sr.trailMat.uniforms.uScaleFade.value = sr.edgeFade;
-        sr.trailMat.uniforms.uBiomePresence.value = sr.presence;
+        sr.trailMat.uniforms.uScaleFade.value = airFade(Math.hypot(rx, ry, rz));
         _tmpBackDir.copy(sr.dir).negate();
-        const tipSpan = renderScale * (1.10 - sr.lungeFactor * 0.14);
-        const tipAft = renderScale * (0.18 + sr.lungeFactor * 0.34);
+        const tipSpan = sr.baseScale * (1.10 - sr.lungeFactor * 0.14);
+        const tipAft = sr.baseScale * (0.18 + sr.lungeFactor * 0.34);
         _tmpWingTipL.copy(sr.pos).addScaledVector(sr.right, -tipSpan).addScaledVector(_tmpBackDir, tipAft);
         _tmpWingTipR.copy(sr.pos).addScaledVector(sr.right, tipSpan).addScaledVector(_tmpBackDir, tipAft);
 
-        const ribbonEnergy = 0.42 + sr.lungeFactor * 1.45 + sr.strikeFlash * 1.40 + sr.sonarExcite * 0.60;
+        const ribbonEnergy = 0.42 + sr.lungeFactor * 1.45 + sr.strikeFlash * 1.40;
         const ribbonWidth = 0.78 + sr.lungeFactor * 0.65 + sr.strikeFlash * 0.45;
         sr.trailL.pushSample(_tmpWingTipL, sr.right, sr.up, ribbonEnergy, ribbonWidth, safeDt, 0.036);
         sr.trailR.pushSample(_tmpWingTipR, sr.right, sr.up, ribbonEnergy, ribbonWidth, safeDt, 0.036);
@@ -2524,16 +2365,16 @@ export class HuntersAndPreySystem {
       sf.mat.uniforms.uIntensity.value = sf.intensity;
     }
 
-    // 7. CONTINUOUS FORWARD-HEMISPHERE HUNT DIRECTOR (Strict No-Pop Guarantee!)
-    // Only stages an OFF-SCREEN predator/shoal when NO visible hunter is already cruising in front of the player!
+    // 7. When no hunter has been about for a while, let a chase come by from beside the view.
     this._stageTimer += safeDt;
+    this.staged = Math.max(0, this.staged - safeDt);
     if (this._stageTimer > 26) {
       this._stageTimer = 0;
       let hasForwardPredator = false;
 
       for (let i = 0; i < this.combDragons.length; i++) {
         const d = this.combDragons[i];
-        if (d.presence < 0.22) continue;
+        if (!d.here) continue;
         _tmpVecA.subVectors(d.pos, camPos);
         const dist = _tmpVecA.length();
         const fwdDot = dist > 1 ? _tmpVecA.dot(this._camForward) / dist : 1;
@@ -2545,7 +2386,7 @@ export class HuntersAndPreySystem {
       if (!hasForwardPredator) {
         for (let i = 0; i < this.stormShrikes.length; i++) {
           const sr = this.stormShrikes[i];
-          if (sr.presence < 0.22) continue;
+          if (!sr.here) continue;
           _tmpVecA.subVectors(sr.pos, camPos);
           const dist = _tmpVecA.length();
           const fwdDot = dist > 1 ? _tmpVecA.dot(this._camForward) / dist : 1;
@@ -2558,6 +2399,7 @@ export class HuntersAndPreySystem {
 
       if (!hasForwardPredator) {
         this._stageForwardHunt(camPos, this._camForward, false);
+        this.staged = 6;
       }
     }
 

@@ -4,7 +4,6 @@
  * - Real-time BiquadFilter & aerodynamic sub-rumble modulation driven by speed, boost & storm intensity
  * - Distance-delayed stereo-panned rolling thunder + close sub-bass shockwave boom
  * - Spatially panned, size-pitch-shifted Jovian leviathan resonances
- * - Interactive Sonar pulse + ethereal procedural pentatonic bioluminescent harmonic chime echoes
  * - Fully resilient against browser autoplay policies and headless/no-audio environments
  */
 
@@ -12,7 +11,6 @@ const AUDIO_URLS = {
   score: '/assets/audio/cosmic-score.mp3',
   wind: '/assets/audio/wind-loop.mp3',
   thunder: '/assets/audio/thunder.mp3',
-  sonar: '/assets/audio/sonar-pulse.mp3',
   probeTelemetry: '/assets/audio/probe-telemetry.mp3',
   bolideCrack: '/assets/audio/bolide-crack.mp3',
 };
@@ -150,7 +148,6 @@ export class JovianAudioEngine {
       score: null,
       wind: null,
       thunder: null,
-      sonar: null,
       probeTelemetry: null,
       bolideCrack: null,
     };
@@ -252,7 +249,7 @@ export class JovianAudioEngine {
     this.windFilter.connect(this.windGain);
     this.windGain.connect(this.sfxGain);
 
-    // Subtle cavern stereo echo send for sonar chimes and distant resonances
+    // Subtle cavern stereo echo send for distant resonances
     this.echoSend = ctx.createGain();
     this.echoSend.gain.value = 0.34;
 
@@ -905,81 +902,6 @@ export class JovianAudioEngine {
   }
 
   /**
-   * Plays Sonar pulse asset + ethereal procedural pentatonic harmonic chime echoes
-   * answering back from nearby bioluminescent flocks.
-   */
-  playSonar(nearbyBioCount = 6) {
-    if (!this.ctx || !this.unlocked || !this.enabled) return;
-    const now = this.ctx.currentTime;
-
-    // 1. Core sonar pulse asset
-    if (this.buffers.sonar) {
-      try {
-        const src = this.ctx.createBufferSource();
-        src.buffer = this.buffers.sonar;
-        src.playbackRate.value = 0.96 + Math.random() * 0.08;
-
-        const gain = this.ctx.createGain();
-        gain.gain.value = 0.78;
-
-        src.connect(gain);
-        gain.connect(this.sfxGain);
-        if (this.echoSend) {
-          gain.connect(this.echoSend);
-        }
-        src.start(now);
-      } catch {
-        // Ignore
-      }
-    }
-
-    // 2. Ethereal procedural pentatonic harmonic chime echoes answering back!
-    const chimeCount = clamp(Math.round(3 + nearbyBioCount * 0.22), 3, 7);
-    for (let i = 0; i < chimeCount; i++) {
-      try {
-        const delay = 0.58 + i * 0.28 + Math.random() * 0.24;
-        const t0 = now + delay;
-        const freq = CHIME_SCALE[Math.floor(Math.random() * CHIME_SCALE.length)] * (Math.random() > 0.7 ? 2.0 : 1.0);
-        const panVal = (Math.random() * 2 - 1) * 0.82;
-
-        const osc = this.ctx.createOscillator();
-        const overtone = this.ctx.createOscillator();
-        const env = this.ctx.createGain();
-        const panner = this._createPanner(panVal);
-
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(freq, t0);
-        overtone.type = 'triangle';
-        overtone.frequency.setValueAtTime(freq * 1.5, t0);
-
-        const overtoneGain = this.ctx.createGain();
-        overtoneGain.gain.value = 0.18;
-
-        const peak = clamp(0.085 * (1.0 - i * 0.08), 0.03, 0.1);
-        env.gain.setValueAtTime(0.0001, t0);
-        env.gain.linearRampToValueAtTime(peak, t0 + 0.08);
-        env.gain.exponentialRampToValueAtTime(0.0001, t0 + 1.85);
-
-        osc.connect(env);
-        overtone.connect(overtoneGain);
-        overtoneGain.connect(env);
-        env.connect(panner);
-        panner.connect(this.sfxGain);
-        if (this.echoSend) {
-          env.connect(this.echoSend);
-        }
-
-        osc.start(t0);
-        overtone.start(t0);
-        osc.stop(t0 + 1.95);
-        overtone.stop(t0 + 1.95);
-      } catch {
-        // Ignore
-      }
-    }
-  }
-
-  /**
    * Plays a biome-matched sonic signature when an Atmospheric Event (Red Sprite, Blue Jet,
    * Aurora Surge, Diamond Rain Burst, or Superbolt) triggers.
    */
@@ -1209,31 +1131,31 @@ export class JovianAudioEngine {
 
   /**
    * Plays the haunting vintage NASA/Voyager derelict descent probe radio telemetry chime
-   * with stereo panning, distance attenuation, analog bandpass warmth, and cavern echo on Sonar replies.
+   * with stereo panning, distance attenuation, analog bandpass warmth, and cavern echo on radio replies.
    */
-  playProbeTelemetry({ pan = 0, distance = 120, isSonarReply = false } = {}) {
+  playProbeTelemetry({ pan = 0, distance = 120, isReply = false } = {}) {
     if (!this.ctx || !this.unlocked || !this.enabled) return;
 
     const now = this.ctx.currentTime;
-    const minCooldown = isSonarReply ? 1.15 : 5.5;
+    const minCooldown = isReply ? 1.15 : 5.5;
     if (now - this._lastProbeTelemetryTime < minCooldown) return;
     this._lastProbeTelemetryTime = now;
 
     const d = Math.max(20, distance);
     const distAtten = clamp(1.14 - d / 360, 0.18, 1.0);
-    const vol = distAtten * (isSonarReply ? 0.86 : 0.62);
-    const startAt = now + (isSonarReply ? 0.32 : 0.02);
+    const vol = distAtten * (isReply ? 0.86 : 0.62);
+    const startAt = now + (isReply ? 0.32 : 0.02);
 
     if (this.buffers.probeTelemetry) {
       try {
         const src = this.ctx.createBufferSource();
         src.buffer = this.buffers.probeTelemetry;
-        src.playbackRate.value = isSonarReply ? 1.04 : 0.97 + Math.random() * 0.05;
+        src.playbackRate.value = isReply ? 1.04 : 0.97 + Math.random() * 0.05;
 
         // Analog vintage radio receiver bandpass warmth
         const radioBand = this.ctx.createBiquadFilter();
         radioBand.type = 'bandpass';
-        radioBand.frequency.value = isSonarReply ? 1950 : 1580;
+        radioBand.frequency.value = isReply ? 1950 : 1580;
         radioBand.Q.value = 0.72;
 
         const distFilter = this.ctx.createBiquadFilter();
@@ -1253,7 +1175,7 @@ export class JovianAudioEngine {
 
         if (this.echoSend) {
           const echoTap = this.ctx.createGain();
-          echoTap.gain.value = isSonarReply ? 0.68 : 0.28;
+          echoTap.gain.value = isReply ? 0.68 : 0.28;
           gain.connect(echoTap);
           echoTap.connect(this.echoSend);
         }
@@ -1266,7 +1188,7 @@ export class JovianAudioEngine {
     }
 
     // Subtle procedural Voyager-style telemetry chime fallback if MP3 buffer isn't decoded yet
-    const tones = isSonarReply ? [1318.5, 1568.0, 1975.5] : [1046.5, 1318.5];
+    const tones = isReply ? [1318.5, 1568.0, 1975.5] : [1046.5, 1318.5];
     for (let i = 0; i < tones.length; i++) {
       try {
         const t0 = startAt + i * 0.16;

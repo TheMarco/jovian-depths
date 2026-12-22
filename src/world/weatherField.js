@@ -39,6 +39,7 @@ export class WeatherField {
     this.flow = new Vector4();
     this.wakeBody = new Vector4(0, 0, 0, 0);
     this.wakeFlow = new Vector4(1, 0, 0, 0);
+    this.wakeLight = new Vector3();
     this._source = null;
     this._drift = new Vector3();
     this._relativeFlow = new Vector3();
@@ -51,6 +52,13 @@ export class WeatherField {
     this.mode = 'auto';
     this.jet = 1;
     this.initialized = false;
+  }
+
+  // The wake is stored beside its animal, so it moves with a wrapped origin.
+  shiftOrigin(delta) {
+    this.wakeBody.x += delta.x;
+    this.wakeBody.y += delta.y;
+    this.wakeBody.z += delta.z;
   }
 
   // Only the prominent animal displaces vapour. Fade between encounters
@@ -68,6 +76,7 @@ export class WeatherField {
     if (this._source !== lead.actor || v.lengthSq() > 80 ** 2) {
       flow.w = 0;
       v.setScalar(0);
+      this._relativeFlow.setScalar(0);
       this._source = lead.actor;
     }
     body.set(p.x, p.y, p.z, Math.max(4, lead.r * 0.83));
@@ -79,6 +88,14 @@ export class WeatherField {
       * MathUtils.smoothstep(speed, 0.25, 14);
     v.copy(this._relativeFlow).normalize();
     flow.set(v.x, v.y, v.z, MathUtils.damp(flow.w, strength, 3, dt));
+    // Only luminous colonies shed excited condensate. The geometry follows
+    // the relative wind while the tint follows the animal's pulse.
+    const bio = lead.actor.uniforms;
+    if (bio?.uScRhythm) {
+      const beat = bio.uScRhythm.value;
+      this.wakeLight.set(0.06 + 0.17 * Math.sin(lead.actor.phase ?? 0) ** 2, 0.63, 0.95)
+        .multiplyScalar(0.42 + 0.42 * beat + 0.65 * bio.uScSignal.value);
+    } else this.wakeLight.setScalar(0);
   }
 
   update(dt, position, biome, storm, settings) {

@@ -21,7 +21,7 @@
       <div><i id="compass-ticks"></i></div>
     </div>
 
-    <!-- Delicate center flight reticle & sonar ripple indicator -->
+    <!-- Delicate center flight reticle -->
     <div id="reticle" class="reticle" aria-hidden="true">
       <span class="reticle-ring"></span>
       <span class="reticle-dot"></span>
@@ -65,15 +65,6 @@
 
     <!-- Quick flight controls -->
     <nav class="hud-toolbar" aria-label="Simulation controls">
-      <button type="button" class="pill-btn" id="btn-sonar" aria-label="Sonar" title="Emit bioluminescent sonar pulse (Space)">
-        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-          <circle cx="10" cy="10" r="2.2" fill="currentColor" stroke="none" />
-          <circle cx="10" cy="10" r="5.5" opacity="0.7" />
-          <circle cx="10" cy="10" r="8.6" opacity="0.35" />
-        </svg>
-        <span>Sonar</span>
-      </button>
-
       <button type="button" class="pill-btn" id="btn-autopilot" aria-label="Autopilot" aria-pressed="true" title="Toggle Autopilot Cruise (P)">
         <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
           <path d="M10 2.5L16.5 16.5L10 13.5L3.5 16.5L10 2.5Z" stroke-linejoin="round" />
@@ -198,6 +189,22 @@
               <output id="out-storm" for="slider-storm">45%</output>
             </div>
             <input type="range" id="slider-storm" min="0" max="100" step="1" value="45" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-meta">
+              <label for="slider-cover">Cloud Cover</label>
+              <output id="out-cover" for="slider-cover">30%</output>
+            </div>
+            <input type="range" id="slider-cover" min="0" max="100" step="1" value="30" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-meta">
+              <label for="slider-height">Cloud Height</label>
+              <output id="out-height" for="slider-height">30%</output>
+            </div>
+            <input type="range" id="slider-height" min="0" max="100" step="1" value="30" />
           </div>
 
           <div class="slider-row">
@@ -335,7 +342,6 @@
           <div><dt>Roll</dt><dd><kbd>Q</kbd><kbd>E</kbd></dd></div>
           <div><dt>Boost</dt><dd><kbd>Shift</kbd></dd></div>
           <div><dt>Autopilot</dt><dd><kbd>P</kbd></dd></div>
-          <div><dt>Sonar</dt><dd><kbd>Space</kbd></dd></div>
           <div><dt>Scenic vista</dt><dd><kbd>V</kbd></dd></div>
           <div><dt>Change biome</dt><dd><kbd>[</kbd><kbd>]</kbd></dd></div>
           <div><dt>Lightning</dt><dd><kbd>L</kbd></dd></div>

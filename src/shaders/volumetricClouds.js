@@ -14,7 +14,7 @@
  *   & auroras during totality, and dark moon silhouette transiting Jupiter's sun with solar corona!
  *
  * NASA Juno + IMAX Photorealism & 60 FPS Architecture:
- * - Seamless 256^2 RGBA Macro Weather Atlas (`uWeatherTex`, 7.2km x 7.2km tile):
+ * - Seamless 512^2 RGBA Macro Weather Atlas (`uWeatherTex`, 7.2km x 7.2km tile):
  *     Eliminates periodic cos(x)*cos(z) grids & cuts 3D texture reads by ~65% while generating
  *     distinct non-repeating convective supercell anvils, flat-bottomed cauliflower thunderheads,
  *     curving Juno-style banded canyon walls, wide sunlit basins, and sheared upper cirrus ribbons.
@@ -32,6 +32,9 @@
  */
 
 import { CLOUD_TIME_SCALE } from '../world/weatherField.js';
+import { AIR_END, AIR_START } from '../entities/visibility.js';
+import { CLOUD_GRADE_GLSL } from '../rendering/cloudGrade.js';
+import { CLOUD_COVER_GLSL } from '../world/cloudCover.js';
 import { BOLT_VOLUME_SPAN } from '../world/boltLightVolume.js';
 
 export const FULLSCREEN_VERT = /* glsl */ `
@@ -54,10 +57,12 @@ uniform sampler3D uBillowTex;
 uniform sampler3D uDetailTex;
 uniform sampler3D uCurlTex;
 uniform sampler2D uWeatherTex;
+uniform sampler2D uCeilingTex;
 uniform sampler2D uSceneDepth;
 
 uniform float uTime;
 uniform int uMaxSteps;
+uniform vec2 uMarchIntervals[84];
 uniform int uLightSteps;
 
 uniform vec3 uCameraPos;
@@ -130,15 +135,14 @@ uniform float uWaveBillowStrength;
 // V8 Live Galilean Moon Eclipse Shadow Cone Uniforms
 uniform float uEclipseAmount;
 uniform vec3 uEclipseDir;
+uniform float uHorizon; // how much of the far sky is painted
+uniform sampler2D uSkyAir; // the painting's haze, by bearing and elevation
+uniform float uSkyAirDim;
+uniform float uSkyHaze;
 
 // Active HDR Lightning Bolts illuminating clouds locally from within
 uniform vec4 uLightningPos[4];
 uniform vec3 uLightningCol[4];
-
-// Active Bioluminescent Sonar Pulse illuminating volumetric clouds in 3D
-uniform vec3 uSonarOrigin;
-uniform float uSonarRadius;
-uniform float uSonarStrength;
 
 const float PI = 3.14159265359;
 const float WEATHER_INV_SCALE = 0.0001388889; // 1 / 7200m seamless planetary weather tile
@@ -168,7 +172,7 @@ float hash21(vec2 p) {
 //   B: Wide sunlit sky-basin / rolling cumulus cloud-sea coverage
 //   A: Local convective top height & sheared anvil crown elevation
 // ============================================================================
-vec4 sampleWeather(vec3 p) {
+vec2 weatherUV(vec3 p) {
   float swirlExcess = max(0.0, uVortexStrength - 0.85);
   vec2 uv = p.xz * WEATHER_INV_SCALE;
   // Subtle planetary zonal bend + cyclonic amphitheater curvature without grid repeats
@@ -176,9 +180,18 @@ vec4 sampleWeather(vec3 p) {
   if (swirlExcess > 0.01) {
     uv.y += cos(uv.x * 6.2831853) * (0.022 * swirlExcess);
   }
-  return texture(uWeatherTex, uv);
+  return uv;
+}
+vec4 sampleWeather(vec3 p) {
+  return texture(uWeatherTex, weatherUV(p));
 }
 
+// evalMacroCloudMask is bounded by stratCloudFade. At localTop + 72 m
+// it is already below the 0.08 density cutoff, even for a solid column.
+bool aboveColumn(vec2 uv, float y) {
+  return y > 630.0 && y > 577.0 + textureLod(uCeilingTex, uv, 0.0).r * 510.0;
+}
+${CLOUD_COVER_GLSL}
 // ============================================================================
 // Live Galilean Moon Eclipse Shadow Cone (ZERO Texture Reads!)
 // Projects a sweeping Io/Europa umbra + fiery burnt-copper/rose-gold penumbra
@@ -267,7 +280,11 @@ float evalMacroCloudMask(
     upperSpaceCut *= mix(1.0, polarCut, auroraOpenMode * 0.82 * (1.0 - twilightMode));
   }
 
-  if (upperSpaceCut <= 0.005) {
+  // Open air or a drifting front. Below the density cutoff nothing else matters.
+  float keep = coverKeep(wp, weather);
+  upperSpaceCut *= keep;
+
+  if (upperSpaceCut <= 0.005 || keep <= 0.08) {
     strataFactor = 0.85;
     bandTintCue = weather.g;
     anvilCue = 0.0;
@@ -550,9 +567,10 @@ float evalMacroCloudMask(
 // ============================================================================
 // Advect density and its shadow through the same counterflowing belts.
 // The oscillating displacement is bounded even after a long flight.
-vec3 advectCloud(vec3 wp) {
+vec3 advectCloud(vec3 wp, out float trail) {
+  trail = 0.0;
   // Bend the existing density field around the animal and curl it back
-  // downstream. No extra texture lookups, and shadow rays see the same curl.
+  // downstream. Shadow rays see the same distortion as the camera.
   if (uWakeFlow.w > 0.004) {
     vec3 d = wp - uWakeBody.xyz;
     float r = uWakeBody.w;
@@ -562,6 +580,20 @@ vec3 advectCloud(vec3 wp) {
       float envelope = max(0.0, 1.0 - (dot(radial,radial) * 0.29 +
         pow(abs(axial - r * 0.8), 2.0) * 0.13) / (r * r));
       float swirl = clamp(axial / r, 0.0, 1.7);
+      // Reuse the deformation's cross section for the excited wake. This
+      // unused result is eliminated in the shadow and bolt vertex passes.
+      if (axial > 0.12 * r && envelope > 0.0) {
+        float age = axial / r;
+        vec3 side = radial / r;
+        vec3 eddy = textureLod(uCurlTex, d * (0.075 / r) - uWakeFlow.xyz * (uFlowTime * 0.024), 0.0).xyz - 0.5;
+        vec3 lateral = cross(uWakeFlow.xyz, vec3(0.2, 1.0, 0.1));
+        vec3 w = side + eddy * (0.46 + 0.22 * age);
+        vec3 arms = lateral * (0.28 + 0.16 * age) + cross(lateral, uWakeFlow.xyz) * 0.14 * sin(age * 3.2);
+        float width = 0.15 + 0.075 * age;
+        float distance2 = min(dot(w - arms, w - arms), dot(w + arms, w + arms));
+        trail = exp(-distance2 / (width * width) - 0.78 * age) * smoothstep(0.12, 0.78, age)
+              * smoothstep(0.0, 0.42, envelope) * (0.38 + 2.2 * abs(eddy.x));
+      }
       wp -= (radial * 0.32 + cross(uWakeFlow.xyz, radial) * swirl * 0.35 +
         uWakeFlow.xyz * 0.24 * r) * envelope * envelope * uWakeFlow.w;
     }
@@ -630,9 +662,13 @@ layout(location = 0) out vec4 fragColor;
 // Ultra-Lean 2-Tap Macro Density (1 2D Weather + 1 3D Shape) for Sun Shadows
 // ============================================================================
 float sampleCloudMacroFast(vec3 wp) {
-  vec3 p = advectCloud(wp);
+  if (wp.y > 917.0) return 0.0;
+  float trail;
+  vec3 p = advectCloud(wp, trail);
 
-  vec4 weather = sampleWeather(p);
+  vec2 uv = weatherUV(p);
+  if (aboveColumn(uv, wp.y)) return 0.0;
+  vec4 weather = texture(uWeatherTex, uv);
   float ds, db, da, dw;
   vec4 dm;
   // Nearby wave caps and hanging lobes also block the sun. Evaluate
@@ -657,6 +693,7 @@ float sampleMacroWeatherShadow(vec3 wp, vec3 sunDir) {
   vec3 windBase = -cloudTime() * vec3(1.8, 0.0, 0.44);
 
   vec3 p1 = wp + sunDir * 520.0;
+  if (p1.y > 970.0 && sunDir.y >= 0.0) return 0.0;
   vec4 w1 = sampleWeather(p1 + windBase);
   float ds, db, da, dw;
   vec4 dm;
@@ -664,6 +701,7 @@ float sampleMacroWeatherShadow(vec3 wp, vec3 sunDir) {
   float m1 = evalMacroCloudMask(p1, p1 + windBase, w1, 2000.0, false, ds, db, da, dm, dw, layers);
 
   vec3 p2 = wp + sunDir * 1280.0;
+  if (p2.y > 970.0) return m1 * 0.72;
   vec4 w2 = sampleWeather(p2 + windBase);
   float m2 = evalMacroCloudMask(p2, p2 + windBase, w2, 2000.0, false, ds, db, da, dm, dw, layers);
 
@@ -706,17 +744,26 @@ void main() {
   float pad = 2.0 * pitch;
   vec2 extent = (pad - view.z) * slope + pad;
   if (view.z > pad || any(greaterThan(abs(view.xy), extent)) ||
-      dot(view, view) > 576.0 * pitch * pitch || wp.y > 860.0 + pad) {
+      dot(view, view) > 576.0 * pitch * pitch || wp.y > 917.0 + pad) {
     fragColor = vec4(0.0);
     return;
   }
 
   float midDensity;
   float tau = marchSunOpticalDepth(wp, uSunDir, midDensity);
-  // Sunlight and skylight enter from different directions. Store the
-  // overhead blocker in the spare channel of the existing shadow grid.
-  float overhead = sampleCloudMacroFast(wp + vec3(0.0, 42.0, 0.0));
-  fragColor = vec4(tau, midDensity, sampleMacroWeatherShadow(wp, uSunDir), overhead);
+  // A second path reaches a shaded shoulder through the lobe overhead.
+  // Share this short broken ray across the whole cell. The fourth channel
+  // carries both unobstructed sky and light redirected by the lobe.
+  vec3 shoulder = wp + vec3(0.0, 42.0, 0.0);
+  float overhead = sampleCloudMacroFast(shoulder);
+  float sky = exp(-5.2 * overhead);
+  float farBlock = sampleMacroWeatherShadow(wp, uSunDir);
+  if (overhead > 0.004) {
+    float blocker = sampleCloudMacroFast(shoulder + uSunDir * 54.0);
+    float incoming = exp(-2.75 * blocker - 0.85 * farBlock);
+    sky += (1.0 - sky) * incoming * exp(-1.5 * overhead) * 0.92;
+  }
+  fragColor = vec4(tau, midDensity, farBlock, sky);
 }
 `;
 
@@ -760,7 +807,8 @@ float sampleCloudDensity(
   out float sunSlope,
   out float wispCue,
   out vec4 morphCue,
-  out vec4 outWeather
+  out vec4 outWeather,
+  out float trail
 ) {
   // Billows turn more slowly than airborne mist. Never scale time by
   // distance: the noise would slide across the cloud as the camera moves.
@@ -769,10 +817,23 @@ float sampleCloudDensity(
   float turbFreq = uTurbulenceFreq * (0.76 + 0.24 * turbBoost);
   float curlStrength = uWispCurl * (0.55 + 0.45 * turbBoost);
 
-  vec3 p = advectCloud(wp);
+  vec3 p = advectCloud(wp, trail);
 
-  // 1. Single fast 2D Macro Weather Atlas read -> early-out BEFORE any 3D texture fetch!
-  vec4 weather = sampleWeather(p);
+  // Preserve the ray lattice even when a column is empty. Changing the
+  // step length here causes an entire row of distant crests to shimmer.
+  upperBank = 0.0;
+  detailAO = 1.0;
+  sunSlope = 0.0;
+  wispCue = 0.5;
+  vec2 uv = weatherUV(p);
+  if (aboveColumn(uv, wp.y)) {
+    strataFactor = 0.85;
+    bandTintCue = 0.5;
+    morphCue = vec4(0.0);
+    outWeather = vec4(0.0);
+    return 0.0;
+  }
+  vec4 weather = texture(uWeatherTex, uv);
   outWeather = weather;
 
   float anvilCue = 0.0;
@@ -780,10 +841,6 @@ float sampleCloudDensity(
   vec3 layers;
   float macroMask = evalMacroCloudMask(wp, p, weather, distToCam, true, strataFactor, bandTintCue, anvilCue, morphCue, waveCue, layers);
 
-  upperBank = 0.0;
-  detailAO = 1.0;
-  sunSlope = 0.0;
-  wispCue = 0.5;
   if (macroMask <= 0.08) return 0.0;
 
   float lenticularCue = morphCue.z;
@@ -909,7 +966,8 @@ float boltOpticalDepth(vec3 endpoint) {
     vec3 wp = uCameraPos + uWorldOffset + ray * f;
     float strata, band, upper, ao, slope, wisp;
     vec4 morph, weather;
-    float d = sampleCloudDensity(wp, t, t < 880.0, strata, band, upper, ao, slope, wisp, morph, weather);
+    float trail;
+    float d = sampleCloudDensity(wp, t, t < 880.0, strata, band, upper, ao, slope, wisp, morph, weather, trail);
     tau += cloudExtinction(d, t) * smoothstep(0.6, 5.5, t) * stepSize;
     if (tau >= 9.0) return 9.0;
   }
@@ -922,16 +980,58 @@ ${CLOUD_FIELD}
 ${CLOUD_DENSITY}
 ${SHADOW_LOOKUP}
 uniform sampler3D uBoltLightTex;
+uniform vec3 uWakeLight;
+uniform vec4 uProbe;
 uniform int uLightningCount;
 uniform ivec4 uBoltChannels;
 in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
 layout(location = 1) out vec4 fragMeta;
 
+${CLOUD_GRADE_GLSL}
+
+// Angular backscatter for the fictional droplet decks. The angular centre
+// always follows the antisolar direction. A projected probe can cross it,
+// but can't drag the rings around the sky. Evaluated once per viewing ray.
+vec3 cloudGlory(vec3 rd) {
+  vec3 delta = rd + uSunDir;
+  float r2 = dot(delta, delta);
+  if (r2 > 0.021 || rd.y >= -0.04) return vec3(0.0);
+  float radius = sqrt(r2);
+  vec3 bands = radius / vec3(0.049, 0.043, 0.038);
+  vec3 primary = (bands - 1.0) * 4.1;
+  vec3 outer = (bands - 1.78) * 3.7;
+  vec3 phase = exp(-primary * primary) + 0.22 * exp(-outer * outer);
+  float droplets = (1.0 - smoothstep(0.30, 0.95, uCloudProfile.w))
+                 * (1.0 - smoothstep(0.16, 0.78, uStormIntensity));
+  return (phase + 0.58 * exp(-r2 * 1280.0)) * droplets * uFxMult
+       * smoothstep(0.04, 0.18, -rd.y) * smoothstep(50.0, 375.0, uAltitudeY)
+       * (1.0 - smoothstep(0.15, 0.94, uEclipseAmount));
+}
+
+// Penumbra of the capsule and the drogue projected along the incoming
+// sunlight. Distances are camera-relative to retain precision after wraps.
+float probeShadow(vec3 samplePos) {
+  vec3 q = samplePos - uProbe.xyz;
+  float depth = -dot(q, uSunDir);
+  if (depth <= 0.0 || depth > 1150.0) return 0.0;
+  vec3 perpendicular = q + depth * uSunDir;
+  float penumbra = 0.014 * depth + 0.5;
+  float size = uProbe.w;
+  float body = 1.0 - smoothstep(0.2 * size, 0.48 * size + penumbra, length(perpendicular));
+  float up = sqrt(max(0.001, 1.0 - uSunDir.y * uSunDir.y));
+  vec2 canopy = vec2(dot(perpendicular.xz, vec2(uSunDir.z, -uSunDir.x)) / up,
+                     perpendicular.y / up - 1.64 * size * up);
+  vec2 axes = size * vec2(0.86, 0.3 + 0.45 * abs(uSunDir.y));
+  float fabric = 1.0 - smoothstep(0.36, 1.0, length(canopy / (axes + penumbra)));
+  return max(body, 0.66 * fabric) * size / (size + penumbra)
+       * smoothstep(0.0, size, depth) * (1.0 - smoothstep(450.0, 1150.0, depth));
+}
+
 // ============================================================================
 // Layered 3D Curl-Textured Valley Mist Banks (1–2 reads, skipped in high stratosphere!)
 // ============================================================================
-float sampleVolumetricFogBank(vec3 wp, float distToCam, out float fogWispCue) {
+float sampleVolumetricFogBank(vec3 wp, float distToCam, float front, out float fogWispCue) {
   fogWispCue = 0.5;
   float effFog = uFogBankDensity * (0.40 + 0.60 * clamp(uFxMult, 0.0, 1.8));
   float stratCut = 1.0 - smoothstep(260.0, 560.0, wp.y);
@@ -961,7 +1061,7 @@ float sampleVolumetricFogBank(vec3 wp, float distToCam, out float fogWispCue) {
     fogWispCue = mix(bankShape, tuft, close * 0.56);
   }
   float distEnv = smoothstep(2.0, 18.0, distToCam) * (1.0 - smoothstep(780.0, 1100.0, distToCam));
-  return bankDensity * effFog * distEnv * stratCut;
+  return bankDensity * effFog * distEnv * stratCut * mix(0.22, 1.0, front);
 }
 
 // ============================================================================
@@ -1408,7 +1508,12 @@ void main() {
   vec3 viewFwd = normalize(viewRay.xyz);
   float raySceneDist = !isSkyPixel ? sceneDist / max(0.05, -viewFwd.z) : 4800.0;
 
-  float maxMarchDist = min(4600.0, raySceneDist);
+  // Distant bodies thin out into the air. Past one, the ray goes on with the
+  // share of light that it lets through, as far as it would in open sky.
+  float melt = isSkyPixel ? 1.0 : smoothstep(${AIR_START.toFixed(1)}, ${AIR_END.toFixed(1)}, raySceneDist);
+  float maxMarchDist = melt > 0.0 ? 4600.0 : min(4600.0, raySceneDist);
+  bool pastBody = isSkyPixel || melt <= 0.0;
+  float bodyLight = 0.0;
 
   // True Vertical Altitude Stratum Factors (smooth continuous curves, zero hard transitions!)
   float stratFactor = smoothstep(340.0, 920.0, uAltitudeY);
@@ -1424,6 +1529,7 @@ void main() {
   float rayPhase = (float(quarter) + 0.5) * 0.25;
 
   float cosTheta = dot(rd, uSunDir);
+  float exposedDroplets = 0.0;
   float hgSharp = min(hgPhase(cosTheta, 0.85), 1.75);
   float hgMed = min(hgPhase(cosTheta, 0.46), 0.82);
   float hgBack = hgPhase(cosTheta, -0.30);
@@ -1467,13 +1573,11 @@ void main() {
   const float opacityCutoff = 0.018;
 
   // Fast stratospheric ray skip: if camera is high in space looking upward above cloud tops, skip empty march!
-  bool skipSpaceRay = (uAltitudeY > 820.0 && rd.y > 0.02);
+  bool skipSpaceRay = (uAltitudeY > 917.0 && rd.y >= 0.0);
 
   // All rays share the same interval boundaries, independent of density.
   // A wisp crossing a threshold must not move the rest of the samples.
   // At 79 reference steps the coarsest preset still spans the full 4.6 km.
-  float start = 0.0;
-  float stride = 79.0 / float(uMaxSteps);
   float airPhase = 0.036 + 0.28 * min(hgPhase(cosTheta, 0.78), 1.65);
 
   vec3 globalStormTint = vec3(0.0);
@@ -1484,16 +1588,25 @@ void main() {
   }
 
   for (int i = 0; i < 84; i++) {
-    if (skipSpaceRay || i >= uMaxSteps || start >= maxMarchDist || transmittance < opacityCutoff) break;
-    float farDistance = max(0.0, start - 280.0);
-    float base = mix(3.8, 8.0, smoothstep(4.0, 34.0, start));
-    float stepSize = min((base + 0.030 * start + 0.000021 * farDistance * farDistance) * stride, maxMarchDist - start);
+    float start = uMarchIntervals[i].x;
+    if (!pastBody && start >= raySceneDist) {
+      bodyLight = transmittance;
+      transmittance *= melt;
+      pastBody = true;
+    }
+    if (skipSpaceRay || i >= uMaxSteps || start >= maxMarchDist
+        || transmittance < opacityCutoff * (bodyLight > 0.0 ? melt : 1.0)) break;
+    // The painting has taken over completely out here.
+    if (start > 3300.0 && uHorizon > 0.999 && rd.y > -0.01) break;
+    float stepSize = min(uMarchIntervals[i].y, (pastBody ? maxMarchDist : raySceneDist) - start);
     float t = start + rayPhase * stepSize;
     vec3 localPos = rd * t;
     vec3 worldPos = uCameraPos + uWorldOffset + localPos;
 
-    // Immediate high-altitude vacuum skip when ray climbs above all cloud tops (> +860m)
-    if (worldPos.y > 860.0 && rd.y >= 0.0) break;
+    if (worldPos.y > 917.0) {
+      if (rd.y >= 0.0) break;
+      continue;
+    }
 
     float strataFactor = 0.5;
     float bandTintCue = 0.5;
@@ -1503,9 +1616,10 @@ void main() {
     float wispCue = 0.5;
     vec4 morphCue = vec4(0.0);
     vec4 weatherSample = vec4(0.5);
+    float trail;
     float density = sampleCloudDensity(
       worldPos, t, t < 880.0,
-      strataFactor, bandTintCue, upperBank, detailAO, sunSlope, wispCue, morphCue, weatherSample
+      strataFactor, bandTintCue, upperBank, detailAO, sunSlope, wispCue, morphCue, weatherSample, trail
     );
 
     if (t < 32.0 && density > 0.01) {
@@ -1514,6 +1628,12 @@ void main() {
 
     float nearFade = smoothstep(0.6, 5.5, t);
     density *= nearFade;
+    // Hand over to the painting before the march runs out.
+    density *= 1.0 - uHorizon * smoothstep(1500.0, 3300.0, t) * smoothstep(-0.16, -0.01, rd.y);
+    if (trail > 0.0) {
+      accumLight += uWakeLight * (trail * transmittance * uWakeFlow.w * nearFade
+                    * min(stepSize / uWakeBody.w, 0.52) * 0.66);
+    }
 
     float localStratThin = 1.0 - smoothstep(280.0, 520.0, worldPos.y);
     float spaceClear = (1.0 - twilightSkyClear * smoothstep(-0.02, 0.14, rd.y) * 0.99) * localStratThin;
@@ -1522,7 +1642,9 @@ void main() {
     float fogBank = 0.0;
     float fogWispCue = 0.5;
     if (density <= 0.003 && spaceClear > 0.10) {
-      fogBank = sampleVolumetricFogBank(worldPos, t, fogWispCue) * spaceClear;
+      // Mist and rain shafts belong to the fronts, not to the open air.
+      float front = cloudFront(worldPos.xz);
+      fogBank = sampleVolumetricFogBank(worldPos, t, front, fogWispCue) * spaceClear;
       // Distant precipitation shafts are part of the volume. Use the same
       // convective weather sample, light transport and solid-surface cutoff.
       if (uRainVeil > 0.08 && t > 84.0 && t < 1480.0) {
@@ -1531,7 +1653,7 @@ void main() {
         float curtain = sin(fall * 0.017 + worldPos.z * 0.009 + weatherSample.g * 7.0);
         float veil = smoothstep(-0.36, 0.88, curtain) * cell * uRainVeil * spaceClear;
         veil *= smoothstep(84.0, 220.0, t) * (1.0 - smoothstep(920.0, 1480.0, t));
-        fogBank += veil * 0.19;
+        fogBank += veil * 0.19 * mix(0.25, 1.0, front);
         fogWispCue = clamp(fogWispCue + veil * 0.26, 0.0, 1.0);
       }
       if (t < 64.0 && fogBank > 0.05) {
@@ -1569,7 +1691,10 @@ void main() {
               vec3 uvw = 0.5 - toBolt / ${BOLT_VOLUME_SPAN.toFixed(1)};
               float nearby = textureLod(uBoltLightTex, uvw, 0.0)[channel];
               float scatter = 0.38 + 0.98 * smoothstep(0.004, 0.23, density);
-              lightningLight += uLightningCol[l] * normInt * nearby * scatter * 6.0;
+              // Soft colour bleeding follows the actual forks in occupied
+              // cloud. It falls to zero at the volume border and in clear air.
+              float diffuse = nearby * (1.0 - nearby) * smoothstep(0.018, 0.32, density);
+              lightningLight += uLightningCol[l] * normInt * (nearby * scatter * 6.0 + diffuse * 2.1);
             }
           } else {
             // Sprites and bolides are still compact light sources.
@@ -1578,18 +1703,6 @@ void main() {
             lightningLight += uLightningCol[l] * (coreFlash + lantern) * (0.09 + 1.50 * smoothstep(0.015, 0.34, density));
           }
         }
-      }
-
-      // Expanding 3D Bioluminescent Sonar Pulse illuminating volumetric smoke tendrils
-      vec3 sonarLight = vec3(0.0);
-      if (uSonarStrength > 0.005) {
-        float distFromSonar = length(localPos - uSonarOrigin);
-        float sD = (distFromSonar - uSonarRadius) / 30.0;
-        float eD = (distFromSonar - (uSonarRadius - 62.0)) / 42.0;
-        float shell = exp(-(sD * sD));
-        float echo = exp(-(eD * eD)) * 0.28;
-        vec3 sonarCol = mix(vec3(0.18, 1.24, 1.72), vec3(0.52, 0.36, 1.52), echo / max(0.001, shell + echo));
-        sonarLight = sonarCol * (shell + echo) * uSonarStrength * (0.14 + 1.22 * smoothstep(0.015, 0.30, density));
       }
 
       bool needsShaft = cosTheta > 0.12 && t < 2100.0 && transmittance > 0.14 && sunAltitudeAtten > 0.08;
@@ -1634,6 +1747,9 @@ void main() {
           1.0
         );
         vec3 bandAlbedo = mix(uCloudMid, uCloudLit, smoothstep(0.24, 0.94, albedoCue));
+        // Lift the pale windswept lanes on the tops, keep shaded undersides cool.
+        float belt = (weatherSample.g - 0.5) * smoothstep(-180.0, 550.0, worldPos.y);
+        bandAlbedo *= 1.0 + vec3(0.46, 0.63, 0.78) * belt;
         float pearlescence = morphCue.z * uIridescence * wispCue;
         bandAlbedo *= 1.0 + pearlescence * 0.34 * cos(vec3(0.0, 2.1, 4.2) + bandTintCue * 7.0 + cosTheta * 9.0);
         if (morphCue.x > 0.12) {
@@ -1667,6 +1783,9 @@ void main() {
         vec3 deepScatterCol = mix(uCloudMid * 1.12, uAccentColor * 1.02, 0.32);
 
         vec3 sunRadiance = uSunColor * sampleSunVis;
+        float sunMask = 1.0;
+        if (uProbe.w > 0.01) sunMask -= 0.94 * probeShadow(localPos);
+        sunRadiance *= sunMask;
         if (ePenumbra > 0.01) {
           // Fiery burnt-copper / rose-gold eclipse penumbra tint along cloud rims straddling the umbra boundary!
           vec3 copperEclipse = vec3(1.52, 0.56, 0.22);
@@ -1697,7 +1816,16 @@ void main() {
         vec3 ambientLight = mix(bottomBounce, coolSkyCrevice * mix(0.88, 0.20, sampleAbyss), vertCue) * coreOcclusion * detailAO;
         // Keep the upward-facing shoulders legible on the night side of a
         // bank, with diminishing sky bounce under overhangs and in the core.
-        float skyAccess = exp(-shadow.a * 5.2 - density * 1.25) * (0.82 + 0.48 * detailAO);
+        float skyAccess = shadow.a * exp(-density * 1.25) * (0.82 + 0.48 * detailAO);
+        // Warm fill peaks just inside a shadow and dies in the dense core.
+        float pocket = (1.0 - oct0) * oct1 * skyAccess;
+        scatteredSun += sunRadiance * warmScatterCol * (0.33 * pocket);
+        // Only an exposed, sunlit droplet surface can return the glory.
+        if (cosTheta < -0.989 && t > 75.0) {
+          float liquid = smoothstep(0.28, 0.66, dot(weatherSample.rb, vec2(0.54, 0.46)));
+          exposedDroplets += transmittance * (1.0 - stepTrans) * liquid * sunMask * sampleSunVis
+                           * oct0 * smoothstep(75.0, 240.0, t) * smoothstep(0.008, 0.12, density);
+        }
         vec3 skyBounce = coolSkyCrevice * (1.0 - litMix) * detailAO * (1.0 - sampleAbyss);
         ambientLight += skyBounce * (0.20 + 0.64 * skyAccess);
         cloudAlbedo += vec3(0.028 + 0.15 * skyAccess) * (1.0 - litMix);
@@ -1723,7 +1851,7 @@ void main() {
         localColor = scatteredSun
                    + cloudAlbedo * ambientLight
                    + iridLight * uSunColor * 0.28
-                   + (lightningLight + sonarLight) * (0.48 + 0.52 * bandAlbedo);
+                   + lightningLight * (0.48 + 0.52 * bandAlbedo);
 
         // Physical Wavelength-Tinted Optical-Depth Aerial Perspective (starts at 420m -> razor-crisp foreground!)
         float aerialDist = max(0.0, t - 420.0);
@@ -1733,7 +1861,7 @@ void main() {
 
         float edgeAA = smoothstep(0.0022, 0.010, density);
         vec3 fringeAir = horizonAerialCol * (0.42 + 0.34 * hazePhase) + auroraBounceCol * 0.16;
-        localColor = mix(fringeAir + lightningLight * 0.28 + sonarLight * 0.34, localColor, edgeAA);
+        localColor = mix(fringeAir + lightningLight * 0.28, localColor, edgeAA);
       } else {
         // Open canyon air: TRUE Volumetric Crepuscular God-Rays on ALL quality levels via ultra-cheap 2D weather shadow!
         float shaftShadow = needsShaft ? 0.5 + 0.5 * exp(-farMacroShadow * 2.45) : 1.0;
@@ -1745,8 +1873,7 @@ void main() {
         vec3 airCol = horizonAerialCol * (0.40 + 0.28 * hazePhase)
                     + godRay
                     + auroraBounceCol * 0.14
-                    + lightningLight * 0.28
-                    + sonarLight * 0.34;
+                    + lightningLight * 0.28;
 
         if (fogBank > 0.002) {
           vec3 mistAlbedo = mix(horizonAerialCol * 0.96, mix(uCloudMid * 0.78, uCloudLit * 0.94, fogWispCue), 0.44);
@@ -1754,8 +1881,7 @@ void main() {
           vec3 mistAmbient = mix(uAmbientBottom, uAmbientTop, 0.45 + 0.35 * fogWispCue) * (0.46 * mix(1.0, 0.22, abyssDepth) * mix(1.0, 0.32, eUmbra)) + auroraBounceCol * 0.22;
           vec3 fogBankCol = mistAlbedo * (mistSun + mistAmbient)
                           + godRay * 0.64
-                          + lightningLight * 0.72
-                          + sonarLight * 0.74;
+                          + lightningLight * 0.72;
           float bankMix = clamp((fogBank * 0.0062) / max(1e-6, fogBank * 0.0062 + ambientHaze * 0.014), 0.0, 1.0);
           localColor = mix(airCol, fogBankCol, bankMix);
         } else {
@@ -1780,24 +1906,60 @@ void main() {
       accumLight += transmittance * integScatter;
       transmittance *= stepTrans;
     }
-
-    start += stepSize;
   }
 
   // A ray terminated inside an opaque bank still has a small integration
   // residual. Letting it hit the HDR sun leaves a bright pinhole in the core.
-  transmittance *= smoothstep(opacityCutoff, 0.065, transmittance);
-
-  // Composite infinite 3D Jovian atmospheric backdrop behind clouds for sky pixels
-  float skyWeight = 0.0;
-  if (isSkyPixel && transmittance > 0.0) {
-    vec3 backdrop = sampleAtmosphericBackdrop(rd, rayPhase, frontAlign, stratFactor, abyssDepth);
-    backdrop += globalStormTint;
-    accumLight += transmittance * backdrop;
-    skyWeight = transmittance;
+  if (!pastBody) {
+    bodyLight = transmittance;
+    transmittance *= melt;
+  }
+  float clearing = isSkyPixel || melt <= 0.0 ? transmittance : transmittance / melt;
+  transmittance *= smoothstep(opacityCutoff, 0.065, clearing);
+  bodyLight *= (1.0 - melt) * smoothstep(opacityCutoff, 0.065, bodyLight);
+  // What reaches a body, and what reaches the sky behind it, are kept apart.
+  if (melt <= 0.0) {
+    bodyLight = transmittance;
     transmittance = 0.0;
   }
 
+  // Give the finished vapour the painting's colours, and let the far banks
+  // sink into its haze, so live and painted cloud share one air.
+  float opacity = 1.0 - transmittance - bodyLight;
+  if (uHorizon > 0.0 && opacity > 0.002) {
+    vec3 vapour = gradeCloud(accumLight / opacity, uHorizon);
+    float away = weightedDistSum / max(weightSum, 0.0001);
+    float sink = uHorizon * uSkyHaze * 0.78 * (1.0 - exp(-max(away - 480.0, 0.0) / 1900.0));
+    float height = asin(clamp(rd.y, -1.0, 1.0));
+    height = min(height, 0.10 + 0.35 * (height - 0.10)); // haze keeps the colours near the horizon
+    vec3 air = textureLod(uSkyAir, vec2(atan(rd.x, -rd.z) / 6.2831853, 0.5 + height / 3.14159265), 0.0).rgb * uSkyAirDim;
+    // Mostly the hue: the bank keeps much of its own light and shade.
+    const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+    air *= pow(clamp(dot(vapour, luma) / max(dot(air, luma), 1e-4), 0.12, 6.0), 0.62);
+    accumLight = mix(vapour, air, sink) * opacity;
+  }
+
+  // Composite infinite 3D Jovian atmospheric backdrop behind clouds for sky pixels
+  float skyWeight = 0.0;
+  if (transmittance > 0.0) {
+    if (uHorizon < 0.999) {
+      vec3 backdrop = sampleAtmosphericBackdrop(rd, rayPhase, frontAlign, stratFactor, abyssDepth);
+      backdrop += globalStormTint;
+      // Let the sky darken before the live stars come out, or they would
+      // shine through the painted clouds.
+      accumLight += transmittance * backdrop * pow(1.0 - uHorizon, 2.6);
+    }
+    // A signal from the colony still sets off live curtains over the painting.
+    if (uHorizon > 0.0 && uAuroraPulse > 0.01) {
+      float pulse = uAuroraPulse * 0.85;
+      accumLight += transmittance * uHorizon * sampleVolumetricAurora(rd, rayPhase, stratFactor, 0.0) * (pulse / (uAuroraStrength + pulse));
+    }
+    if (isSkyPixel) skyWeight = transmittance;
+    // Pass the open fraction on. The painting goes in at full resolution.
+    transmittance *= uHorizon;
+  }
+
+  if (exposedDroplets > 0.0) accumLight += 0.13 * uSunColor * cloudGlory(rd) * exposedDroplets;
   float fallbackDist = isSkyPixel ? 4600.0 : raySceneDist;
   float weightedDist = (weightedDistSum + fallbackDist * skyWeight) / max(0.0001, weightSum + skyWeight);
 
@@ -1807,9 +1969,11 @@ void main() {
   accumLight = clamp(accumLight, vec3(0.0), vec3(48.0));
   transmittance = clamp(transmittance, 0.0, 1.0);
 
-  fragColor = vec4(accumLight, transmittance);
+  // Alpha: the open sky, or in front of a body, the light that reaches it.
+  fragColor = vec4(accumLight, isSkyPixel ? transmittance : clamp(bodyLight, 0.0, 1.0));
   // Half floats cannot distinguish distant geometry from depth 1. Store
   // exact sky coverage so filtering this channel identifies silhouette edges.
-  fragMeta = vec4(clamp(weightedDist, 1.2, 4600.0), clamp(nearCloudDensity, 0.0, 1.0), isSkyPixel ? 1.0 : 0.0, crestCoverage);
+  // Green holds near mist in the open, and the sky seen through a distant body.
+  fragMeta = vec4(clamp(weightedDist, 1.2, 4600.0), isSkyPixel ? clamp(nearCloudDensity, 0.0, 1.0) : transmittance, isSkyPixel ? 1.0 : 0.0, crestCoverage);
 }
 `;

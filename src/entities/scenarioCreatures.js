@@ -1,11 +1,13 @@
 import * as THREE from 'three';
+import { AIR_END, airFade } from './visibility.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
 import { helixCrown, ionLattice, fluxSpire } from './alienForms.js';
 import { ColonyResponse } from './colonyResponse.js';
+import { createPigmentTile } from '../world/pigment.js';
 
 // Three procedural lifeforms and the Galileo descent probe share the same
-// atmospheric scattering, sonar response and floating-origin coordinates.
+// atmospheric scattering and floating-origin coordinates.
 const WRAP_SIZE = 1600;
 const HALF_WRAP = WRAP_SIZE * 0.5;
 const TWO_PI = Math.PI * 2;
@@ -23,24 +25,18 @@ function wrapAxis(delta) {
   return (((delta + HALF_WRAP) % WRAP_SIZE) + WRAP_SIZE) % WRAP_SIZE - HALF_WRAP;
 }
 
-function computeEdgeFade(dx, dy, dz) {
-  const maxAxis = Math.max(Math.abs(dx), Math.abs(dy), Math.abs(dz)) / HALF_WRAP;
-  const radial = Math.sqrt(dx * dx + dy * dy + dz * dz) / (HALF_WRAP * 1.12);
-  const axisFade = 1.0 - smoothstep(0.75, 0.985, maxAxis);
-  const radFade = 1.0 - smoothstep(0.78, 0.99, radial);
-  return axisFade * radFade;
-}
-
 // ============================================================================
 // Local-space animation and atmospheric shading for MeshStandardMaterial.
 const SC_VERT_UNIFORMS = /* glsl */ `
 uniform float uScTime;
 uniform float uScPhase;
 uniform float uScStorm;
-uniform float uScSonarExcite;
 uniform vec4 uScImpulse;
 uniform vec3 uScGust;
 attribute vec3 aTissue;
+attribute vec4 aSurf;
+varying vec4 vScSurf;
+varying vec3 vScRestNormal;
 varying vec3 vScTissue;
 varying vec3 vScWorldPos;
 varying vec3 vScWorldNormal;
@@ -52,7 +48,10 @@ vec4 scWorldPos = modelMatrix * vec4(transformed, 1.0);
 vScWorldPos = scWorldPos.xyz;
 vScWorldNormal = normalize(mat3(modelMatrix) * objectNormal);
 vScLocalPos = position;
+vScRestNormal = normal;
 `;
+
+const SC_VERT_SURFACE_OUT = 'vScSurf = aSurf;';
 
 // A contraction travels around the braid rather than scaling the entire ring.
 // Evaluate in rest space so pigment and filaments stay attached through a turn.
@@ -69,7 +68,7 @@ const CROWN_MOTION = /* glsl */ `
   float growth = 0.055 * sin(3.0 * a + uScPhase) + 0.016 * cos(7.0 * a - 2.0 * uScPhase);
   float radius = length(position.xy);
   float recoil = uScImpulse.w;
-  float squeeze = (0.092 + 0.052 * uScSonarExcite) * systole;
+  float squeeze = 0.092 * systole;
   vec3 scP = position;
   scP.xy *= 1.0 + growth - squeeze - recoil * (0.055 + 0.15 * loose)
     + 0.05 * loose * breath + 0.027 * sin(scCycle * 0.77);
@@ -136,12 +135,15 @@ uniform float uScTime;
 uniform float uScPhase;
 uniform float uScStorm;
 uniform float uScBiolumMult;
-uniform float uScSonarExcite;
 uniform float uScEdgeFade;
 uniform float uScBeaconPulse;
 uniform float uScSignal;
+uniform float uScRhythm;
+uniform sampler2D uScPigment;
+varying vec3 vScRestNormal;
 uniform vec4 uScImpulse;
 varying vec3 vScTissue;
+varying vec4 vScSurf; // along, across, tissue type, part
 uniform vec3 uScSunDir;
 uniform vec3 uScSunColor;
 uniform vec3 uScSkyZenith;
@@ -153,9 +155,6 @@ uniform float uScFogBankDensity;
 uniform vec3 uScAccentColor;
 uniform vec3 uScAuroraColorA;
 uniform float uScAuroraStrength;
-uniform vec3 uScSonarOrigin;
-uniform float uScSonarRadius;
-uniform float uScSonarStrength;
 
 varying vec3 vScWorldPos;
 varying vec3 vScWorldNormal;
@@ -190,17 +189,46 @@ float scSafePow(float base, float expVal) {
   return pow(max(1e-5, base), expVal);
 }
 
-vec3 scThinFilm(float ph) {
-  return 0.52 + 0.48 * cos(6.28318 * (ph + vec3(0.0, 0.33, 0.67)));
+// A low-contrast interference layer. Approximate the spectral response
+// at three wavelengths, damping fringes narrower than one pixel.
+vec3 scThinFilm(float nm, float incidence) {
+  float path = 2.0 * nm * sqrt(1.36 * 1.36 - 1.0 + incidence * incidence);
+  float visibility = 1.0 - smoothstep(55.0, 300.0, fwidth(path));
+  return 0.56 - 0.44 * visibility * cos(path * (6.283185 / vec3(650.0, 540.0, 450.0)));
 }
 
-float scEvalSonar(vec3 wp) {
-  if (uScSonarStrength <= 0.004) return 0.0;
-  float d = length(wp - uScSonarOrigin);
-  float diff = (d - uScSonarRadius) / 38.0;
-  float shell = exp(-(diff * diff));
-  float trail = exp(-max(0.0, uScSonarRadius - d) * 0.014) * smoothstep(uScSonarRadius + 18.0, uScSonarRadius - 10.0, d);
-  return (shell * 1.15 + trail * 0.30) * uScSonarStrength;
+// Distance to the nearest strand of a cellular web, in cells. The nearest seed
+// is found first, then the closest of the walls between it and its neighbours.
+float scWeb(vec2 x) {
+  vec2 n = floor(x), f = x - n;
+  vec2 home = vec2(0.0), toHome = vec2(0.0);
+  float best = 8.0;
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+    vec2 g = vec2(float(i), float(j));
+    float h = scHash31(vec3(n + g, 3.7));
+    vec2 r = g + 0.5 + 0.38 * sin(vec2(h, h * 1.7 + 0.31) * 6.2831853) - f;
+    float d = dot(r, r);
+    if (d < best) { best = d; home = g; toHome = r; }
+  }
+  float wall = 8.0;
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) {
+    vec2 g = home + vec2(float(i), float(j));
+    float h = scHash31(vec3(n + g, 3.7));
+    vec2 r = g + 0.5 + 0.38 * sin(vec2(h, h * 1.7 + 0.31) * 6.2831853) - f;
+    vec2 between = r - toHome;
+    if (dot(between, between) > 1e-4) wall = min(wall, dot(0.5 * (toHome + r), normalize(between)));
+  }
+  return wall;
+}
+
+float scColonies(vec3 p) {
+  vec3 w = vScRestNormal * vScRestNormal;
+  w *= w;
+  w /= max(dot(w, vec3(1.0)), 0.00001);
+  vec3 uv = p * vec3(2.61, 1.55, 2.9) + uScPhase * vec3(0.57, 0.19, 0.38);
+  return dot(w, vec3(texture2D(uScPigment, uv.yz).r,
+                     texture2D(uScPigment, uv.zx).r,
+                     texture2D(uScPigment, uv.xy).r));
 }
 `;
 
@@ -213,48 +241,106 @@ function buildScFragPost(archetype) {
       lattice: 'vec3(2.05, 0.74, 0.08)',
       spire: 'vec3(1.9, 0.042, 0.54)',
     }[archetype];
+    const flesh = {
+      crown: 'mix(vec3(0.115, 0.105, 0.235), vec3(0.42, 0.33, 0.36), pigment)',
+      lattice: 'mix(vec3(0.125, 0.085, 0.115), vec3(0.40, 0.29, 0.24), pigment)',
+      spire: 'mix(vec3(0.120, 0.050, 0.215), vec3(0.36, 0.17, 0.40), pigment)',
+    }[archetype];
+    // Where the light-bearing threads run on each kind of tissue
+    const veins = {
+      crown: `kind < 0.5
+        ? vec2(vScSurf.x * 30.0, abs(fract(vScSurf.y * 3.0 + 0.11 * sin(vScSurf.x * 41.0 + part) + 0.06 * sin(vScSurf.x * 97.0)) - 0.5) * 0.085)
+        : vec2(vScSurf.x * 2.0, strand * 0.055)`,
+      lattice: `kind < 0.5
+        ? vec2(vScSurf.x * 44.0, abs(fract(vScSurf.y * 3.0 + 0.16 * sin(vScSurf.x * 63.0 + part)) - 0.5) * 0.045)
+        : vec2(vScSurf.x * 2.0, strand * 0.05)`,
+      spire: `kind < 0.5
+        ? vec2(tissue.y * 90.0, abs(fract(atan(tissue.z, tissue.x) * 0.477 + tissue.y * 4.0) - 0.5) * 0.03)
+        : vec2(vScSurf.x * 2.0, strand * 0.03)`,
+    }[archetype];
+    const sparkTint = {
+      crown: 'vec3(0.10, 1.55, 1.70)',
+      lattice: 'mix(vec3(2.6, 1.25, 0.22), vec3(0.16, 1.5, 1.9), step(0.72, scHash31(vec3(floor(thread.x), part, 5.1))))',
+      spire: 'mix(vec3(2.2, 0.20, 1.35), vec3(0.20, 1.35, 1.9), step(0.62, scHash31(vec3(floor(thread.x), part, 5.1))))',
+    }[archetype];
     archetypeFx = /* glsl */ `
     // Pigment stays fixed to the tissue. Only a narrow pulse of light travels
     // through it, following the contraction from one end of the colony to the other.
     vec3 tissue = vScLocalPos;
-    float pigment = scNoise3D(tissue * vec3(5.6, 3.4, 5.6) + uScPhase);
+    float basePigment = scNoise3D(tissue * vec3(5.6, 3.4, 5.6) + uScPhase);
+    float islands = scColonies(tissue + vec3(0.08, -0.027, 0.06) * basePigment);
+    float pigment = mix(basePigment, islands, 0.24);
     float cells = scNoise3D(tissue * 18.0 + pigment * 1.7);
     float fine = scNoise3D(tissue * 84.0 + cells);
-    float veil = vScTissue.y;
+    float veil = lace > 0.5 ? smoothstep(0.0, 2.6, vScSurf.y) : 0.25 * vScTissue.y;
     float flush = vScTissue.z;
-    float path = abs(cells + 0.11 * fine - 0.56);
-    float network = 1.0 - smoothstep(0.002, 0.033 + min(0.05, fwidth(path)), path);
-    float pore = smoothstep(0.66, 0.91, fine) * smoothstep(0.4, 0.74, pigment);
     float pulse = 0.12 + 0.88 * flush;
-    float response = min(1.0, max(scSonarWave, 0.54 * uScSonarExcite) + uScSignal * (0.26 + 0.74 * flush));
+    float response = min(1.0, uScSignal * (0.26 + 0.74 * flush));
     vec3 lumens = mix(${emission}, vec3(0.22, 1.8, 2.35), response);
-    float core = ${archetype === 'lattice' ? '1.0 - smoothstep(0.08, 0.23, length(tissue - vec3(-0.035, 0.034, 0.018)))'
-      : archetype === 'spire' ? '1.0 - smoothstep(0.015, 0.10, length(tissue.xz))' : '0.0'};
-    vec3 film = scThinFilm(0.68 * cells + 0.14 * fine + scNdotV * 0.68 + 0.4);
-    float striation = sin(165.0 * tissue.y + 41.0 * tissue.z + 9.0 * cells + 2.0 * fine);
-    scCol *= mix(vec3(0.46, 0.52, 0.65), vec3(1.38, 1.07, 0.74), pigment)
-      * (0.48 + cells * 0.64 + fine * 0.29 + striation * 0.11);
-    scCol += film * scFresnel * (0.04 + 0.15 * fine);
-    scCol += uScSkyHorizon * (0.014 + 0.038 * fine) * (1.0 + 0.4 * striation) * pigment;
-    float shade = 1.0 - 0.65 * smoothstep(0.0, 2.4, dot(scN, scL) * uScSunColor.r);
-    float activity = mix(0.14 + pulse * shade, 0.36 + 0.98 * pulse, response) + 0.44 * uScImpulse.w;
-    float capillaries = network * (0.058 + 0.27 * core + 0.15 * veil * flush) + pore * (0.47 + 0.61 * flush);
-    float organ = core * (0.18 + 0.68 * cells * cells) * (0.36 + 0.64 * scNdotV);
-    scCol += lumens * (capillaries * activity + organ * (0.5 + pulse)
-      + veil * (0.02 + 0.19 * vScTissue.x * pulse) * (0.42 + pigment)) * uScBiolumMult;
-    // Backscatter through pleats, attenuated by the dense vascular channels.
-    float through = smoothstep(-0.18, 0.94, dot(-scV, scL));
-    float scatter = (0.014 + 0.48 * veil * veil) * (0.4 + 0.6 * fine) * (1.0 - 0.46 * network);
-    scCol += (uScSunColor * vec3(0.85, 0.5, 0.29) * through * scStormDim
-      + uScSkyHorizon * 0.22 + lumens * 0.035) * scatter;
-    // Sunlight transmitted through the thin ridges on the far side of a fold.
-    float edgeLight = scSafePow(1.0 - abs(dot(scN, scV)), 1.55) * smoothstep(-0.1, 0.8, dot(-scV, scL));
-    scCol += uScSunColor * vec3(1.2, 0.54, 0.22) * edgeLight * (0.05 + 0.32 * cells) * scStormDim;
-    scCol += uScSunColor * scStormDim * scFresnel * (0.04 + 0.27 * cells)
-      * smoothstep(-0.6, 0.75, dot(scN, scL));
+
+    if (kind > 2.5) {
+      // Trapped plasma. Each arc strikes, flickers and dies on its own clock.
+      float clock = uScTime * (2.1 + 1.7 * scHash31(vec3(part, 1.0, 2.0))) + part * 3.7;
+      float strike = scHash31(vec3(floor(clock), part, 7.0));
+      float arc = part > 90.0 ? 1.0 : 0.25 + 1.6 * step(0.42, strike) * (1.0 - 0.7 * fract(clock));
+      float beads = 0.35 + 1.5 * scSafePow(scNoise3D(vec3(vScSurf.x * ${archetype === 'crown' ? '46.0' : '19.0'}, part, uScTime * 0.7)), 3.0);
+      float boil = part > 90.0 ? 0.35 + 1.25 * scSafePow(scNoise3D(tissue * 34.0 + vec3(0.0, -uScTime * 0.7, uScTime * 0.4)), 1.6) : beads;
+      scCol = lumens * ${{ crown: '1.45', lattice: '(part > 90.0 ? 4.8 : 3.4)', spire: '5.2' }[archetype]}
+        * arc * boil * (0.62 + 0.38 * uScRhythm + 0.8 * response) * uScBiolumMult;
+      scCol += vec3(1.0, 0.92, 0.84) * scSafePow(scNdotV, 2.0) * arc * boil * ${archetype === 'crown' ? '0.10' : '0.85'};
+    } else {
+    // Long fibres run with the growth of the tissue, not across it.
+    float fibre = kind < 0.5 ? sin(vScSurf.y * 75.0 + 5.0 * cells + 2.0 * sin(vScSurf.x * 19.0)) : sin(vScSurf.x * 9.0 + 4.0 * cells);
+    vec3 skin = ${flesh} * (0.55 + 0.38 * cells + 0.26 * fine + ${archetype === 'lattice' ? '0.03' : '0.17'} * fibre);
+
+    // The body faces away from the sun, so the open sky around it does most of
+    // the work. Without this fill the whole animal reads as a dark cut-out.
+    vec3 around = mix(uScAmbientBottom * 1.2 + uScFogColor * 0.35, uScSkyZenith * 0.85 + uScSkyHorizon * 0.42, scN.y * 0.5 + 0.5);
+    float hollow = 0.42 + 0.58 * smoothstep(-0.9, 0.75, dot(scN, normalize(tissue + 0.0001)) + 0.6 * fine - 0.3);
+    scCol = skin * (around * 1.25 + vec3(0.050, 0.055, 0.085)) * hollow
+      + skin * uScSunColor * scStormDim * (0.30 * max(dot(scN, scL), 0.0));
+
+    // Interference colours, strongest where the surface turns edge-on.
+    float thickness = 250.0 + 190.0 * pigment + 120.0 * cells + 36.0 * fibre;
+    vec3 film = scThinFilm(thickness, scNdotV);
+    vec3 reflected = around * 0.8 + uScSunColor * scStormDim * 0.13;
+    scCol += reflected * film * (0.10 + 0.85 * scFresnel) * (0.45 + 0.55 * veil + 0.35 * step(1.5, kind));
+
+    // Light-bearing threads, with bright organs strung along them.
+    vec2 thread = ${veins};
+    float soft = fwidth(thread.y);
+    float line = 1.0 - smoothstep(0.0012, 0.0034 + soft * 1.4, thread.y);
+    float halo = exp(-thread.y * thread.y * 9000.0);
+    float bead = scHash31(vec3(floor(thread.x), part, 5.1));
+    float organ = smoothstep(0.52, 0.9, bead) * exp(-pow((fract(thread.x) - 0.5) * 3.4, 2.0));
+    float activity = (0.30 + 0.85 * pulse + 0.7 * uScRhythm * pulse + 1.4 * response + 0.4 * uScImpulse.w)
+      * smoothstep(0.26, 0.66, pigment + 0.22 * flush) * uScBiolumMult;
+    scCol += ${sparkTint} * (line * (0.34 + 1.15 * organ) + halo * (0.07 + 0.42 * organ)) * activity * (1.0 - 0.6 * step(1.5, kind));
+    scCol += lumens * islands * (0.02 + 0.07 * uScRhythm + 0.20 * response) * uScBiolumMult;
+    ${archetype === 'lattice' ? `
+    // The inside of the cage is lit by its own sun.
+    vec3 toCore = vec3(-0.035, 0.034, 0.018) - tissue;
+    float inner = max(dot(normalize(vScRestNormal) * (gl_FrontFacing ? 1.0 : -1.0), normalize(toCore)), 0.0);
+    scCol += (skin * 5.0 + 0.10) * vec3(2.3, 1.02, 0.20) * inner * (0.42 + 0.35 * uScRhythm) * uScBiolumMult;` : ''}
+    ${archetype === 'spire' ? `
+    // Sails glow where they meet the discharge, then cool towards the rim.
+    float mast = length(tissue.xz);
+    scCol += (skin * 3.0 + 0.06) * vec3(2.7, 0.14, 1.25) * exp(-mast * 17.0) * (0.55 + 0.6 * pulse + 0.4 * uScRhythm) * uScBiolumMult;` : ''}
+
+    // Thin sheets carry the sun straight through; strands stay dark against it.
+    float through = smoothstep(-0.25, 0.95, dot(-scV, scL));
+    vec3 ember = uScSunColor * ${archetype === 'spire' ? 'mix(vec3(0.27, 0.075, 0.13), vec3(0.95, 0.40, 0.17), smoothstep(0.13, 0.34, length(tissue.xz)))' : 'vec3(1.05, 0.47, 0.17)'} * scStormDim;
+    scCol += ember * (0.035 + ${archetype === 'spire' ? '0.13' : '0.40'} * through) * veil * (0.35 + 0.65 * fine) * (0.55 + 0.45 * fibre);
+    float edgeLight = scSafePow(1.0 - abs(dot(scN, scV)), 1.7);
+    scCol += ember * edgeLight * (0.10 + 0.52 * through) * (0.45 + 0.75 * cells);
+    scCol += ember * scFresnel * 0.36 * smoothstep(-0.5, 0.8, dot(scN, scL));
+    if (lace > 0.5) scCol += ember * (1.0 - smoothstep(0.02, 0.13, strand - open)) * veil * (0.10 + 0.34 * through);
+    // Horns fade from living tissue to a pale, sunlit point.
+    if (kind > 1.5) scCol += (ember * (0.16 + 0.30 * through) + around * 0.14) * smoothstep(0.25, 1.0, vScSurf.x);
+    }
     `;
   } else {
-    // Galileo Descent Probe: analytical Jovian sky/sun metallic reflection + beacon bounce + transponder Sonar shimmer
+    // Galileo Descent Probe: analytical Jovian sky/sun metallic reflection + beacon bounce
     archetypeFx = /* glsl */ `
     vec3 scR = reflect(-scV, scN);
     float scReflUp = clamp(scR.y * 0.5 + 0.5, 0.0, 1.0);
@@ -263,10 +349,9 @@ function buildScFragPost(archetype) {
     float scMetalGlint = scSafePow(max(dot(scN, scH), 0.0), 72.0) * 0.85;
     // Warm amber / cyan reflection from upper antenna strobe beacon onto top deck
     float scTopDeck = smoothstep(0.05, 0.48, vScLocalPos.y) * smoothstep(-0.1, 0.7, scN.y);
-    vec3 scBeaconTint = mix(vec3(1.85, 1.05, 0.28), vec3(0.35, 1.75, 2.15), clamp(uScSonarExcite * 0.9, 0.0, 1.0));
+    vec3 scBeaconTint = vec3(1.85, 1.05, 0.28);
     vec3 scBeaconBounce = scBeaconTint * scTopDeck * uScBeaconPulse * 0.55;
-    vec3 scSonarPing = vec3(0.32, 1.65, 2.05) * scFresnel * clamp(scSonarWave * 1.4 + uScSonarExcite * 0.55, 0.0, 1.4) * 0.65;
-    scCol += scEnvRefl * (0.14 + 0.48 * scFresnel) + uScSunColor * scMetalGlint * (0.28 + 0.72 * scFresnel) * scStormDim + scBeaconBounce + scSonarPing;
+    scCol += scEnvRefl * (0.14 + 0.48 * scFresnel) + uScSunColor * scMetalGlint * (0.28 + 0.72 * scFresnel) * scStormDim + scBeaconBounce;
     `;
   }
 
@@ -278,6 +363,18 @@ function buildScFragPost(archetype) {
     if (scDiss > scThresh * 1.06 - 0.03) discard;
   }
 
+  ${archetype === 'probe' ? '' : `float kind = floor(vScSurf.z + 0.5), part = vScSurf.w;
+  float lace = 1.0 - step(0.5, abs(kind - 1.0));
+  float strand = 1.0, open = 0.0;
+  if (lace > 0.5) {
+    // Holes widen from the root to the margin. Close them again before a
+    // cell gets too small on screen to resolve.
+    strand = scWeb(vScSurf.xy);
+    float cellPixels = 1.0 / max(1e-4, max(fwidth(vScSurf.x), fwidth(vScSurf.y)));
+    open = mix(0.62, ${archetype === 'spire' ? '0.085' : '0.105'}, smoothstep(0.5, 3.4, vScSurf.y));
+    open = mix(0.62, open, smoothstep(2.2, 5.0, cellPixels));
+    if (strand > open) discard;
+  }`}
   vec3 scCol = gl_FragColor.rgb;
   vec3 scV = normalize(cameraPosition - vScWorldPos);
   vec3 scN = normalize(vScWorldNormal);
@@ -287,7 +384,6 @@ function buildScFragPost(archetype) {
   float scFresnel = scSafePow(1.0 - scNdotV, 3.2);
   float scSharpEdge = scSafePow(1.0 - scNdotV, 5.0);
   float scStormDim = 1.0 - uScStorm * 0.34;
-  float scSonarWave = scEvalSonar(vScWorldPos);
 
   // Subtle Cosmos chiaroscuro sunlit rim matching volumetric clouds & native fauna
   float scRimDrive = (smoothstep(-0.32, 0.92, dot(-scV, scL)) * 0.72 + smoothstep(-0.18, 0.72, dot(scN, scL)) * 0.52) * scStormDim;
@@ -367,7 +463,6 @@ uniform float uScTime;
 uniform float uScPhase;
 uniform float uScStorm;
 uniform float uScEdgeFade;
-uniform float uScSonarExcite;
 uniform vec3 uScSunDir;
 uniform vec3 uScSunColor;
 uniform vec3 uScSkyHorizon;
@@ -468,7 +563,6 @@ void main() {
                  * uScSunColor * (0.14 + backLight * 0.46) * (1.0 - seamTape * 0.7) * stormDim;
 
   vec3 col = baseCloth * (uScSunColor * wrapDiff * 0.28 * stormDim + amb) + transGlow;
-  col += vec3(0.28, 1.45, 1.85) * uScSonarExcite * 0.22;
 
   // Wavelength-tinted aerial perspective
   float dist = length(vWorldPos - cameraPosition);
@@ -572,7 +666,6 @@ const PROBE_BEACON_FRAG = /* glsl */ `
 precision highp float;
 
 uniform float uScBeaconPulse;
-uniform float uScSonarExcite;
 uniform float uScEdgeFade;
 
 in vec2 vQuadUv;
@@ -592,10 +685,8 @@ void main() {
   float anamorphic = exp(-abs(vQuadUv.y) * 20.0) * exp(-abs(vQuadUv.x) * 3.0) * 0.34;
   float edgeMask = smoothstep(1.0, 0.15, sqrt(max(0.0, r2)));
 
-  // Rhythmic NASA amber-gold strobe shifting into crisp cyan-amber when answering Sonar
-  float replyMix = clamp(uScSonarExcite * 0.95, 0.0, 1.0);
-  vec3 outerCol = mix(vec3(2.4, 1.08, 0.22), vec3(0.32, 2.05, 2.45), replyMix);
-  vec3 coreCol = mix(vec3(3.6, 2.8, 1.9), vec3(2.2, 3.2, 3.6), replyMix);
+  vec3 outerCol = vec3(2.4, 1.08, 0.22);
+  vec3 coreCol = vec3(3.6, 2.8, 1.9);
 
   vec3 hdr = (coreCol * core * 2.8 + outerCol * (halo + anamorphic) * 1.45) * edgeMask * pulse;
   // Additive HDR output with alpha = 0.0 for HDRPipeline bilateral composite
@@ -799,7 +890,8 @@ function patchArchetypeMaterial(baseMat, archetype, sharedUniforms, instanceUnif
       .replace('#include <common>', `#include <common>\n${SC_VERT_UNIFORMS}`)
       .replace('#include <beginnormal_vertex>', `#include <beginnormal_vertex>\n${normAnim}`)
       .replace('#include <begin_vertex>', `#include <begin_vertex>\n${vertAnim}`)
-      .replace('#include <project_vertex>', `#include <project_vertex>\n${SC_VERT_WORLD_OUT}`);
+      .replace('#include <project_vertex>', `#include <project_vertex>\n${SC_VERT_WORLD_OUT}
+        ${archetype === 'probe' ? '' : SC_VERT_SURFACE_OUT}`);
 
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>\n${SC_FRAG_HEADER}`)
@@ -822,11 +914,17 @@ export class ScenarioMenagerieSystem {
 
     this._disposed = false;
     this._loadedCount = 0;
-    this._lastSonarActive = false;
     this.response = new ColonyResponse();
 
-    // Shared global HDR atmosphere / biome / sonar uniforms (O(1) per-frame update)
+    // Shared global HDR atmosphere / biome uniforms (O(1) per-frame update)
+    const pigment = new THREE.DataTexture(createPigmentTile(), 128, 128, THREE.RedFormat);
+    pigment.wrapS = pigment.wrapT = THREE.RepeatWrapping;
+    pigment.generateMipmaps = true;
+    pigment.minFilter = THREE.LinearMipmapLinearFilter;
+    pigment.magFilter = THREE.LinearFilter;
+    pigment.needsUpdate = true;
     this.sharedUniforms = {
+      uScPigment: { value: pigment },
       uScTime: { value: 0 },
       uScGust: { value: new THREE.Vector3() },
       uScStorm: { value: 0.35 },
@@ -843,9 +941,6 @@ export class ScenarioMenagerieSystem {
       uScAccentColor: { value: new THREE.Color(0xe8c48e) },
       uScAuroraColorA: { value: new THREE.Color(0x4eb8b4) },
       uScAuroraStrength: { value: 0.0 },
-      uScSonarOrigin: { value: new THREE.Vector3() },
-      uScSonarRadius: { value: 0 },
-      uScSonarStrength: { value: 0 },
     };
 
     // Living colonies and probe
@@ -880,6 +975,7 @@ export class ScenarioMenagerieSystem {
     this._tmpUp = new THREE.Vector3();
     this._worldUp = new THREE.Vector3(0, 1, 0);
     this._lookMat = new THREE.Matrix4();
+    this._entrances = []; // animals on their way to a place in a vista
     this._targetQuat = new THREE.Quaternion();
     this._bankQuat = new THREE.Quaternion();
     this._probeWorldPos = new THREE.Vector3();
@@ -934,8 +1030,8 @@ export class ScenarioMenagerieSystem {
     const instanceUniforms = {
       uScPhase: { value: phase },
       uScSignal: { value: 0 },
+      uScRhythm: { value: 0 },
       uScImpulse: { value: new THREE.Vector4(0, 0, 0, 0) },
-      uScSonarExcite: { value: 0 },
       uScEdgeFade: { value: 1 },
       uScBeaconPulse: { value: 0 },
     };
@@ -1008,8 +1104,6 @@ export class ScenarioMenagerieSystem {
         baseScale: cfg.scale,
         phase: cfg.phase,
         worldPos: new THREE.Vector3(),
-        sonarExcite: 0,
-        edgeFade: 1,
       });
     }
   }
@@ -1043,8 +1137,6 @@ export class ScenarioMenagerieSystem {
         bobAmp: 4.4 + i * 1.1,
         yawBase: cfg.phase * 1.3,
         yawSpeed: cfg.yawSpeed,
-        sonarExcite: 0,
-        edgeFade: 1,
       });
     }
   }
@@ -1075,8 +1167,6 @@ export class ScenarioMenagerieSystem {
         vertOff: mc.vert,
         phase: mc.phase,
         worldPos: new THREE.Vector3(),
-        sonarExcite: 0,
-        edgeFade: 1,
       });
     }
   }
@@ -1098,6 +1188,7 @@ export class ScenarioMenagerieSystem {
     // A. Procedural tattered translucent NASA drogue parachute canopy
     const chuteGeo = createParachuteCanopyGeometry();
     this._ownedGeometries.push(chuteGeo);
+    const probeAir = { value: 1 };
     const chuteMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       vertexShader: PROBE_CHUTE_VERT,
@@ -1105,6 +1196,7 @@ export class ScenarioMenagerieSystem {
       uniforms: {
         ...this.sharedUniforms,
         ...instanceUniforms,
+        uScEdgeFade: probeAir,
       },
       side: THREE.DoubleSide,
       depthWrite: false,
@@ -1164,8 +1256,7 @@ export class ScenarioMenagerieSystem {
       fragmentShader: PROBE_BEACON_FRAG,
       uniforms: {
         uScBeaconPulse: instanceUniforms.uScBeaconPulse,
-        uScSonarExcite: instanceUniforms.uScSonarExcite,
-        uScEdgeFade: instanceUniforms.uScEdgeFade,
+        uScEdgeFade: probeAir,
       },
       depthWrite: false,
       depthTest: true,
@@ -1186,15 +1277,13 @@ export class ScenarioMenagerieSystem {
       group,
       pendulumGroup,
       lensMat,
+      airFade: probeAir,
       uniforms: instanceUniforms,
       basePos: new THREE.Vector3(-98, 51, -304),
       drift: new THREE.Vector3(0.45, -0.14, 0.22),
       worldPos: new THREE.Vector3(-98, 51, -304),
       baseScale: 15.5,
       yaw: 0.65,
-      sonarExcite: 0,
-      sonarHitId: 0,
-      edgeFade: 1,
       stagedTimer: 0,
     };
 
@@ -1241,17 +1330,14 @@ export class ScenarioMenagerieSystem {
     this.probe.worldPos.set(targetX, targetY, targetZ);
     // Dramatic three-quarter angle catching Jovian sunlight across heatshield & Kapton deck
     this.probe.yaw = Math.atan2(cameraPos.x - targetX, cameraPos.z - targetZ) + 0.42;
-    this.probe.sonarExcite = Math.max(this.probe.sonarExcite, 0.85);
     this.probe.stagedTimer = 18.0;
-    this.probe.edgeFade = 1.0;
 
     // Sync transform immediately so instant-snap vista captures frame 0 accurately
     this.probe.group.visible = true;
     this.probe.group.position.copy(this.probe.worldPos);
     this.probe.group.scale.setScalar(this.probe.baseScale);
     this.probe.pendulumGroup.rotation.set(0.04, this.probe.yaw, -0.03);
-    this.probe.uniforms.uScEdgeFade.value = 1.0;
-    this.probe.uniforms.uScSonarExcite.value = this.probe.sonarExcite;
+    this.probe.airFade.value = 1.0;
     this.probe.uniforms.uScBeaconPulse.value = 1.15;
 
     return this._probeWorldPos.copy(this.probe.worldPos);
@@ -1283,9 +1369,12 @@ export class ScenarioMenagerieSystem {
   /**
    * Stages all 3 alien 3D species (Helix Crown, Ion Lattice, Flux Spires)
    * gracefully along the vista sightline for the curated "Alien Menagerie Overlook" vista.
+   * Unless `instant`, they start just outside the frame and fly to their places.
+   * One that is in sight already is left alone. Returns the cast.
    */
-  stageAlienVista(cameraPos, forwardDir, aspect = 16 / 9) {
-    if (!cameraPos) return;
+  stageAlienVista(cameraPos, forwardDir, aspect = 16 / 9, instant = false) {
+    this._entrances.length = 0;
+    if (!cameraPos) return [];
     const fwd = new THREE.Vector3(forwardDir?.x ?? 0, forwardDir?.y ?? 0, forwardDir?.z ?? -1);
     if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
     fwd.normalize();
@@ -1300,26 +1389,47 @@ export class ScenarioMenagerieSystem {
     const pullback = 1 / clamp(aspect / 1.35, 0.38, 1);
     const place = (anchor, x, y, depth) => anchor.copy(cameraPos)
       .addScaledVector(fwd, depth * pullback).addScaledVector(right, x).addScaledVector(up, y * pullback);
-    const crown = this.crowns[0];
-    const lattice = this.lattices[0];
+    const free = list => list.find(one => instant || !one.inSight);
+    const crown = free(this.crowns);
+    const lattice = free(this.lattices);
     const formation = this.spireFormation;
-    const lead = formation.members[0];
+    const lead = instant || !formation.members.some(one => one.inSight) ? formation.members[0] : null;
+    // How far to the side (or below) of its place an animal is out of the frame.
+    const halfHeight = 0.62, halfWidth = halfHeight * aspect;
+    const enter = (anchor, axis, place, depth, half, size) => {
+      if (instant) return;
+      const offset = axis.clone().multiplyScalar(depth * pullback * half + size * 1.4 + 34 - Math.abs(place));
+      anchor.add(offset);
+      this._entrances.push({ anchor, offset, time: 0, done: 0 });
+    };
     if (crown) {
       const a = crown.startAngle + time * crown.orbitSpeed;
       place(crown.anchor, 106, 35, 236);
       this._evalOrbitPoint(crown, a, 0, 0, this._tmpPos);
       crown.anchor.sub(this._tmpPos.sub(crown.wrappedAnchor));
+      enter(crown.anchor, right, 106, 236, halfWidth, crown.baseScale * 0.6);
     }
     if (lattice) {
       place(lattice.basePos, -97, 44, 181);
       lattice.basePos.y -= Math.sin(time * lattice.bobFreq + lattice.phase) * lattice.bobAmp;
+      enter(lattice.basePos, right.clone().negate(), 97, 181, halfWidth, lattice.baseScale * 0.59);
     }
     if (lead) {
       const a = formation.startAngle + time * formation.orbitSpeed - lead.arcLag;
       place(formation.anchor, -27, -58, 211);
       this._evalOrbitPoint(formation, a, lead.lateralOff, lead.vertOff, this._tmpPos);
       formation.anchor.sub(this._tmpPos.sub(formation.wrappedAnchor));
+      enter(formation.anchor, up.clone().negate(), 58 * pullback, 211, halfHeight, lead.baseScale * 0.57);
     }
+    return [crown, lattice, lead].filter(Boolean);
+  }
+
+  // Keep every colony and the probe in place when the flight origin wraps.
+  shiftOrigin(delta) {
+    for (const crown of this.crowns) crown.anchor.add(delta);
+    for (const lattice of this.lattices) lattice.basePos.add(delta);
+    this.spireFormation.anchor.add(delta);
+    this.probe?.basePos.add(delta);
   }
 
   getLoadedCount() {
@@ -1359,9 +1469,9 @@ export class ScenarioMenagerieSystem {
 
   // --------------------------------------------------------------------------
   // FRAME UPDATE
-  // Returns { nearbyBioCount, probeDistance, probePos, probeSonarReply, probeBeaconPulse }
+  // Returns { nearbyBioCount, probeDistance, probePos, probeBeaconPulse }
   // --------------------------------------------------------------------------
-  update(dt, elapsed, cameraPos, biome, sonar, stormIntensity, biolumMult, activeBolts, altitudeY, weather) {
+  update(dt, elapsed, cameraPos, biome, stormIntensity, biolumMult, activeBolts, altitudeY, weather) {
     const safeDt = Math.min(Math.max(dt || 0.016, 0.0001), 0.1);
     const t = elapsed || 0;
     const camX = cameraPos ? cameraPos.x : 0;
@@ -1396,21 +1506,16 @@ export class ScenarioMenagerieSystem {
       su.uScAuroraStrength.value = typeof biome.auroraStrength === 'number' ? biome.auroraStrength : 0.0;
     }
 
-    const sonarActive = Boolean(sonar && sonar.active && sonar.strength > 0.005);
-    if (sonarActive && !this._lastSonarActive && this.probe) {
-      this.probe.sonarHitId = 0;
-    }
-    this._lastSonarActive = sonarActive;
-
-    const sonarOrigin = sonar && sonar.origin ? sonar.origin : this._tmpPos.set(camX, camY, camZ);
-    const sonarRadius = sonar ? sonar.radius || 0 : 0;
-    const sonarStrength = sonarActive ? sonar.strength : 0;
-    su.uScSonarOrigin.value.copy(sonarOrigin);
-    su.uScSonarRadius.value = sonarRadius;
-    su.uScSonarStrength.value = sonarStrength;
-
-    const decaySonar = Math.exp(-safeDt * 0.36);
     let nearbyBioCount = 0;
+
+    // Bring the cast of a vista to its places. Wait for the camera to arrive first.
+    for (const e of this._entrances) {
+      e.time += safeDt;
+      const u = clamp((e.time - 1.4) / 6, 0, 1), done = u * u * (3 - 2 * u);
+      e.anchor.addScaledVector(e.offset, e.done - done);
+      e.done = done;
+    }
+    if (this._entrances.length && this._entrances[0].done >= 1) this._entrances.length = 0;
 
     // Advect the anchors, not the rendered meshes. The loose spires entrain
     // faster than a massive crown, and retain their spacing as the wind turns.
@@ -1437,15 +1542,9 @@ export class ScenarioMenagerieSystem {
       const rz = wrapAxis(this._tmpPos.z - camZ);
       w.worldPos.set(camX + rx, camY + ry, camZ + rz);
 
-      const edgeFade = computeEdgeFade(rx, ry, rz) * altBioFade;
-      w.edgeFade = edgeFade;
-
-      if (edgeFade < 0.01) {
-        w.group.visible = false;
-        continue;
-      }
-
-      w.group.visible = true;
+      w.presence = altBioFade;
+      w.group.visible = w.here || altBioFade > 0.01;
+      if (!w.group.visible) continue;
       w.group.position.copy(w.worldPos);
 
       // Smooth tangent orientation (-Z forward) with gentle banking roll into turns
@@ -1460,18 +1559,7 @@ export class ScenarioMenagerieSystem {
         w.group.quaternion.copy(this._targetQuat);
       }
 
-      const scaleFade = smoothstep(0.0, 0.30, edgeFade);
-      w.group.scale.setScalar(w.baseScale * (0.38 + 0.62 * scaleFade));
-
-      if (sonarActive) {
-        const dSonar = w.worldPos.distanceTo(sonarOrigin);
-        if (Math.abs(dSonar - sonarRadius) < 68) {
-          w.sonarExcite = Math.max(w.sonarExcite, sonarStrength * 1.15);
-        }
-      }
-      w.sonarExcite *= decaySonar;
-      w.uniforms.uScSonarExcite.value = w.sonarExcite;
-      w.uniforms.uScEdgeFade.value = edgeFade;
+      w.group.scale.setScalar(w.baseScale);
 
       if (rx * rx + ry * ry + rz * rz < 640 * 640) nearbyBioCount++;
     }
@@ -1486,15 +1574,9 @@ export class ScenarioMenagerieSystem {
       const rz = wrapAxis(n.basePos.z - camZ);
       n.worldPos.set(camX + rx, camY + ry, camZ + rz);
 
-      const edgeFade = computeEdgeFade(rx, ry, rz) * altBioFade;
-      n.edgeFade = edgeFade;
-
-      if (edgeFade < 0.01) {
-        n.group.visible = false;
-        continue;
-      }
-
-      n.group.visible = true;
+      n.presence = altBioFade;
+      n.group.visible = n.here || altBioFade > 0.01;
+      if (!n.group.visible) continue;
       n.group.position.copy(n.worldPos);
       n.group.rotation.set(
         Math.sin(t * 0.14 + n.phase) * 0.06,
@@ -1502,18 +1584,7 @@ export class ScenarioMenagerieSystem {
         Math.cos(t * 0.11 + n.phase) * 0.06
       );
 
-      const scaleFade = smoothstep(0.0, 0.30, edgeFade);
-      n.group.scale.setScalar(n.baseScale * (0.38 + 0.62 * scaleFade));
-
-      if (sonarActive) {
-        const dSonar = n.worldPos.distanceTo(sonarOrigin);
-        if (Math.abs(dSonar - sonarRadius) < 55) {
-          n.sonarExcite = Math.max(n.sonarExcite, sonarStrength * 1.15);
-        }
-      }
-      n.sonarExcite *= decaySonar;
-      n.uniforms.uScSonarExcite.value = n.sonarExcite;
-      n.uniforms.uScEdgeFade.value = edgeFade;
+      n.group.scale.setScalar(n.baseScale);
 
       if (rx * rx + ry * ry + rz * rz < 600 * 600) nearbyBioCount++;
     }
@@ -1540,15 +1611,9 @@ export class ScenarioMenagerieSystem {
         const rz = wrapAxis(this._tmpPos.z - camZ);
         ray.worldPos.set(camX + rx, camY + ry, camZ + rz);
 
-        const edgeFade = computeEdgeFade(rx, ry, rz) * altBioFade;
-        ray.edgeFade = edgeFade;
-
-        if (edgeFade < 0.01) {
-          ray.group.visible = false;
-          continue;
-        }
-
-        ray.group.visible = true;
+        ray.presence = altBioFade;
+        ray.group.visible = ray.here || altBioFade > 0.01;
+        if (!ray.group.visible) continue;
         ray.group.position.copy(ray.worldPos);
 
         // Smooth aerodynamic heading (-Z forward) + expressive banking roll into the curved turn
@@ -1563,18 +1628,7 @@ export class ScenarioMenagerieSystem {
           ray.group.quaternion.copy(this._targetQuat);
         }
 
-        const scaleFade = smoothstep(0.0, 0.28, edgeFade);
-        ray.group.scale.setScalar(ray.baseScale * (0.40 + 0.60 * scaleFade));
-
-        if (sonarActive) {
-          const dSonar = ray.worldPos.distanceTo(sonarOrigin);
-          if (Math.abs(dSonar - sonarRadius) < 52) {
-            ray.sonarExcite = Math.max(ray.sonarExcite, sonarStrength * 1.25);
-          }
-        }
-        ray.sonarExcite *= decaySonar;
-        ray.uniforms.uScSonarExcite.value = ray.sonarExcite;
-        ray.uniforms.uScEdgeFade.value = edgeFade;
+        ray.group.scale.setScalar(ray.baseScale);
 
         if (rx * rx + ry * ry + rz * rz < 600 * 600) nearbyBioCount++;
       }
@@ -1583,7 +1637,6 @@ export class ScenarioMenagerieSystem {
     // 5. Update Derelict Deep-Atmosphere Descent Probe (pendulum sway, parachute, pulsing HDR strobe)
     let probeDistance = 9999;
     let probePos = null;
-    let probeSonarReply = false;
     let probeBeaconPulse = 0;
 
     if (this.probe) {
@@ -1601,8 +1654,7 @@ export class ScenarioMenagerieSystem {
       const rz = wrapAxis(p.basePos.z - camZ);
       p.worldPos.set(camX + rx, camY + ry, camZ + rz);
 
-      const edgeFade = computeEdgeFade(rx, ry, rz);
-      p.edgeFade = edgeFade;
+      const distance = Math.hypot(rx, ry, rz);
 
       // Rhythmic double-blink vintage NASA telemetry strobe cadence (~2.4s period)
       const cycle = (t * 0.42) % 1.0;
@@ -1610,11 +1662,9 @@ export class ScenarioMenagerieSystem {
       const blink2 = Math.exp(-Math.pow((cycle - 0.22) / 0.044, 2)) * 0.78;
       const idleStrobe = 0.08 + Math.max(blink1, blink2) * 0.92;
 
-      if (edgeFade < 0.01) {
-        p.group.visible = false;
-      } else {
-        p.group.visible = true;
-        probeDistance = Math.sqrt(rx * rx + ry * ry + rz * rz);
+      p.group.visible = distance < AIR_END + 40;
+      if (p.group.visible) {
+        probeDistance = distance;
         probePos = this._probeWorldPos.copy(p.worldPos);
 
         // Slow spin + realistic suspended pendulum sway in Jovian wind gusts
@@ -1626,36 +1676,15 @@ export class ScenarioMenagerieSystem {
         p.group.position.copy(p.worldPos);
         p.pendulumGroup.rotation.set(swayX, p.yaw, swayZ);
 
-        const scaleFade = smoothstep(0.0, 0.28, edgeFade);
-        p.group.scale.setScalar(p.baseScale * (0.42 + 0.58 * scaleFade));
-
-        // Detect expanding Sonar ping sweeping across the probe -> fire radio transponder reply!
-        if (sonarActive) {
-          const dSonar = p.worldPos.distanceTo(sonarOrigin);
-          if (Math.abs(dSonar - sonarRadius) < 42) {
-            p.sonarExcite = Math.max(p.sonarExcite, sonarStrength * 1.35);
-            if (p.sonarHitId === 0) {
-              p.sonarHitId = 1;
-              probeSonarReply = true;
-            }
-          }
-        }
       }
 
-      p.sonarExcite *= Math.exp(-safeDt * 0.42);
-      probeBeaconPulse = clamp(idleStrobe + p.sonarExcite * 0.65, 0, 1.35);
-      p.uniforms.uScSonarExcite.value = p.sonarExcite;
-      p.uniforms.uScEdgeFade.value = edgeFade;
+      probeBeaconPulse = clamp(idleStrobe, 0, 1.35);
+      // Cloth and lamp glow have no depth, so they fade by hand.
+      p.airFade.value = airFade(distance);
       p.uniforms.uScBeaconPulse.value = probeBeaconPulse;
 
-      // Sync physical emitter dome color smoothly between amber strobe & cyan-amber Sonar reply
-      const rMix = clamp(p.sonarExcite * 0.9, 0, 1);
       const lensLum = 0.45 + probeBeaconPulse * 1.95;
-      p.lensMat.color.setRGB(
-        THREE.MathUtils.lerp(1.45, 0.38, rMix) * lensLum,
-        THREE.MathUtils.lerp(0.82, 1.38, rMix) * lensLum,
-        THREE.MathUtils.lerp(0.18, 1.55, rMix) * lensLum
-      );
+      p.lensMat.color.setRGB(1.45 * lensLum, 0.82 * lensLum, 0.18 * lensLum);
     }
 
     this.response.update(safeDt, t, probePos, activeBolts);
@@ -1663,13 +1692,13 @@ export class ScenarioMenagerieSystem {
       nearbyBioCount,
       probeDistance,
       probePos,
-      probeSonarReply,
       probeBeaconPulse,
     };
   }
 
   dispose() {
     this._disposed = true;
+    this.sharedUniforms.uScPigment.value.dispose();
     this.scene.remove(this.root);
 
     for (let i = 0; i < this._ownedMaterials.length; i++) {

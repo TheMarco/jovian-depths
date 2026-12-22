@@ -41,13 +41,8 @@ uniform float uWispCurl;
 uniform vec4 uLightningPos[4];
 uniform vec3 uLightningCol[4];
 
-uniform vec3 uSonarOrigin;
-uniform float uSonarRadius;
-uniform float uSonarStrength;
-
 uniform float uPhase;
 uniform float uVariant;
-uniform float uSonarExcite;
 uniform float uScaleFade;
 uniform float uBiomePresence;
 
@@ -198,16 +193,6 @@ vec3 evalCrystalSheen(vec3 localPos, vec3 N, vec3 V, vec3 L, float scaleAmt) {
     glint = mix(vec3(1.6, 2.0, 2.5), irid * 2.4, 0.5) * mask * twinkle * uDiamondRain * 1.9;
   }
   return (rim + glint) * scaleAmt;
-}
-
-float evalSonarWave(vec3 worldPos) {
-  if (uSonarStrength <= 0.004) return 0.0;
-  float d = length(worldPos - uSonarOrigin);
-  float deltaD = (d - uSonarRadius) / 36.0;
-  float shell = exp(-(deltaD * deltaD));
-  float behindWave = 1.0 - smoothstep(uSonarRadius - 10.0, uSonarRadius + 18.0, d);
-  float trail = exp(-max(0.0, uSonarRadius - d) * 0.014) * behindWave;
-  return (shell * 1.2 + trail * 0.32) * uSonarStrength;
 }
 
 vec3 sanitizeHdr(vec3 c) {
@@ -427,7 +412,6 @@ void main() {
                   + finTint * uSunColor * backScatter * finMask * 0.24 * stormDim;
 
   // Pulsing alarm organs + fleeing startled bioluminescence wave (graceful oceanic pulse)
-  float sonarWave = evalSonarWave(vWorldPos);
   float pulseWave = 0.5 + 0.5 * sin(axialT * 12.0 - uTime * 2.4 - alarm * 1.3 + instPhase);
   float strobe = 0.62 + 0.38 * sin(uTime * 8.5 + instPhase * 3.0 - axialT * 8.0);
   float streamerGlow = smoothstep(0.42, 1.0, axialT) * finMask;
@@ -436,9 +420,8 @@ void main() {
   vec3 calmGlow = calmBio * (organMask * (1.25 + 0.85 * pulseWave) + streamerGlow * (0.55 + 0.45 * pulseWave) + fresnel * 0.55) * bioMultEff;
 
   // Startled starburst panic flash: intense electric bioluminescence surging across entire dart & sail ribbons!
-  float panicLevel = clamp(alarm + sonarWave * 1.35 + uSonarExcite * 0.85, 0.0, 2.0);
-  vec3 panicHue = mix(alarmBio, vec3(0.35, 2.60, 3.40), clamp(sonarWave * 0.75, 0.0, 1.0));
-  vec3 panicGlow = panicHue * panicLevel * (0.45 + organMask * 1.45 + streamerGlow * 1.35 + fresnel * 1.10) * (0.65 + 0.35 * strobe);
+  float panicLevel = clamp(alarm, 0.0, 2.0);
+  vec3 panicGlow = alarmBio * panicLevel * (0.45 + organMask * 1.45 + streamerGlow * 1.35 + fresnel * 1.10) * (0.65 + 0.35 * strobe);
 
   vec3 boltDiff, boltSpec;
   evalLightning(vWorldPos, N, V, 48.0, 0.42, boltDiff, boltSpec);
@@ -479,7 +462,6 @@ uniform float uLungeFactor;
 uniform float uStrikeFlash;
 uniform float uTurnCurve;
 uniform float uPitchCurve;
-uniform float uSonarExcite;
 
 out vec3 vWorldPos;
 out vec3 vWorldNormal;
@@ -501,7 +483,7 @@ void main() {
 
   // 1. Articulated split tri-mandible flare during LUNGE_PURSUIT & STRIKE_FLASH
   if (partType > 1.5 && partType < 2.5) {
-    float jawOpen = clamp(uLungeFactor * 0.85 + uStrikeFlash * 1.15 + uSonarExcite * 0.35, 0.0, 1.4);
+    float jawOpen = clamp(uLungeFactor * 0.85 + uStrikeFlash * 1.15, 0.0, 1.4);
     float tipMask = clamp(segParam, 0.0, 1.0);
     vec2 radial = pos.xy;
     float rLen = length(radial);
@@ -532,7 +514,7 @@ void main() {
   }
 
   // 4. Majestic deep serpentine spine-wave follow-through (~42% slower for 60m titanic mass!)
-  float effort = uSpeedNorm * 0.72 + uLungeFactor * 0.87 + uSonarExcite * 0.32;
+  float effort = uSpeedNorm * 0.72 + uLungeFactor * 0.87;
   float spineEnv = smoothstep(0.04, 0.24, spineT) * (0.35 + 0.65 * spineT);
   float wavePhase = uTime * 2.7 + uPhase - spineT * (8.2 + effort);
 
@@ -607,7 +589,6 @@ void main() {
 
   float NdotV = clamp(dot(N, V), 0.001, 1.0);
   float fresnel = safePow(1.0 - NdotV, 3.2);
-  float rimSoft = safePow(1.0 - NdotV, 2.0);
   float NdotL = max(dot(N, L), 0.0);
   vec3 H = safeNorm(L + V);
   float stormDim = 1.0 - uStormIntensity * 0.22;
@@ -641,7 +622,6 @@ void main() {
   apexPrimary = mix(apexPrimary, uAuroraColorA * 2.15, uAuroraStrength * 0.55);
   vec3 apexHot = mix(apexPrimary, vec3(2.85, 2.55, 3.10), 0.45 + 0.35 * uStrikeFlash);
 
-  float sonarWave = evalSonarWave(vWorldPos);
   float huntHeat = clamp(0.28 + uLungeFactor * 1.35 + uStrikeFlash * 1.85, 0.2, 2.8);
   float bioScale = 0.85 + uBiolumMult * 0.42 + uAuroraStrength * 0.28;
 
@@ -674,11 +654,6 @@ void main() {
     headEmission = mix(apexPrimary * 1.35, vec3(2.8, 2.9, 3.2), bulb * 0.72) * (0.65 + bulb * 2.8) * lureWave * (0.85 + huntHeat * 0.95);
   }
 
-  // Sonar camouflage reveal flare: electric diagnostic contour sweeps over the entire predator!
-  float sonarReveal = clamp(sonarWave * 1.65 + uSonarExcite * 0.95, 0.0, 1.9);
-  float contourGrid = smoothstep(0.65, 0.96, abs(sin(spineT * 75.0 - uTime * 8.0)));
-  vec3 sonarGlow = vec3(0.28, 2.25, 2.85) * sonarReveal * (rimSoft * 1.35 + contourGrid * 0.85 + seamMask * 1.15);
-
   // Strike-flash full-body bio-electric surge
   vec3 strikeGlow = apexHot * uStrikeFlash * (0.75 + fresnel * 1.85 + combMask * 1.5);
 
@@ -694,7 +669,6 @@ void main() {
              + combEmission
              + seamGlow
              + headEmission
-             + sonarGlow
              + strikeGlow;
 
   color = applyAerialDissolve(color, vWorldPos, V, 0.58, uBiomePresence);
@@ -722,7 +696,6 @@ uniform float uSpeedNorm;
 uniform float uLungeFactor;
 uniform float uStrikeFlash;
 uniform float uBankAngle;
-uniform float uSonarExcite;
 
 out vec3 vWorldPos;
 out vec3 vWorldNormal;
@@ -844,11 +817,6 @@ void main() {
 
   vec3 opticGlow = mix(strobeHot, vec3(3.1, 2.6, 1.8), 0.4) * opticMask * (1.35 + huntDrive * 1.45);
 
-  // Sonar camouflage reveal flash
-  float sonarWave = evalSonarWave(vWorldPos);
-  float sonarReveal = clamp(sonarWave * 1.65 + uSonarExcite * 0.95, 0.0, 1.9);
-  vec3 sonarGlow = vec3(0.32, 2.35, 2.95) * sonarReveal * (fresnel * 1.45 + razorTipMask * 1.15 + chevronBand * 0.85);
-
   vec3 boltDiff, boltSpec;
   evalLightning(vWorldPos, N, V, 86.0, 0.85, boltDiff, boltSpec);
 
@@ -859,8 +827,7 @@ void main() {
              + evalAuroraBounce(vWorldPos, N, V, 0.65)
              + evalCrystalSheen(vLocalPos, N, V, L, 1.10)
              + flankStrobe
-             + opticGlow
-             + sonarGlow;
+             + opticGlow;
 
   color = applyAerialDissolve(color, vWorldPos, V, 0.54, uBiomePresence);
   fragColor = vec4(sanitizeHdr(color), 1.0);
@@ -935,15 +902,13 @@ void main() {
   baseHue = mix(baseHue, uAuroraColorA * 1.15, uAuroraStrength * 0.35);
   baseHue = mix(baseHue, irid * 1.18, (uIridescence * 0.28 + uDiamondRain * 0.28) * (0.4 + 0.6 * uTrailStyle));
 
-  float sonarWave = evalSonarWave(vWorldPos);
   vec3 hotCoreCol = mix(baseHue, vec3(1.55, 1.62, 1.78), core * clamp(0.28 + energy * 0.30, 0.0, 0.65));
-  hotCoreCol = mix(hotCoreCol, vec3(0.42, 1.48, 1.85), clamp(sonarWave * 0.65, 0.0, 1.0));
 
   float dist = length(vWorldPos - cameraPosition);
   float distFade = exp(-dist * (0.00052 + uHazeAmount * 0.00038));
 
   float intensity = (core + halo) * lengthEnv * wispBreakup * energy * presence * distFade
-                  * (0.36 + uBiolumMult * 0.18 + sonarWave * 0.85);
+                  * (0.36 + uBiolumMult * 0.18);
 
   // Additive premultiplied HDR output (a = 0.0 -> zero cloud/sky darkening in HDRPipeline!)
   fragColor = vec4(sanitizeHdr(hotCoreCol * intensity), 0.0);

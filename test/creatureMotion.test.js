@@ -24,16 +24,35 @@ test('rounded colonies and small swimmers have finite unit normals even at close
 
 function member(x) {
   return {
-    group: new Group(), worldPos: new Vector3(x, 0, 0), baseScale: 60, sonarExcite: 0,
-    uniforms: { uScSignal: { value: 0 }, uScImpulse: { value: new Vector4(0, 0, 0, 0) } },
+    group: new Group(), worldPos: new Vector3(x, 0, 0), baseScale: 60,
+    uniforms: { uScSignal: { value: 0 }, uScRhythm: { value: 0 }, uScImpulse: { value: new Vector4(0, 0, 0, 0) } },
   };
 }
 
-test('a sonar response propagates once to nearby members and does not loop', () => {
+test('nearby colonies synchronize gradually while distant ones keep their own rhythm', () => {
+  const colony = new ColonyResponse(), isolated = new ColonyResponse();
+  const a = member(0), b = member(80), far = member(510), solo = member(510);
+  far.uniforms.uScPhase = { value: 1.02 };
+  solo.uniforms.uScPhase = { value: 1.02 };
+  for (const actor of [a, b, far]) colony.add(actor);
+  isolated.add(solo);
+  let early = 0, late = 0;
+  for (let i = 0; i < 840; ++i) {
+    colony.update(1 / 60, i / 60, null, []);
+    isolated.update(1 / 60, i / 60, null, []);
+    const delta = Math.abs(a.uniforms.uScRhythm.value - b.uniforms.uScRhythm.value);
+    if (i < 240) early += delta;
+    if (i >= 600) late += delta;
+    assert.equal(far.uniforms.uScRhythm.value, solo.uniforms.uScRhythm.value);
+  }
+  assert.ok(early > 10 && late < early * 0.35);
+});
+
+test('an ambient signal propagates once to nearby members and does not loop', () => {
   const colony = new ColonyResponse();
   const a = member(0), b = member(95), c = member(320);
   for (const actor of [a, b, c]) colony.add(actor);
-  a.sonarExcite = 1;
+  colony.signal(a, 0);
   colony.update(1 / 60, 0, null, []);
   colony.update(1 / 60, 0.38, null, []);
   assert.equal(a.uniforms.uScSignal.value, 1);
@@ -71,6 +90,7 @@ test('wake follows the visible animal and resets on a wrap instead of crossing t
     weather.trackWake(1 / 60, lead);
   }
   assert.ok(weather.wakeFlow.z > 0.9 && weather.wakeFlow.w > 0.8);
+  assert.ok(weather.wakeLight.z > 0);
   lead.point.z += 1600;
   weather.trackWake(1 / 60, lead);
   assert.ok(weather.wakeFlow.w < 0.06);

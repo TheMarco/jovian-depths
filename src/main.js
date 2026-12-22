@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { DEFAULT_CLOUD_COVER, DEFAULT_CLOUD_HEIGHT } from './world/cloudCover.js';
 import { createCloudVolumeTextures } from './world/noiseTextures.js';
 import { BIOMES, BiomeDirector } from './world/biomes.js';
 import { HDRPipeline, QUALITY_PRESETS } from './rendering/HDRPipeline.js';
@@ -19,6 +20,7 @@ const _sunPos = new THREE.Vector3();
 const _rimPos = new THREE.Vector3();
 const _vortexForce = new THREE.Vector3();
 const _cloudProbePos = new THREE.Vector3();
+const _strikePos = new THREE.Vector3();
 const _vistaFwd = new THREE.Vector3();
 const _vistaPos = new THREE.Vector3();
 const _eclipseDir = new THREE.Vector3(0.36, 0.34, -0.87).normalize();
@@ -192,6 +194,8 @@ function init() {
   const settings = {
     stormSlider: 0.45,
     densityMultiplier: 1.0,
+    cloudCover: DEFAULT_CLOUD_COVER,
+    cloudHeight: DEFAULT_CLOUD_HEIGHT,
     turbulenceMultiplier: 1.0,
     fxMultiplier: 1.0,
     windMultiplier: 1.0,
@@ -220,12 +224,11 @@ function init() {
 
   let elapsed = 0;
   let lastFrameMs = performance.now();
-  let lastEcoResult = { nearbyBioCount: 14, nearestCreaturePos: null, sonarResponse: false };
+  let lastEcoResult = { nearbyBioCount: 14 };
   let lastMenagerieResult = {
     nearbyBioCount: 0,
     probeDistance: 9999,
     probePos: null,
-    probeSonarReply: false,
     probeBeaconPulse: 0,
   };
   let lastHuntResult = { nearbyBioCount: 0, activeHuntCount: 0, huntStrikeEvent: null };
@@ -235,7 +238,6 @@ function init() {
     lightningFlash: 0,
     newBoltEvent: null,
     newBolideEvent: null,
-    sonar: { origin: new THREE.Vector3(), radius: 0, strength: 0, active: false },
     auroraPulse: 0,
   };
   let nextAmbientSignalTime = 9.0;
@@ -315,7 +317,12 @@ function init() {
       weather, effectiveStorm,
       turbulenceMultiplier: settings.turbulenceMultiplier,
       densityMultiplier: settings.densityMultiplier,
+      cloudCover: settings.cloudCover,
+      cloudHeight: settings.cloudHeight,
     });
+
+  // Strength of the drifting cloud front at a point near the camera.
+  const frontNear = (pos) => pipeline.frontStrength(pos.x + flight.worldOffset.x, pos.z + flight.worldOffset.z);
 
   let hud = null;
   const flight = new FlightController(camera, canvas, {
@@ -324,6 +331,12 @@ function init() {
       hud?.setAutopilotState(isAutopilot);
     },
   });
+
+  // Lightning may only leave from, and land in, the clouds that are really there.
+  stormSystem.strikes.cloudAt = (pos) => sampleCloudAt(_strikePos.copy(pos).add(flight.worldOffset), biomeDirector.current,
+    computeEffectiveStorm(settings.stormSlider, biomeDirector.current.stormChance));
+
+  encounters.cloudAt = stormSystem.strikes.cloudAt;
 
   // Custom materials read their own incident light. Bind their color uniforms
   // once so deep dives and eclipses affect them just like the scene lights.
@@ -407,18 +420,10 @@ function init() {
     }
   };
 
-  const triggerSonarAction = () => {
-    stormSystem.triggerSonar(camera.position, flight.forward);
-    hud?.pulseSonarIndicator();
-    const totalBio =
-      (lastEcoResult.nearbyBioCount || 0) +
-      (lastHuntResult.nearbyBioCount || 0) +
-      (lastMenagerieResult.nearbyBioCount || 0);
-    audio.playSonar(totalBio || 6);
-  };
-
   const triggerLightningAction = () => {
-    const evt = stormSystem.triggerSuperbolt(camera.position, flight.forward, biomeDirector.current);
+    // With no cloud of our own in reach, the storm on the horizon answers.
+    const evt = stormSystem.triggerSuperbolt(camera.position, flight.forward, biomeDirector.current)
+      ?? pipeline.strikeFarStorm(flight.forward);
     if (evt) {
       audio.playThunder(evt);
     }
@@ -536,7 +541,6 @@ function init() {
 
     currentVistaIndex = targetIdx;
     const vista = SCENIC_VISTAS[targetIdx];
-    encounters.vista(vista.stageAliens);
     const instant = Boolean(opts.instant);
     const biomeIdx = BIOMES[vista.biomeIndex] ? vista.biomeIndex : Math.min(vista.biomeIndex, BIOMES.length - 1);
 
@@ -614,12 +618,12 @@ function init() {
     }
     if (vista.stageProbe) {
       scenarioMenagerie.stageProbeVista(_vistaPos, _vistaFwd);
-      audio.playProbeTelemetry({ pan: 0.28, distance: 78, isSonarReply: false });
+      audio.playProbeTelemetry({ pan: 0.28, distance: 78 });
       nextProbeTelemetryTime = elapsed + 10.5;
     }
-    if (vista.stageAliens) {
-      scenarioMenagerie.stageAlienVista(_vistaPos, _vistaFwd, camera.aspect);
-    }
+    encounters.vista(vista.stageAliens ? scenarioMenagerie.stageAlienVista(_vistaPos, _vistaFwd, camera.aspect, instant) : []);
+    if (instant) encounters.firstFrame = true;
+    else if (vista.stageAliens) flight.linger = flight.vistaHoldTimer = 11; // hover while they fly in
     if (typeof vista.triggerEclipse === 'number') {
       triggerEclipseAction({ instant: true, amount: vista.triggerEclipse, peak: 0.96, duration: 38.0 });
     } else if (instant && eclipseState.active) {
@@ -672,7 +676,6 @@ function init() {
       if (audio.isEnabled()) audio.setEnabled(false);
       hud.setAudioState(false);
     },
-    onTriggerSonar: triggerSonarAction,
     onToggleAutopilot: () => {
       const next = flight.toggleAutopilot();
       hud.setAutopilotState(next);
@@ -709,6 +712,12 @@ function init() {
     },
     onDensityChange: (v) => {
       settings.densityMultiplier = v;
+    },
+    onCoverChange: (v) => {
+      settings.cloudCover = v;
+    },
+    onHeightChange: (v) => {
+      settings.cloudHeight = v;
     },
     onPrecipitationChange: (value) => { weather.mode = value; },
     onTurbulenceChange: (v) => {
@@ -790,9 +799,6 @@ function init() {
     },
     triggerLightning() {
       return triggerLightningAction();
-    },
-    triggerSonar() {
-      triggerSonarAction();
     },
     signalColony,
     triggerWhaleCall: signalColony, // Compatibility for existing cinema scripts.
@@ -1023,7 +1029,6 @@ function init() {
         activeBoltCount: lastStormResult.activeBolts?.length || 0,
         auroraPulse: lastStormResult.auroraPulse || 0,
         eclipseAmount: Number(eclipseState.amount.toFixed(3)),
-        sonarActive: Boolean(lastStormResult.sonar?.active),
         nearbyBioCount: totalBio,
         activeHuntCount: lastHuntResult.activeHuntCount || 0,
         menagerieLoadedCount: scenarioMenagerie.getLoadedCount(),
@@ -1080,10 +1085,18 @@ function init() {
         turbulence: settings.turbulenceMultiplier,
         windMultiplier: settings.windMultiplier,
         showcaseTarget,
+        clearance: encounters.clearance,
         sunDir: biomeDirector.current.sunDir,
         vortexForce: _vortexForce,
         cameraCloudDensity,
       });
+      // The predators detect a wrapped origin from the camera step. Everything
+      // else that owns world positions follows it here, before it is updated.
+      if (flight.lastOriginShift.lengthSq() > 0) {
+        for (const system of [ecosystem, scenarioMenagerie, encounters, stormSystem, vortexSystem, weather]) {
+          system.shiftOrigin(flight.lastOriginShift);
+        }
+      }
 
       // 3. Update infinite 3D procedural biome blending, live Galilean Eclipse & local cloud density
       const altitudeY = flight.worldPosition.y;
@@ -1094,7 +1107,7 @@ function init() {
       const rawCloudDensity = sampleCloudAt(flight.worldPosition, biome, effectiveStorm);
       cameraCloudDensity += (rawCloudDensity - cameraCloudDensity) * (1.0 - Math.exp(-dt * 4.5));
 
-      // 4. Update atmospheric storms, meteor bolides, sprites/jets, diamond rain, virga, vapor wisps, sonar & particles
+      // 4. Update atmospheric storms, meteor bolides, sprites/jets, diamond rain, virga, vapor wisps & particles
       lastStormResult = stormSystem.update(
         dt,
         elapsed,
@@ -1114,6 +1127,8 @@ function init() {
 
       const auroraPulse = lastStormResult.auroraPulse || 0;
 
+      const farThunder = pipeline.updateFarStorms(dt, effectiveStorm, flight.forward);
+      if (farThunder) audio.playThunder(farThunder);
       if (lastStormResult.newBoltEvent) {
         audio.playThunder(lastStormResult.newBoltEvent);
       }
@@ -1130,7 +1145,8 @@ function init() {
         effectiveStorm,
         settings.windMultiplier,
         settings.fxMultiplier,
-        lastStormResult.activeBolts
+        lastStormResult.activeBolts,
+        frontNear
       ) || lastVortexResult;
 
       // 5. Update colossal Jovian ecosystem, Scenario 3D Hero Menagerie (GLBs + Galileo Probe) & Hunters vs Prey
@@ -1140,7 +1156,6 @@ function init() {
         elapsed,
         camera.position,
         biome,
-        lastStormResult.sonar,
         effectiveStorm,
         settings.biolumMultiplier,
         lastStormResult.activeBolts,
@@ -1157,7 +1172,6 @@ function init() {
         elapsed,
         camera.position,
         biome,
-        lastStormResult.sonar,
         effectiveStorm,
         settings.biolumMultiplier,
         lastStormResult.activeBolts,
@@ -1193,14 +1207,13 @@ function init() {
         elapsed,
         camera.position,
         biome,
-        lastStormResult.sonar,
         effectiveStorm,
         settings.biolumMultiplier,
         lastStormResult.activeBolts,
         flight.forward,
         weather
       ) || lastHuntResult;
-      encounters.update(camera, dt, effectiveStorm, eclipseAmount, lastStormResult.sonar?.active);
+      encounters.update(camera, dt, effectiveStorm, eclipseAmount);
       weather.trackWake(dt, encounters.lead);
 
       if (lastHuntResult.huntStrikeEvent) {
@@ -1212,18 +1225,14 @@ function init() {
         });
       }
 
-      // Derelict Descent Probe spatial vintage radio telemetry & Sonar answer-back
-      if (lastMenagerieResult.probeSonarReply && lastMenagerieResult.probePos) {
-        const { distance, pan } = computeSpatialPanAndDist(lastMenagerieResult.probePos, camera);
-        audio.playProbeTelemetry({ pan, distance, isSonarReply: true });
-        nextProbeTelemetryTime = elapsed + 8.5 + Math.random() * 4.5;
-      } else if (
+      // Occasional radio telemetry from the nearby descent probe.
+      if (
         lastMenagerieResult.probeDistance < 240 &&
         lastMenagerieResult.probePos &&
         elapsed >= nextProbeTelemetryTime
       ) {
         const { distance, pan } = computeSpatialPanAndDist(lastMenagerieResult.probePos, camera);
-        audio.playProbeTelemetry({ pan, distance, isSonarReply: false });
+        audio.playProbeTelemetry({ pan, distance });
         nextProbeTelemetryTime = elapsed + 9.0 + Math.random() * 5.0;
       }
 
@@ -1232,11 +1241,8 @@ function init() {
         (lastHuntResult.nearbyBioCount || 0) +
         (lastMenagerieResult.nearbyBioCount || 0);
 
-      // Sonar responses and ambient signals from nearby colonies.
-      if (lastEcoResult.sonarResponse) {
-        const { distance, pan } = computeSpatialPanAndDist(lastEcoResult.nearestCreaturePos, camera);
-        audio.playResonance({ pan, distance, sizeScale: 1.15, manual: false });
-      } else if (elapsed >= nextAmbientSignalTime && encounters.showcaseTarget) {
+      // Ambient signals from nearby colonies.
+      if (elapsed >= nextAmbientSignalTime && encounters.showcaseTarget) {
         const { distance, pan } = computeSpatialPanAndDist(encounters.showcaseTarget, camera);
         if (distance < 380) {
           const source = encounters.lead.actor;
@@ -1279,9 +1285,13 @@ function init() {
         time: elapsed,
         biome,
         weather,
+        probe: scenarioMenagerie.probe,
+        biolumMultiplier: settings.biolumMultiplier,
         worldOffset: flight.worldOffset,
         altitudeY,
         densityMultiplier: settings.densityMultiplier,
+        cloudCover: settings.cloudCover,
+        cloudHeight: settings.cloudHeight,
         turbulenceMultiplier: settings.turbulenceMultiplier,
         fxMultiplier: settings.fxMultiplier,
         auroraPulse,
@@ -1292,7 +1302,6 @@ function init() {
         cameraCloudDensity,
         activeBolts: lastStormResult.activeBolts || [],
         boltLightVolume: stormSystem.boltLightVolume,
-        sonar: lastStormResult.sonar || { origin: camera.position, radius: 0, strength: 0 },
         exposure: settings.exposure,
         bloomStrength: settings.bloomStrength,
         boostAmount: flight.boostAmount,
@@ -1372,6 +1381,7 @@ function init() {
         weather
       ) || lastStormResult;
 
+      pipeline.updateFarStorms(dt, effectiveStorm, flight.forward);
       const auroraPulse = lastStormResult.auroraPulse || 0;
 
       lastVortexResult = vortexSystem.update(
@@ -1382,7 +1392,8 @@ function init() {
         effectiveStorm,
         settings.windMultiplier,
         settings.fxMultiplier,
-        lastStormResult.activeBolts
+        lastStormResult.activeBolts,
+        frontNear
       ) || lastVortexResult;
 
       lastEcoResult = ecosystem.update(
@@ -1390,7 +1401,6 @@ function init() {
         elapsed,
         camera.position,
         biome,
-        lastStormResult.sonar,
         effectiveStorm,
         settings.biolumMultiplier,
         lastStormResult.activeBolts,
@@ -1402,7 +1412,6 @@ function init() {
         elapsed,
         camera.position,
         biome,
-        lastStormResult.sonar,
         effectiveStorm,
         settings.biolumMultiplier,
         lastStormResult.activeBolts,
@@ -1415,14 +1424,13 @@ function init() {
         elapsed,
         camera.position,
         biome,
-        lastStormResult.sonar,
         effectiveStorm,
         settings.biolumMultiplier,
         lastStormResult.activeBolts,
         flight.forward,
         weather
       ) || lastHuntResult;
-      encounters.update(camera, dt, effectiveStorm, eclipseAmount, lastStormResult.sonar?.active);
+      encounters.update(camera, dt, effectiveStorm, eclipseAmount);
       weather.trackWake(dt, encounters.lead);
 
       syncSceneLights(biome, effectiveStorm, lastStormResult.activeBolts, auroraPulse, altitudeY, eclipseAmount);
@@ -1431,9 +1439,13 @@ function init() {
         time: elapsed,
         biome,
         weather,
+        probe: scenarioMenagerie.probe,
+        biolumMultiplier: settings.biolumMultiplier,
         worldOffset: flight.worldOffset,
         altitudeY,
         densityMultiplier: settings.densityMultiplier,
+        cloudCover: settings.cloudCover,
+        cloudHeight: settings.cloudHeight,
         turbulenceMultiplier: settings.turbulenceMultiplier,
         fxMultiplier: settings.fxMultiplier,
         auroraPulse,
@@ -1444,11 +1456,11 @@ function init() {
         cameraCloudDensity,
         activeBolts: lastStormResult.activeBolts || [],
         boltLightVolume: stormSystem.boltLightVolume,
-        sonar: lastStormResult.sonar || { origin: camera.position, radius: 0, strength: 0 },
         exposure: settings.exposure,
         bloomStrength: settings.bloomStrength,
         boostAmount: flight.boostAmount,
         lightningFlash: lastStormResult.lightningFlash || 0,
+        captureMode: true,
       });
       return { elapsed, cameraCloudDensity, eclipseAmount };
     };
@@ -1458,6 +1470,7 @@ function init() {
         return {
           loadedCount: scenarioMenagerie.getLoadedCount(),
           ready: scenarioMenagerie.getLoadedCount() >= 4,
+          skyReady: pipeline.paintedSky.settled,
           width: renderer.domElement.width,
           height: renderer.domElement.height,
         };
@@ -1566,8 +1579,8 @@ function init() {
         return scenarioMenagerie.stageProbeVista(camera.position, flight.forward);
       },
       stageAlienVista() {
-        encounters.vista(true);
-        scenarioMenagerie.stageAlienVista(camera.position, flight.forward, camera.aspect);
+        encounters.vista(scenarioMenagerie.stageAlienVista(camera.position, flight.forward, camera.aspect, true));
+        encounters.firstFrame = true;
       },
       stageLeviathanAt(posArr, yawRad = 0) {
         if (!scenarioMenagerie.crowns.length) return false;
@@ -1599,9 +1612,6 @@ function init() {
       getSpecimenPose(kind) {
         return scenarioMenagerie.getSpecimenPose(kind);
       },
-      triggerSonar() {
-        stormSystem.triggerSonar(camera.position, flight.forward);
-      },
       triggerBolide() {
         return stormSystem.triggerBolide(camera.position, flight.forward, biomeDirector.current);
       },
@@ -1621,6 +1631,7 @@ function init() {
       spawnTornado() {
         return vortexSystem.spawnShowcaseVortex(camera.position, flight.forward);
       },
+      strikeFarStorm: () => pipeline.strikeFarStorm(flight.forward),
       step: cinemaStep,
       async stepAndUpload(dtSec, ingestUrl) {
         cinemaStep(dtSec);

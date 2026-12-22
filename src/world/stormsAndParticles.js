@@ -1,10 +1,11 @@
 import * as THREE from 'three';
+import { StrikeFinder } from './strikeFinder.js';
 import { LIGHTNING_OCCLUSION_VERT } from '../shaders/volumetricClouds.js';
 import { bakeBoltLight, createBoltLightVolume } from './boltLightVolume.js';
 
 /**
  * V2 Jovian Atmospheric Storms, HDR Multi-Branch Lightning Superbolts,
- * NASA-Juno Red Sprites & Blue Jets, Interactive 3D Bioluminescent Sonar Shell,
+ * NASA-Juno Red Sprites & Blue Jets,
  * Glittering Prismatic Diamond Rain Cascades, Diagonal Ammonia Virga Curtains,
  * Distant mist and Infinite 3D GPU Micro-Ecology.
  *
@@ -52,9 +53,6 @@ const FOGBANK_BOX_SIZE = 512.0; // Exact divisor of 4096 (8x) — colossal 115m�
 const THERMAL_PLUME_COUNT = 20;
 const THERMAL_BOX_SIZE = 4096.0 / 6.0; // ~682.67m wide horizontal wrap (exact divisor of 4096)
 const THERMAL_Y_SPAN = 185.0;          // Wraps strictly below camera in y ∈ [-235m, -50m]
-
-const SONAR_DURATION = 4.2;
-const SONAR_MAX_RADIUS = 950.0;
 
 // ---------------------------------------------------------------------------
 // Fast Math Helpers
@@ -611,172 +609,6 @@ void main() {
 `;
 
 // ---------------------------------------------------------------------------
-// GLSL3 Shaders — 3. Expanding 3D Bioluminescent Sonar Shell & Filament Rings
-// ---------------------------------------------------------------------------
-
-const SONAR_SHELL_VERT = /* glsl */ `
-uniform float uTime;
-uniform float uRadius;
-uniform float uProgress;
-
-out vec3 vWorldPos;
-out vec3 vWorldNormal;
-out vec3 vLocalDir;
-
-void main() {
-  vec3 dir = normalize(position);
-  vLocalDir = dir;
-
-  float wave1 = sin(dir.x * 9.0 + dir.y * 7.0 - uTime * 3.4);
-  float wave2 = cos(dir.z * 8.0 - dir.y * 6.0 + uTime * 2.7);
-  float displace = (wave1 * wave2) * 0.012 * (0.35 + 0.65 * uProgress);
-
-  vec3 displaced = position * (1.0 + displace);
-  vec4 world = modelMatrix * vec4(displaced, 1.0);
-  vWorldPos = world.xyz;
-  vWorldNormal = normalize(mat3(modelMatrix) * dir);
-
-  gl_Position = projectionMatrix * viewMatrix * world;
-}
-`;
-
-const SONAR_SHELL_FRAG = /* glsl */ `
-precision highp float;
-
-in vec3 vWorldPos;
-in vec3 vWorldNormal;
-in vec3 vLocalDir;
-
-uniform float uTime;
-uniform float uStrength;
-uniform float uProgress;
-uniform vec3 uForwardDir;
-
-layout(location = 0) out vec4 fragColor;
-
-float organicCaustics(vec3 p, float t) {
-  float w1 = sin(p.x * 13.0 + sin(p.y * 8.0 + t * 1.9) * 1.4 + t * 2.1);
-  float w2 = sin(p.y * 15.0 + cos(p.z * 10.0 - t * 1.6) * 1.3 - t * 1.7);
-  float w3 = sin((p.z + p.x) * 12.0 + sin(p.y * 9.0 - t * 2.3) * 1.2 + t * 1.4);
-  float interference = abs(w1 + w2 + w3) * 0.3333;
-  float ridge = pow(max(1e-5, 1.0 - clamp(interference, 0.0, 1.0)), 6.5);
-  float fine = pow(max(1e-5, 0.5 + 0.5 * sin((p.x - p.z) * 28.0 + w1 * 2.5 - t * 3.2)), 7.5) * 0.42;
-  return ridge + fine;
-}
-
-void main() {
-  if (uStrength <= 0.002) discard;
-
-  vec3 toCam = cameraPosition - vWorldPos;
-  float camDist = length(toCam);
-  vec3 V = toCam / max(camDist, 0.001);
-  vec3 N = normalize(vWorldNormal);
-
-  float nearFade = smoothstep(10.0, 48.0, camDist);
-
-  float ndv = abs(dot(N, V));
-  float oneMinusNdv = max(1e-5, 1.0 - ndv);
-  float fresnel = pow(oneMinusNdv, 3.2);
-  float outerRim = pow(oneMinusNdv, 6.0);
-
-  vec3 dirN = normalize(vLocalDir);
-  vec3 fwdN = normalize(uForwardDir);
-  float fwdAlign = dot(dirN, fwdN);
-
-  float targetAlign = mix(0.96, 0.72, smoothstep(0.0, 0.85, uProgress));
-  float leadDelta = (fwdAlign - targetAlign) / 0.055;
-  float midDelta = (fwdAlign - (targetAlign - 0.14)) / 0.095;
-  float leadCrest = exp(-(leadDelta * leadDelta)) * 0.85;
-  float midShell = exp(-(midDelta * midDelta)) * 0.42;
-  float domeMask = smoothstep(0.32, 0.98, fwdAlign) * (0.18 + 0.82 * (1.0 - smoothstep(0.84, 1.0, fwdAlign)));
-
-  float caustics = organicCaustics(dirN, uTime);
-  float latRipple = 0.65 + 0.35 * sin(fwdAlign * 48.0 - uTime * 9.5);
-  float causticField = domeMask * (0.04 + 0.96 * caustics)
-                     + leadCrest * (0.22 + 0.95 * caustics)
-                     + midShell * caustics * 0.62;
-  float filament = (fresnel * (0.32 + 1.15 * caustics) + causticField * 0.52) * latRipple;
-
-  vec3 cyanBase = vec3(0.05, 0.95, 1.48);
-  vec3 aquaCrest = vec3(0.38, 1.85, 2.25);
-  vec3 violetEdge = vec3(0.28, 0.55, 1.85);
-
-  vec3 col = mix(cyanBase, violetEdge, clamp(outerRim * 0.6 + midShell * 0.3, 0.0, 1.0));
-  col = mix(col, aquaCrest, clamp(caustics * 0.65 + leadCrest * 0.45 + outerRim * 0.3, 0.0, 1.0));
-
-  float distFade = exp(-camDist * 0.00095);
-  vec3 hdr = col * filament * uStrength * nearFade * distFade * 0.38;
-
-  fragColor = vec4(hdr, 0.0);
-}
-`;
-
-const SONAR_RING_VERT = /* glsl */ `
-uniform float uTime;
-uniform float uRingRadius;
-uniform float uRingThickness;
-
-out vec2 vUv;
-out float vCamDist;
-
-void main() {
-  float theta = uv.x * 6.28318530718;
-  float radialSide = position.z;
-
-  float wobble = sin(theta * 6.0 - uTime * 3.8) * 0.028 + cos(theta * 11.0 + uTime * 2.5) * 0.014;
-  float r = uRingRadius * (1.0 + wobble) + radialSide * uRingThickness;
-  float zWave = sin(theta * 5.0 + uTime * 4.2) * uRingThickness * 0.45;
-
-  vec3 localPos = vec3(position.x * r, position.y * r, zWave);
-  vec4 worldPos = modelMatrix * vec4(localPos, 1.0);
-
-  vUv = uv;
-  vCamDist = length(cameraPosition - worldPos.xyz);
-
-  gl_Position = projectionMatrix * viewMatrix * worldPos;
-}
-`;
-
-const SONAR_RING_FRAG = /* glsl */ `
-precision highp float;
-
-in vec2 vUv;
-in float vCamDist;
-
-uniform float uTime;
-uniform float uStrength;
-uniform float uOpacityScale;
-
-layout(location = 0) out vec4 fragColor;
-
-void main() {
-  if (uStrength <= 0.002) discard;
-
-  float radial = abs(vUv.y * 2.0 - 1.0);
-  if (radial >= 1.0) discard;
-
-  float theta = vUv.x * 6.28318530718;
-  float waveShift = sin(theta * 8.0 - uTime * 4.5) * 0.14;
-  float rCore = (radial - abs(waveShift)) * 7.8;
-  float rSec = (radial + abs(waveShift) * 0.7) * 9.2;
-  float coreRibbon = exp(-(rCore * rCore));
-  float secondStrand = exp(-(rSec * rSec)) * 0.45;
-  float outerHalo = exp(-radial * radial * 5.4) * smoothstep(1.0, 0.08, radial);
-
-  float shimmer = 0.62 + 0.38 * sin(theta * 14.0 + uTime * 6.2) * cos(theta * 5.0 - uTime * 3.1);
-  float nearFade = smoothstep(5.0, 26.0, vCamDist);
-  float distFade = exp(-vCamDist * 0.00115);
-
-  vec3 aqua = vec3(0.08, 1.18, 1.68);
-  vec3 crest = vec3(0.55, 2.05, 2.38);
-  vec3 col = mix(aqua, crest, clamp(coreRibbon * 0.68, 0.0, 1.0));
-
-  vec3 hdr = col * (coreRibbon * 0.78 + secondStrand * 0.45 + outerHalo * 0.14) * shimmer * uStrength * uOpacityScale * nearFade * distFade;
-  fragColor = vec4(hdr, 0.0);
-}
-`;
-
-// ---------------------------------------------------------------------------
 // GLSL3 Shaders — 4. Infinite 3D Bioluminescent Spores ("Sagan Sinkers")
 // ---------------------------------------------------------------------------
 
@@ -792,15 +624,10 @@ uniform float uBoxSize;
 uniform float uBiolumBoost;
 uniform float uSuspension;
 
-uniform vec3 uSonarOrigin;
-uniform float uSonarRadius;
-uniform float uSonarStrength;
-
 out vec2 vUv;
 out float vAlpha;
 out float vSpecies;
 out float vPulse;
-out float vSonarExcite;
 
 void main() {
   float halfBox = uBoxSize * 0.5;
@@ -821,31 +648,19 @@ void main() {
   float dist = length(rel);
   float radFade = 1.0 - smoothstep(halfBox * 0.58, halfBox * 1.02, dist);
   float nearFade = smoothstep(2.2, 8.5, dist);
-  // Thin out the same motes gradually as the front passes. A sonar pulse
-  // can still light up the otherwise invisible suspended particles nearby.
   float suspended = smoothstep(phase - 0.12, phase + 0.12, uSuspension);
   float alpha = edgeFade * radFade * nearFade;
 
   // Vertex-cull behind-camera or faded particles (keeps 4,400 living motes locked at 60 FPS!)
   float viewZ = (viewMatrix * vec4(worldPos, 1.0)).z;
-  if (viewZ > 4.0 || alpha < 0.005 || (suspended == 0.0 && uSonarStrength <= 0.005)) {
+  if (viewZ > 4.0 || alpha < 0.005 || suspended == 0.0) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     vAlpha = 0.0;
     return;
   }
 
-  float sonarExcite = 0.0;
-  if (uSonarStrength > 0.005) {
-    float distToSonar = length(worldPos - uSonarOrigin);
-    float delta = distToSonar - uSonarRadius;
-    float dNorm = delta / 24.0;
-    float waveFront = exp(-(dNorm * dNorm));
-    float wake = smoothstep(-135.0, -10.0, delta) * (1.0 - smoothstep(-10.0, 20.0, delta)) * 0.68;
-    sonarExcite = max(waveFront, wake) * uSonarStrength;
-  }
-
   float pulse = 0.45 + 0.55 * sin(uTime * (1.1 + freq * 1.8) + phase * 25.1327);
-  float size = aProps.x * (0.85 + 0.25 * pulse + sonarExcite * 0.58);
+  float size = aProps.x * (0.85 + 0.25 * pulse);
   size = max(size, dist * 0.0026);
 
   vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
@@ -853,10 +668,9 @@ void main() {
   vec3 quadWorld = worldPos + (camRight * position.x + camUp * position.y) * size;
 
   vUv = position.xy * 2.0;
-  vAlpha = alpha * max(suspended, min(sonarExcite, 1.0));
+  vAlpha = alpha * suspended;
   vSpecies = aProps.z;
   vPulse = pulse;
-  vSonarExcite = sonarExcite;
 
   gl_Position = projectionMatrix * viewMatrix * vec4(quadWorld, 1.0);
 }
@@ -869,7 +683,6 @@ in vec2 vUv;
 in float vAlpha;
 in float vSpecies;
 in float vPulse;
-in float vSonarExcite;
 
 uniform float uBiolumBoost;
 uniform float uLightningFlash;
@@ -915,13 +728,12 @@ void main() {
   // Gently harmonize a fraction of spores with biome accent
   baseCol = mix(baseCol, uAccentColor * 2.1, uAccentMix * 0.26);
 
-  vec3 sonarCol = mix(vec3(0.18, 2.25, 2.85), vec3(2.45, 2.15, 0.95), step(0.55, vSpecies) * 0.45);
-  vec3 col = mix(baseCol, sonarCol, clamp(vSonarExcite * 0.80, 0.0, 1.0));
+  vec3 col = baseCol;
   col += uLightningColor * uLightningFlash * 0.45;
 
   float emberPulse = mix(1.0, 0.55 + 0.95 * vPulse * vPulse, clamp(uParticleProfile.y, 0.0, 1.0));
   float bioScale = clamp(uBiolumBoost, 0.0, 2.6);
-  float intensity = (0.40 + 0.60 * vPulse) * bioScale * emberPulse * (1.0 + vSonarExcite * 2.15);
+  float intensity = (0.40 + 0.60 * vPulse) * bioScale * emberPulse;
   vec3 hdr = col * (core * 1.38 + aura * 0.40) * intensity * vAlpha;
   if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
   hdr = clamp(hdr, vec3(0.0), vec3(14.0));
@@ -958,15 +770,10 @@ uniform float uAirVisibility;
 uniform float uGlintBoost;
 uniform vec3 uSunDir;
 
-uniform vec3 uSonarOrigin;
-uniform float uSonarRadius;
-uniform float uSonarStrength;
-
 out vec2 vUv;
 out float vAlpha;
 out float vKind;
 out float vSpeedFactor;
-out float vSonarHit;
 out float vGlint;
 
 void main() {
@@ -1074,17 +881,10 @@ void main() {
     + streakDir * (position.x * 2.0 * finalHalfLen)
     + sideDir * (position.y * 2.0 * halfWidth);
 
-  float sonarHit = 0.0;
-  if (uSonarStrength > 0.005) {
-    float dSonar = (length(worldPos - uSonarOrigin) - uSonarRadius) / 28.0;
-    sonarHit = exp(-(dSonar * dSonar)) * uSonarStrength;
-  }
-
   vUv = position.xy * 2.0;
   vAlpha = alpha;
   vKind = aProps.z;
   vSpeedFactor = clamp(speedNorm * 0.6 + uBoostAmount * 0.75 + rainPull * 0.45, 0.0, 1.8);
-  vSonarHit = sonarHit;
   vGlint = glint;
 
   gl_Position = projectionMatrix * viewMatrix * vec4(quadWorld, 1.0);
@@ -1098,7 +898,6 @@ in vec2 vUv;
 in float vAlpha;
 in float vKind;
 in float vSpeedFactor;
-in float vSonarHit;
 in float vGlint;
 
 uniform vec3 uCloudLit;
@@ -1151,7 +950,6 @@ void main() {
   col = mix(col, vec3(0.78, 1.48, 1.98) + split * vec3(0.92, 0.58, 0.36), rain.y);
   col = mix(col, mix(vec3(2.3, 0.21, 0.08), vec3(1.45, 0.48, 2.3), vKind), rain.z);
   col += uLightningColor * (uLightningFlash * (1.2 + vKind * 1.1));
-  col += vec3(0.32, 1.55, 2.05) * vSonarHit * 0.95;
 
   // Crisp pinpoint sunlit golden-white / volcanic cinder / ice-crystal sparkle
   float glintCore = exp(-r2 * 16.0);
@@ -1185,16 +983,11 @@ uniform float uBoxSize;
 uniform float uDiamondAmount;
 uniform float uLightningFlash;
 
-uniform vec3 uSonarOrigin;
-uniform float uSonarRadius;
-uniform float uSonarStrength;
-
 out vec2 vUv;
 out float vAlpha;
 out float vGlint;
 out float vPrismPhase;
 out float vSpinAngle;
-out float vSonarHit;
 
 void main() {
   float halfBox = uBoxSize * 0.5;
@@ -1225,14 +1018,8 @@ void main() {
   float secondFacet = pow(max(1e-5, abs(cos(spinAngle * 1.618 + aProps.w * 6.283))), 14.0) * 0.85;
   float glint = clamp(0.14 + max(sharpFlash, secondFacet) * 1.35 + uLightningFlash * 0.75, 0.0, 2.2);
 
-  float sonarHit = 0.0;
-  if (uSonarStrength > 0.005) {
-    float dSonar = (length(worldPos - uSonarOrigin) - uSonarRadius) / 32.0;
-    sonarHit = exp(-(dSonar * dSonar)) * uSonarStrength;
-  }
-
   // Faceted star flare expands slightly right at the peak of each specular diamond flash
-  float size = aProps.x * (0.75 + 0.95 * sharpFlash + sonarHit * 0.75);
+  float size = aProps.x * (0.75 + 0.95 * sharpFlash);
   size = max(size, dist * (0.0024 + 0.0038 * sharpFlash));
 
   // Rotate billboard smoothly in screen plane so tumbling diamond facets visibly sparkle
@@ -1249,7 +1036,6 @@ void main() {
   vGlint = glint;
   vPrismPhase = aProps.w * 6.28318 + spinAngle * 0.35;
   vSpinAngle = spinAngle;
-  vSonarHit = sonarHit;
 
   gl_Position = projectionMatrix * viewMatrix * vec4(quadWorld, 1.0);
 }
@@ -1263,7 +1049,6 @@ in float vAlpha;
 in float vGlint;
 in float vPrismPhase;
 in float vSpinAngle;
-in float vSonarHit;
 
 uniform vec3 uSunColor;
 uniform vec3 uAccentColor;
@@ -1303,9 +1088,8 @@ void main() {
     iceCore * (core * 2.2 + lozenge * 1.35) * (0.45 + vGlint * 1.65) +
     spikeCol * starSpikes * 2.35;
 
-  // Lightning & Sonar supercharge diamond reflections across the whole cavern
+  // Lightning supercharges diamond reflections across the whole cavern
   hdr += uLightningColor * (core + starSpikes) * uLightningFlash * 2.4;
-  hdr += vec3(0.35, 2.25, 2.85) * (core + starSpikes * 0.8) * vSonarHit * 2.1;
 
   fragColor = vec4(hdr * vAlpha, 0.0);
 }
@@ -1454,16 +1238,11 @@ uniform float uFogBankOpacity;
 uniform float uStarClear;
 uniform vec3 uSunDir;
 
-uniform vec3 uSonarOrigin;
-uniform float uSonarRadius;
-uniform float uSonarStrength;
-
 out vec2 vUv;
 out vec2 vSunDir2D;
 out float vAlpha;
 out float vPhase;
 out float vSunDot;
-out float vSonarHit;
 
 void main() {
   float halfBox = uBoxSize * 0.5;
@@ -1507,16 +1286,9 @@ void main() {
   // Keep pitch-black starry zenith crystal-clear in Cosmos Twilight Canyon while keeping boiling lower canyon mist lush!
   float starVaultClear = mix(1.0, smoothstep(0.48, -0.04, viewRay.y), uStarClear);
 
-  float sonarHit = 0.0;
-  if (uSonarStrength > 0.005) {
-    float dSonar = (length(worldPos - uSonarOrigin) - uSonarRadius) / 52.0;
-    sonarHit = exp(-(dSonar * dSonar)) * uSonarStrength;
-  }
-
   vUv = position.xy * 2.0;
   vAlpha = edgeFade * radFade * nearFade * starVaultClear * aProps.w * uFogBankOpacity;
   vPhase = phase;
-  vSonarHit = sonarHit;
 
   // Vertex-cull behind-camera or invisible giant canyon fog cards before Retina HalfFloat fill!
   float viewZ = (viewMatrix * vec4(worldPos, 1.0)).z;
@@ -1537,7 +1309,6 @@ in vec2 vSunDir2D;
 in float vAlpha;
 in float vPhase;
 in float vSunDot;
-in float vSonarHit;
 
 uniform float uTime;
 uniform float uTurbulence;
@@ -1644,7 +1415,6 @@ void main() {
 
   col += uAuroraColorA * uAuroraStrength * 0.22 * (0.35 + 0.65 * max(vUv.y, 0.0));
   col += uLightningColor * uLightningFlash * (0.62 + 0.55 * smoke);
-  col += vec3(0.16, 1.05, 1.48) * vSonarHit * (0.50 + 0.55 * smoke);
 
   float alpha = clamp(smoke * 0.285 * vAlpha, 0.0, 0.38);
   if (alpha <= 0.003) discard;
@@ -1670,16 +1440,11 @@ uniform float uThermalOpacity;
 uniform float uCosmosWeight;
 uniform vec3 uSunDir;
 
-uniform vec3 uSonarOrigin;
-uniform float uSonarRadius;
-uniform float uSonarStrength;
-
 out vec2 vUv;
 out vec2 vSunDir2D;
 out float vAlpha;
 out float vPhase;
 out float vSunDot;
-out float vSonarHit;
 
 void main() {
   float halfBox = uBoxSize * 0.5;
@@ -1727,16 +1492,9 @@ void main() {
   vec3 viewRay = normalize(worldPos - cameraPosition + vec3(0.0, 0.0, -1e-4));
   vSunDot = dot(viewRay, uSunDir);
 
-  float sonarHit = 0.0;
-  if (uSonarStrength > 0.005) {
-    float dSonar = (length(worldPos - uSonarOrigin) - uSonarRadius) / 48.0;
-    sonarHit = exp(-(dSonar * dSonar)) * uSonarStrength;
-  }
-
   vUv = position.xy * 2.0;
   vAlpha = edgeFade * radFade * clearanceFade * yFade * aProps.w * uThermalOpacity;
   vPhase = phase;
-  vSonarHit = sonarHit;
 
   // Behind-camera vertex cull for 60 FPS Retina fill-rate
   float viewZ = (viewMatrix * vec4(worldPos, 1.0)).z;
@@ -1757,7 +1515,6 @@ in vec2 vSunDir2D;
 in float vAlpha;
 in float vPhase;
 in float vSunDot;
-in float vSonarHit;
 
 uniform float uTime;
 uniform float uTurbulence;
@@ -1870,7 +1627,6 @@ void main() {
   col += vec3(1.04, 0.62, 0.16) * (uBiomeMistProfile.z * 0.24 * (0.35 + 0.65 * dCenter));
   col += uAuroraColorA * uAuroraStrength * 0.14 * (0.4 + 0.6 * max(vUv.y, 0.0));
   col += uLightningColor * uLightningFlash * (0.55 + 0.50 * dCenter);
-  col += vec3(0.18, 1.10, 1.48) * vSonarHit * (0.48 + 0.52 * dCenter);
 
   // Delicate distant sunlit chasm vapor vent — strictly capped at 0.20 peak opacity!
   float alpha = clamp(dCenter * (0.14 + 0.05 * uCosmosWeight) * vAlpha, 0.0, 0.20);
@@ -2197,15 +1953,10 @@ uniform vec3 uWindMod; // x,z horizontal drift, y upward spiral rise
 uniform float uBoxSize;
 uniform float uHelixOpacity;
 
-uniform vec3 uSonarOrigin;
-uniform float uSonarRadius;
-uniform float uSonarStrength;
-
 out vec2 vUv;
 out float vAlpha;
 out float vKind;
 out float vPulse;
-out float vSonarExcite;
 
 void main() {
   float halfBox = uBoxSize * 0.5;
@@ -2243,17 +1994,8 @@ void main() {
     return;
   }
 
-  float sonarExcite = 0.0;
-  if (uSonarStrength > 0.005) {
-    float delta = length(worldPos - uSonarOrigin) - uSonarRadius;
-    float dNorm = delta / 28.0;
-    float waveFront = exp(-(dNorm * dNorm));
-    float wake = smoothstep(-120.0, -8.0, delta) * (1.0 - smoothstep(-8.0, 18.0, delta)) * 0.55;
-    sonarExcite = max(waveFront, wake) * uSonarStrength;
-  }
-
   float pulse = 0.45 + 0.55 * sin(uTime * (0.95 + pulseSeed * 1.2) + aHelixInfo.z * 2.0 + yRel * 0.04);
-  float size = max(aProps.x * (0.88 + 0.22 * pulse + sonarExcite * 0.48), dist * 0.0024);
+  float size = max(aProps.x * (0.88 + 0.22 * pulse), dist * 0.0024);
 
   vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
   vec3 camUp = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
@@ -2263,7 +2005,6 @@ void main() {
   vAlpha = alpha;
   vKind = aProps.z;
   vPulse = pulse;
-  vSonarExcite = sonarExcite;
 
   gl_Position = projectionMatrix * viewMatrix * vec4(quadWorld, 1.0);
 }
@@ -2276,7 +2017,6 @@ in vec2 vUv;
 in float vAlpha;
 in float vKind;
 in float vPulse;
-in float vSonarExcite;
 
 uniform float uBiolumBoost;
 uniform float uLightningFlash;
@@ -2301,12 +2041,10 @@ void main() {
     ? mix(warmGold, paleAmber, vKind / 0.55)
     : mix(paleAmber, softSeafoam, (vKind - 0.55) / 0.45);
 
-  vec3 sonarTint = mix(vec3(0.28, 1.75, 1.65), vec3(1.85, 1.48, 0.68), step(0.5, vKind));
-  col = mix(col, sonarTint, clamp(vSonarExcite * 0.72, 0.0, 1.0));
   col += uLightningColor * uLightningFlash * 0.35;
 
   float bioScale = clamp(uBiolumBoost, 0.65, 2.0);
-  float energy = (0.36 + 0.54 * vPulse) * bioScale * (1.0 + vSonarExcite * 1.65);
+  float energy = (0.36 + 0.54 * vPulse) * bioScale;
   vec3 hdr = col * (core * 1.15 + aura * 0.30) * energy * vAlpha;
   if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
   hdr = clamp(hdr, vec3(0.0), vec3(8.0));
@@ -2329,52 +2067,6 @@ function createQuadBaseGeometry() {
   ]);
   geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   geo.setIndex([0, 1, 2, 0, 2, 3]);
-  return geo;
-}
-
-function createSonarRingGeometry(radialSegments = 96) {
-  const vertCount = (radialSegments + 1) * 2;
-  const positions = new Float32Array(vertCount * 3);
-  const uvs = new Float32Array(vertCount * 2);
-  const indices = new Uint16Array(radialSegments * 6);
-
-  let vPtr = 0;
-  let uvPtr = 0;
-  for (let i = 0; i <= radialSegments; i++) {
-    const u = i / radialSegments;
-    const theta = u * Math.PI * 2.0;
-    const cx = Math.cos(theta);
-    const sy = Math.sin(theta);
-
-    positions[vPtr++] = cx;
-    positions[vPtr++] = sy;
-    positions[vPtr++] = -1.0;
-    uvs[uvPtr++] = u;
-    uvs[uvPtr++] = 0.0;
-
-    positions[vPtr++] = cx;
-    positions[vPtr++] = sy;
-    positions[vPtr++] = 1.0;
-    uvs[uvPtr++] = u;
-    uvs[uvPtr++] = 1.0;
-  }
-
-  let iPtr = 0;
-  for (let i = 0; i < radialSegments; i++) {
-    const base = i * 2;
-    indices[iPtr++] = base;
-    indices[iPtr++] = base + 1;
-    indices[iPtr++] = base + 2;
-
-    indices[iPtr++] = base + 1;
-    indices[iPtr++] = base + 3;
-    indices[iPtr++] = base + 2;
-  }
-
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-  geo.setIndex(new THREE.BufferAttribute(indices, 1));
   return geo;
 }
 
@@ -2437,6 +2129,8 @@ function createDynamicRibbonGeometry(maxSegments) {
 
 const _chainPool = Array.from({ length: 224 }, () => new THREE.Vector3());
 const _walkWidthMod = new Float32Array(224);
+const _pinShift = new THREE.Vector3();
+const _pinEnd = new THREE.Vector3();
 const _tmpDir = new THREE.Vector3();
 const _tmpU = new THREE.Vector3();
 const _tmpV = new THREE.Vector3();
@@ -2648,6 +2342,8 @@ export class StormAndParticleSystem {
     this._boltStart = new THREE.Vector3();
     this._boltEnd = new THREE.Vector3();
     this._boltCenter = new THREE.Vector3();
+    // Give it `cloudAt` and lightning only comes out of cloud.
+    this.strikes = new StrikeFinder();
     this._tleOrigin = new THREE.Vector3();
     this._tleAxis = new THREE.Vector3(0, 1, 0);
     this._bolidePrevPt = new THREE.Vector3();
@@ -2691,8 +2387,6 @@ export class StormAndParticleSystem {
     this._defaultAuroraA = new THREE.Color(0x22f2a6);
     this._defaultAccent = new THREE.Color(0x66d8ff);
 
-    this._ringQuat = new THREE.Quaternion();
-    this._zAxis = new THREE.Vector3(0, 0, 1);
     this._tmpColor = new THREE.Color();
 
     // Dielectric-walk snapshot pools (shared by superbolts, ambient crawlers, Red Sprites & Blue Jets — zero GC)
@@ -2728,23 +2422,12 @@ export class StormAndParticleSystem {
       intensity: 0,
     }));
 
-    // Sonar state (shared with HDRPipeline + JovianEcosystem)
-    this.sonar = {
-      origin: new THREE.Vector3(),
-      radius: 0,
-      strength: 0,
-      active: false,
-    };
-    this._sonarAge = 0;
-    this._sonarForward = new THREE.Vector3(0, 0, -1);
-
     // Reusable update() payload
     this._updateResult = {
       activeBolts: this._activeBoltsOut,
       lightningFlash: 0,
       newBoltEvent: null,
       newBolideEvent: null,
-      sonar: this.sonar,
       auroraPulse: 0,
     };
     this._boltEventOut = { distance: 0, pan: 0, intensity: 0 };
@@ -2754,7 +2437,6 @@ export class StormAndParticleSystem {
     this._initLightningPool(cloudUniforms);
     this._initTlePool();
     this._initBolide();
-    this._initSonarVisuals();
     this._initBioSpores();
     this._initHelixSpores();
     this._initWindStreaks();
@@ -2784,13 +2466,13 @@ export class StormAndParticleSystem {
     };
 
     loader.load(
-      '/assets/textures/vapor-albedo.png',
+      '/assets/textures/vapor-albedo.webp',
       (tex) => applyTex('uVaporAlbedo', tex, THREE.SRGBColorSpace),
       undefined,
       () => {}
     );
     loader.load(
-      '/assets/textures/vapor-normal.png',
+      '/assets/textures/vapor-normal.avif',
       (tex) => applyTex('uVaporNormal', tex, THREE.NoColorSpace),
       undefined,
       () => {}
@@ -3188,7 +2870,14 @@ export class StormAndParticleSystem {
     }
   }
 
-  _buildBoltGeometry(slot, startPos, endPos, viewRight, viewUp, isSuperbolt, widthMult = 1.0, isMultiTrunk = false) {
+  // Bend a finished walk so that it ends exactly on `end`, kinks and all.
+  _pinWalk(points, last, end) {
+    _pinShift.subVectors(end, points[last]);
+    for (let i = 1; i <= last; i++) points[i].addScaledVector(_pinShift, i / last);
+  }
+
+  // `fork` is the spacing of a double trunk. A pinned bolt runs from cloud to cloud.
+  _buildBoltGeometry(slot, startPos, endPos, viewRight, viewUp, isSuperbolt, widthMult = 1.0, isMultiTrunk = false, pinned = false, fork = 0) {
     slot.segCursor = 0;
 
     const mainDir = _tmpDir.subVectors(endPos, startPos);
@@ -3214,7 +2903,7 @@ export class StormAndParticleSystem {
       const trunkVerts = generateDielectricWalk(
         startPos,
         mainDir,
-        trunkLen,
+        pinned ? trunkLen * 1.28 : trunkLen, // the kinks take up the slack
         trunkSegTarget,
         {
           crinkleMinDeg: 20,
@@ -3229,6 +2918,7 @@ export class StormAndParticleSystem {
       );
 
       const trunkSegs = trunkVerts - 1;
+      if (pinned) this._pinWalk(this._trunkSnapshot, trunkSegs, endPos);
       for (let i = 0; i < trunkSegs; i++) {
         const t = i / trunkSegs;
         // Slight organic width & brightness undulation along kinks
@@ -3267,9 +2957,9 @@ export class StormAndParticleSystem {
     } else {
       // MULTI-TRUNK ANVIL CLUSTER (Photo 3 — ~35% of storm superbolts!):
       // Two blazing trunks branching down from one wide horizontal cloud-belly hotspot + cross-webbing leader arcs!
-      const separation = randRange(82.0, 152.0);
+      const separation = fork || randRange(82.0, 152.0);
       const startA = _tmpRoot.copy(startPos).addScaledVector(viewRight, -separation * 0.5);
-      const startB = _tmpBranchEnd.copy(startPos).addScaledVector(viewRight, separation * 0.5).addScaledVector(viewUp, randRange(-18, 18));
+      const startB = _tmpBranchEnd.copy(startPos).addScaledVector(viewRight, separation * 0.5).addScaledVector(viewUp, pinned ? 0 : randRange(-18, 18));
 
       const dirA = _tmpBranchDir.copy(mainDir).addScaledVector(viewRight, randRange(-0.18, -0.04)).normalize();
       const trunkASegTarget = Math.floor(randRange(135, 155));
@@ -3282,6 +2972,7 @@ export class StormAndParticleSystem {
         this._trunkSnapshot
       );
       const trunkASegs = trunkAVerts - 1;
+      if (pinned) this._pinWalk(this._trunkSnapshot, trunkASegs, _pinEnd.copy(endPos).addScaledVector(viewRight, -separation * 0.5));
       for (let i = 0; i < trunkASegs; i++) {
         const t = i / trunkASegs;
         slot.segCursor = this._appendRibbonSegment(
@@ -3307,6 +2998,7 @@ export class StormAndParticleSystem {
         this._trunkBSnapshot
       );
       const trunkBSegs = trunkBVerts - 1;
+      if (pinned) this._pinWalk(this._trunkBSnapshot, trunkBSegs, _pinEnd.copy(endPos).addScaledVector(viewRight, separation * 0.5));
       const widthB = baseTrunkHalfWidth * randRange(0.76, 0.96);
       for (let i = 0; i < trunkBSegs; i++) {
         const t = i / trunkBSegs;
@@ -3385,6 +3077,12 @@ export class StormAndParticleSystem {
       const halfBudget = Math.floor(remBudget * 0.52);
       this._emitSpideryBranchTree(slot, this._trunkSnapshot, trunkASegs, trunkLen, mainDir, baseTrunkHalfWidth, 7, halfBudget, _tmpLateralAxis, viewUp);
       this._emitSpideryBranchTree(slot, this._trunkBSnapshot, trunkBSegs, trunkLen, mainDir, widthB, 7, MAX_SEGMENTS_PER_BOLT - slot.segCursor, _tmpLateralAxis, viewUp);
+    }
+
+    if (pinned) {
+      // The glows sit in the two clouds, not in the air between them.
+      slot.entryPos.copy(startPos);
+      slot.exitPos.copy(endPos);
     }
 
     const { geo, posAttr, otherAttr, ribbonAttr, metaAttr } = slot.buffers;
@@ -3478,8 +3176,15 @@ export class StormAndParticleSystem {
     return pal.widthScale;
   }
 
-  _spawnBoltInternal(cameraPos, forwardDir, biome, isSuperbolt) {
+  // Returns null when there is no cloud for the bolt to come from.
+  _spawnBoltInternal(cameraPos, forwardDir, biome, isSuperbolt, tries = 14) {
     this._computeCameraBasis(forwardDir);
+    // Great Red Cyclone (id 1), Diamond Rain (id 9) & Cosmos Twilight (id 10) feature more sweeping sheared canyon arcs!
+    const biomeId = this._getBiomeId(biome);
+    const crawlerChance = (biomeId === 1 || biomeId === 9) ? 0.46 : (biomeId === 10 ? 0.42 : 0.30);
+    const isHorizontalCrawler = !isSuperbolt && Math.random() < crawlerChance;
+    const pinned = this.strikes.cloudAt !== null;
+    if (pinned && !this.strikes.findStrike(cameraPos, this._fwd, { superbolt: isSuperbolt, crawler: isHorizontalCrawler, tries })) return null;
     const slot = this._selectBoltSlot();
 
     let dist;
@@ -3512,10 +3217,6 @@ export class StormAndParticleSystem {
       .addScaledVector(this._right, latSpread)
       .addScaledVector(this._up, vertSpread);
 
-    // Great Red Cyclone (id 1), Diamond Rain (id 9) & Cosmos Twilight (id 10) feature more sweeping sheared canyon arcs!
-    const biomeId = this._getBiomeId(biome);
-    const crawlerChance = (biomeId === 1 || biomeId === 9) ? 0.46 : (biomeId === 10 ? 0.42 : 0.30);
-    const isHorizontalCrawler = !isSuperbolt && Math.random() < crawlerChance;
     const axisDir = _tmpDir;
     if (isHorizontalCrawler) {
       axisDir
@@ -3535,14 +3236,19 @@ export class StormAndParticleSystem {
 
     this._boltStart.copy(this._boltCenter).addScaledVector(axisDir, -boltLength * 0.5);
     this._boltEnd.copy(this._boltCenter).addScaledVector(axisDir, boltLength * 0.5);
+    if (pinned) {
+      this._boltStart.copy(this.strikes.start);
+      this._boltEnd.copy(this.strikes.end);
+    }
 
     const widthMult = this._pickBoltStyle(biome, slot.color);
     // ~35% of storm superbolts spawn as Multi-Trunk Anvil Clusters (2 linked trunks + cross-webbing leader arcs!)
-    const isMultiTrunk = !isHorizontalCrawler && (isSuperbolt ? Math.random() < 0.38 : Math.random() < 0.32);
-    this._buildBoltGeometry(slot, this._boltStart, this._boltEnd, this._right, this._up, isSuperbolt, widthMult, isMultiTrunk);
+    const isMultiTrunk = !isHorizontalCrawler && (!pinned || this.strikes.fork > 0) && (isSuperbolt ? Math.random() < 0.38 : Math.random() < 0.32);
+    this._buildBoltGeometry(slot, this._boltStart, this._boltEnd, pinned ? this.strikes.right : this._right, this._up, isSuperbolt, widthMult,
+      isMultiTrunk, pinned, this.strikes.fork);
 
     // ~30% of procedural ambient storm flashes are deep in-cloud volumetric sheet-lightning flashes
-    const isSheetFlash = !isSuperbolt && Math.random() < 0.30;
+    const isSheetFlash = pinned ? this.strikes.inside : !isSuperbolt && Math.random() < 0.30;
     slot.sheetMode = isSheetFlash ? randRange(0.68, 0.92) : 0.0;
 
     slot.active = true;
@@ -3698,7 +3404,7 @@ export class StormAndParticleSystem {
   triggerSuperbolt(cameraPos, forwardDir, biome) {
     const cam = cameraPos || this._zeroVel;
     const fwd = forwardDir || this._defaultFwd;
-    return this._spawnBoltInternal(cam, fwd, biome, true);
+    return this._spawnBoltInternal(cam, fwd, biome, true, 48);
   }
 
   // -------------------------------------------------------------------------
@@ -3959,9 +3665,8 @@ export class StormAndParticleSystem {
     }
   }
 
-  _buildRedSpriteGeometry(slot, crownCenter, viewRight, viewUp) {
+  _buildRedSpriteGeometry(slot, crownCenter, viewRight, viewUp, spriteHeight) {
     slot.segCursor = 0;
-    const spriteHeight = randRange(220.0, 330.0);
     const crownSpread = randRange(82.0, 142.0);
     _tmpDownAxis.copy(viewUp).negate();
 
@@ -4458,10 +4163,14 @@ export class StormAndParticleSystem {
     return { width: flareRadius * 2.55, height: jetHeight * 1.14 };
   }
 
+  // Returns null when there is no storm top for it to stand on.
   _spawnTleInternal(cameraPos, forwardDir, kind, isForcedCenter = false) {
     this._computeCameraBasis(forwardDir);
-    const slot = this._selectTleSlot();
     const isBlueJet = kind === 1;
+    const pinned = this.strikes.cloudAt !== null;
+    if (pinned && !this.strikes.findTop(cameraPos, this._fwd, { tall: !isBlueJet, tries: isForcedCenter ? 32 : 12 })) return null;
+    const slot = this._selectTleSlot();
+    const spriteHeight = randRange(220.0, 330.0);
 
     const dist = isForcedCenter ? randRange(330.0, 490.0) : randRange(380.0, 780.0);
     const latOffset = isForcedCenter
@@ -4477,6 +4186,8 @@ export class StormAndParticleSystem {
       .addScaledVector(this._fwd, dist)
       .addScaledVector(this._right, latOffset)
       .addScaledVector(this._up, vertOffset);
+    // A jet rises out of the cloud top. A sprite hangs over it, with its tendrils reaching in.
+    if (pinned) this._tleOrigin.copy(this.strikes.top).addScaledVector(this._up, isBlueJet ? -24 : spriteHeight * 0.86);
 
     this._tleAxis
       .copy(this._up)
@@ -4486,7 +4197,7 @@ export class StormAndParticleSystem {
     // Pool slots can switch between sprites and jets during the same storm.
     slot.haloMesh.visible = !isBlueJet;
     if (!isBlueJet) {
-      const haloSize = this._buildRedSpriteGeometry(slot, this._tleOrigin, this._right, this._up);
+      const haloSize = this._buildRedSpriteGeometry(slot, this._tleOrigin, this._right, this._up, spriteHeight);
       slot.pos.copy(this._tleOrigin);
       slot.cloudColor.setRGB(1.42, 0.07, 0.22);
       slot.peakCloudLight = 9.5;
@@ -4556,8 +4267,8 @@ export class StormAndParticleSystem {
       // Crimson Plasma Squall & Sprite Storms: Red Sprite + Blue Jet + thunderbolt!
       const spriteEvt = this._spawnTleInternal(cam, fwd, 0, true);
       this._spawnTleInternal(cam, fwd, 1, false);
-      this._spawnBoltInternal(cam, fwd, biome, false);
-      return { type: 'sprite', ...spriteEvt };
+      const boltEvt = this._spawnBoltInternal(cam, fwd, biome, false, 48);
+      return spriteEvt ? { type: 'sprite', ...spriteEvt } : { type: 'superbolt', ...boltEvt };
     }
 
     if (diamondRain >= 0.35) {
@@ -4586,8 +4297,8 @@ export class StormAndParticleSystem {
     const spriteEvt = this._spawnTleInternal(cam, fwd, 0, true);
     this._diamondBurst = Math.max(this._diamondBurst, 0.45);
     this._auroraPulse = Math.max(this._auroraPulse, 0.55);
-    this._spawnBoltInternal(cam, fwd, biome, false);
-    return { type: 'sprite', ...spriteEvt };
+    const boltEvt = this._spawnBoltInternal(cam, fwd, biome, false, 48);
+    return spriteEvt ? { type: 'sprite', ...spriteEvt } : { type: 'superbolt', ...boltEvt };
   }
 
   // -------------------------------------------------------------------------
@@ -4831,153 +4542,6 @@ export class StormAndParticleSystem {
   }
 
   // -------------------------------------------------------------------------
-  // Subsystem 3: Expanding 3D Bioluminescent Sonar Shell & Filament Rings
-  // -------------------------------------------------------------------------
-
-  _initSonarVisuals() {
-    const sphereGeo = new THREE.SphereGeometry(1, 56, 40);
-    this._sonarShellMat = new THREE.ShaderMaterial({
-      glslVersion: THREE.GLSL3,
-      vertexShader: SONAR_SHELL_VERT,
-      fragmentShader: SONAR_SHELL_FRAG,
-      transparent: true,
-      depthWrite: false,
-      depthTest: true,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
-      premultipliedAlpha: true,
-      uniforms: {
-        uTime: { value: 0 },
-        uRadius: { value: 1 },
-        uStrength: { value: 0 },
-        uProgress: { value: 0 },
-        uForwardDir: { value: new THREE.Vector3(0, 0, -1) },
-      },
-    });
-
-    this._sonarShellMesh = new THREE.Mesh(sphereGeo, this._sonarShellMat);
-    this._sonarShellMesh.frustumCulled = false;
-    this._sonarShellMesh.visible = false;
-    this._sonarShellMesh.renderOrder = 17;
-    this.scene.add(this._sonarShellMesh);
-
-    const ringGeo = createSonarRingGeometry(96);
-    this._sonarRings = [];
-    const ringConfigs = [
-      { angleStart: 0.16, angleEnd: 0.36, opacityScale: 0.46, thicknessScale: 0.022 },
-      { angleStart: 0.25, angleEnd: 0.50, opacityScale: 0.34, thicknessScale: 0.017 },
-      { angleStart: 0.34, angleEnd: 0.64, opacityScale: 0.22, thicknessScale: 0.014 },
-    ];
-
-    for (let i = 0; i < ringConfigs.length; i++) {
-      const cfg = ringConfigs[i];
-      const mat = new THREE.ShaderMaterial({
-        glslVersion: THREE.GLSL3,
-        vertexShader: SONAR_RING_VERT,
-        fragmentShader: SONAR_RING_FRAG,
-        transparent: true,
-        depthWrite: false,
-        depthTest: true,
-        side: THREE.DoubleSide,
-        blending: THREE.AdditiveBlending,
-        premultipliedAlpha: true,
-        uniforms: {
-          uTime: { value: 0 },
-          uRingRadius: { value: 1 },
-          uRingThickness: { value: 2 },
-          uStrength: { value: 0 },
-          uOpacityScale: { value: cfg.opacityScale },
-        },
-      });
-      const mesh = new THREE.Mesh(ringGeo, mat);
-      mesh.frustumCulled = false;
-      mesh.visible = false;
-      mesh.renderOrder = 18;
-      this.scene.add(mesh);
-      this._sonarRings.push({ mesh, mat, ...cfg });
-    }
-  }
-
-  triggerSonar(originPos, forwardDir) {
-    if (originPos) {
-      this.sonar.origin.copy(originPos);
-    } else {
-      this.sonar.origin.set(0, 0, 0);
-    }
-
-    if (forwardDir && forwardDir.lengthSq() > 1e-6) {
-      this._sonarForward.copy(forwardDir).normalize();
-    } else {
-      this._sonarForward.set(0, 0, -1);
-    }
-
-    this._sonarAge = 0.0;
-    this.sonar.radius = 2.0;
-    this.sonar.strength = 0.15;
-    this.sonar.active = true;
-
-    this._sonarShellMat.uniforms.uForwardDir.value.copy(this._sonarForward);
-    this._sonarShellMesh.position.copy(this.sonar.origin);
-    this._sonarShellMesh.visible = true;
-
-    this._ringQuat.setFromUnitVectors(this._zAxis, this._sonarForward);
-    for (let i = 0; i < this._sonarRings.length; i++) {
-      const ring = this._sonarRings[i];
-      ring.mesh.quaternion.copy(this._ringQuat);
-      ring.mesh.visible = true;
-    }
-  }
-
-  _updateSonar(dt, elapsed) {
-    if (!this.sonar.active) return;
-
-    this._sonarAge += dt;
-    if (this._sonarAge >= SONAR_DURATION) {
-      this.sonar.active = false;
-      this.sonar.radius = 0;
-      this.sonar.strength = 0;
-      this._sonarShellMesh.visible = false;
-      for (let i = 0; i < this._sonarRings.length; i++) {
-        this._sonarRings[i].mesh.visible = false;
-      }
-      return;
-    }
-
-    const u = this._sonarAge / SONAR_DURATION;
-    const radius = SONAR_MAX_RADIUS * (0.28 * u + 0.72 * (1.0 - Math.pow(1.0 - u, 1.38)));
-    const attack = smoothstep(0.0, 0.065, u);
-    const decay = Math.pow(1.0 - smoothstep(0.16, 1.0, u), 1.35);
-    const strength = attack * decay * 1.25;
-
-    this.sonar.radius = radius;
-    this.sonar.strength = strength;
-
-    this._sonarShellMesh.position.copy(this.sonar.origin);
-    this._sonarShellMesh.scale.setScalar(Math.max(radius, 1.0));
-    this._sonarShellMat.uniforms.uTime.value = elapsed;
-    this._sonarShellMat.uniforms.uRadius.value = radius;
-    this._sonarShellMat.uniforms.uStrength.value = strength;
-    this._sonarShellMat.uniforms.uProgress.value = u;
-
-    const angEase = smoothstep(0.0, 0.85, u);
-    for (let i = 0; i < this._sonarRings.length; i++) {
-      const ring = this._sonarRings[i];
-      const angle = ring.angleStart + (ring.angleEnd - ring.angleStart) * angEase;
-      const capFrac = Math.cos(angle);
-      const ringRadius = radius * Math.sin(angle);
-      const thickness = clamp(radius * ring.thicknessScale, 1.4, 24.0);
-
-      ring.mesh.position
-        .copy(this.sonar.origin)
-        .addScaledVector(this._sonarForward, radius * capFrac);
-      ring.mat.uniforms.uTime.value = elapsed + i * 1.4;
-      ring.mat.uniforms.uRingRadius.value = ringRadius;
-      ring.mat.uniforms.uRingThickness.value = thickness;
-      ring.mat.uniforms.uStrength.value = strength;
-    }
-  }
-
-  // -------------------------------------------------------------------------
   // Subsystem 4: Glowing Bioluminescent Spores / "Sinkers" (2,800 particles)
   // -------------------------------------------------------------------------
 
@@ -5028,9 +4592,6 @@ export class StormAndParticleSystem {
         uAccentColor: { value: new THREE.Color(0x66d8ff) },
         uAccentMix: { value: 0.0 },
         uParticleProfile: { value: new THREE.Vector4() },
-        uSonarOrigin: { value: new THREE.Vector3() },
-        uSonarRadius: { value: 0 },
-        uSonarStrength: { value: 0 },
       },
     });
 
@@ -5108,9 +4669,6 @@ export class StormAndParticleSystem {
         uBiolumBoost: { value: 1.0 },
         uLightningFlash: { value: 0 },
         uLightningColor: { value: new THREE.Color(0x9be2ff) },
-        uSonarOrigin: { value: new THREE.Vector3() },
-        uSonarRadius: { value: 0 },
-        uSonarStrength: { value: 0 },
       },
     });
 
@@ -5181,9 +4739,6 @@ export class StormAndParticleSystem {
         uLightningColor: { value: new THREE.Color(0x9be2ff) },
         uLightningFlash: { value: 0 },
         uParticleProfile: { value: new THREE.Vector4() },
-        uSonarOrigin: { value: new THREE.Vector3() },
-        uSonarRadius: { value: 0 },
-        uSonarStrength: { value: 0 },
       },
     });
 
@@ -5242,9 +4797,6 @@ export class StormAndParticleSystem {
         uAccentColor: { value: new THREE.Color(0x98b4ff) },
         uLightningColor: { value: new THREE.Color(0x9be2ff) },
         uLightningFlash: { value: 0 },
-        uSonarOrigin: { value: new THREE.Vector3() },
-        uSonarRadius: { value: 0 },
-        uSonarStrength: { value: 0 },
       },
     });
 
@@ -5380,9 +4932,6 @@ export class StormAndParticleSystem {
         uAuroraColorA: { value: new THREE.Color(0x22f2a6) },
         uAccentColor: { value: new THREE.Color(0x66d8ff) },
         uLightningColor: { value: new THREE.Color(0x9be2ff) },
-        uSonarOrigin: { value: new THREE.Vector3() },
-        uSonarRadius: { value: 0 },
-        uSonarStrength: { value: 0 },
       },
     });
 
@@ -5454,9 +5003,6 @@ export class StormAndParticleSystem {
         uAuroraColorA: { value: new THREE.Color(0x22f2a6) },
         uAccentColor: { value: new THREE.Color(0x66d8ff) },
         uLightningColor: { value: new THREE.Color(0x9be2ff) },
-        uSonarOrigin: { value: new THREE.Vector3() },
-        uSonarRadius: { value: 0 },
-        uSonarStrength: { value: 0 },
       },
     });
 
@@ -5464,6 +5010,41 @@ export class StormAndParticleSystem {
     this._thermalMesh.frustumCulled = false;
     this._thermalMesh.renderOrder = 11;
     this.scene.add(this._thermalMesh);
+  }
+
+  // Discharges and fireballs are baked at fixed positions. Move the live ones
+  // with the flight origin. Particles tile exactly across a wrap already.
+  shiftOrigin(delta) {
+    const shiftRibbon = ({ posAttr, otherAttr }) => {
+      for (const attribute of [posAttr, otherAttr]) {
+        const { array } = attribute;
+        for (let i = 0; i < array.length; i += 3) {
+          array[i] += delta.x;
+          array[i + 1] += delta.y;
+          array[i + 2] += delta.z;
+        }
+        attribute.needsUpdate = true;
+      }
+    };
+    for (const slot of this._bolts) {
+      if (!slot.active) continue;
+      slot.pos.add(delta);
+      slot.puffAMat.uniforms.uCenter.value.add(delta);
+      slot.puffBMat.uniforms.uCenter.value.add(delta);
+      shiftRibbon(slot.buffers);
+    }
+    for (const tle of this._tles) {
+      if (!tle.active) continue;
+      tle.pos.add(delta);
+      tle.haloMat.uniforms.uOrigin.value.add(delta);
+      shiftRibbon(tle.buffers);
+    }
+    const bolide = this._bolide;
+    if (bolide.active) {
+      for (const point of [bolide.startPos, bolide.endPos, bolide.headPos]) point.add(delta);
+      bolide.headMat.uniforms.uHeadPos.value.add(delta);
+      shiftRibbon(bolide.wakeBuffers);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -5630,11 +5211,14 @@ export class StormAndParticleSystem {
       this._spawnTimer -= safeDt;
       if (this._spawnTimer <= 0) {
         const evt = this._spawnBoltInternal(camPos, fwd, biome, stormActivity > 0.72 && Math.random() < 0.35);
-        this._boltEventOut.distance = evt.distance;
-        this._boltEventOut.pan = evt.pan;
-        this._boltEventOut.intensity = evt.intensity;
-        newBoltEvent = this._boltEventOut;
-        this._spawnTimer = meanInterval * randRange(0.55, 1.45);
+        if (evt) {
+          this._boltEventOut.distance = evt.distance;
+          this._boltEventOut.pan = evt.pan;
+          this._boltEventOut.intensity = evt.intensity;
+          newBoltEvent = this._boltEventOut;
+        }
+        // Look again shortly when there was no cloud to strike from.
+        this._spawnTimer = evt ? meanInterval * randRange(0.55, 1.45) : randRange(0.5, 1.1);
       }
     }
 
@@ -5774,9 +5358,6 @@ export class StormAndParticleSystem {
     this.lightningFlash += (clamp(targetFlash, 0.0, 0.45) - this.lightningFlash) * flashLerp;
     if (this.lightningFlash < 0.001) this.lightningFlash = 0.0;
 
-    // 5. Update Expanding 3D Bioluminescent Sonar Wave
-    this._updateSonar(safeDt, elapsed);
-
     // 6. Accumulate Zonal Jovian Wind Drift (float64 exact-modulo per wrap box — zero slider teleport!)
     const windSpeedScale = windMult * (0.75 + vortexStrength * 0.45 + storm * 0.65);
     const jetSin = Math.sin(elapsed * 0.14);
@@ -5858,9 +5439,6 @@ export class StormAndParticleSystem {
       su.uAccentColor.value.copy(accentCol);
       su.uAccentMix.value = biome?.accentColor ? 1.0 : 0.0;
       su.uParticleProfile.value.copy(this._particleProfile);
-      su.uSonarOrigin.value.copy(this.sonar.origin);
-      su.uSonarRadius.value = this.sonar.radius;
-      su.uSonarStrength.value = this.sonar.strength;
     }
 
     // 7b. Sync Rising Helical Bioluminescent Spore Thermals (780 motes across 6 canyon helices, cleared above +480m!)
@@ -5877,9 +5455,6 @@ export class StormAndParticleSystem {
       hu.uBiolumBoost.value = biolumBoost;
       hu.uLightningFlash.value = this.lightningFlash;
       hu.uLightningColor.value.copy(lightCol);
-      hu.uSonarOrigin.value.copy(this.sonar.origin);
-      hu.uSonarRadius.value = this.sonar.radius;
-      hu.uSonarStrength.value = this.sonar.strength;
     }
 
     // 8. Sync Wind Dust / Volcanic Ash / Ice Crystal / Storm Rain Streak Uniforms (5,200 streaks, cleared above +500m!)
@@ -5912,9 +5487,6 @@ export class StormAndParticleSystem {
       wu.uLightningColor.value.copy(lightCol);
       wu.uLightningFlash.value = this.lightningFlash;
       wu.uParticleProfile.value.copy(this._particleProfile);
-      wu.uSonarOrigin.value.copy(this.sonar.origin);
-      wu.uSonarRadius.value = this.sonar.radius;
-      wu.uSonarStrength.value = this.sonar.strength;
     }
 
     // 9. Sync Glittering Prismatic Diamond Rain Cascade Uniforms (auto-culled when inactive!)
@@ -5933,9 +5505,6 @@ export class StormAndParticleSystem {
       du.uAccentColor.value.copy(accentCol);
       du.uLightningColor.value.copy(lightCol);
       du.uLightningFlash.value = this.lightningFlash;
-      du.uSonarOrigin.value.copy(this.sonar.origin);
-      du.uSonarRadius.value = this.sonar.radius;
-      du.uSonarStrength.value = this.sonar.strength;
     }
 
     // 10. Sync Diagonal Volumetric Ammonia Rain / Virga Curtains (auto-culled in clear biomes & stratosphere!)
@@ -5993,9 +5562,6 @@ export class StormAndParticleSystem {
       fb.uAuroraColorA.value.copy(auroraColA);
       fb.uAccentColor.value.copy(accentCol);
       fb.uLightningColor.value.copy(lightCol);
-      fb.uSonarOrigin.value.copy(this.sonar.origin);
-      fb.uSonarRadius.value = this.sonar.radius;
-      fb.uSonarStrength.value = this.sonar.strength;
     }
 
     // 13. Sync Distant Rising Backlit Chasm Vapor Vents (28 below-cam silky puffs, r > 125m clearance, cleared above +500m!)
@@ -6028,16 +5594,12 @@ export class StormAndParticleSystem {
       tp.uAuroraColorA.value.copy(auroraColA);
       tp.uAccentColor.value.copy(accentCol);
       tp.uLightningColor.value.copy(lightCol);
-      tp.uSonarOrigin.value.copy(this.sonar.origin);
-      tp.uSonarRadius.value = this.sonar.radius;
-      tp.uSonarStrength.value = this.sonar.strength;
     }
 
     this._updateResult.activeBolts = this._activeBoltsOut;
     this._updateResult.lightningFlash = this.lightningFlash;
     this._updateResult.newBoltEvent = newBoltEvent;
     this._updateResult.newBolideEvent = newBolideEvent;
-    this._updateResult.sonar = this.sonar;
     this._updateResult.auroraPulse = this._auroraPulse;
     return this._updateResult;
   }
