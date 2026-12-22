@@ -49,7 +49,7 @@ An animal arrives and leaves only where you cannot see it happen: outside the fr
 
 ### Lightning
 
-A bolt always starts inside a live cloud (`src/world/strikeFinder.js`). The painted storms have lightning too: thin, distant bolts and flashes inside the cloud, with soft, late thunder. `src/world/farLightning.js` marks where the storm clouds are in each picture. If you replace a picture, move its cells as well, and fit its curve again. Keep bolts out of the pictures themselves, because they would stand still.
+A bolt always starts inside a live cloud (`src/world/strikeFinder.js`). The painted storms have lightning too: thin, distant bolts and flashes inside the cloud, with soft, late thunder. `src/world/farLightning.js` marks where the storm clouds are in each picture. Auroras and curtains of ice crystals are light, not cloud, so they never flash: in the Sulfur Aurora Belt all lightning stays below eye level, in the sea of cloud. If you replace a picture, move its cells as well, and fit its curve again. Keep bolts out of the pictures themselves, because they would stand still.
 
 ## Tests
 
