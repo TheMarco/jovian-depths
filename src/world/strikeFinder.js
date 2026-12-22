@@ -42,12 +42,12 @@ export class StrikeFinder {
     this.right.set(-this._ahead.z, 0, this._ahead.x);
   }
 
-  // Walk down a column to its highest solid cloud. Leaves the point in `_p`.
-  _drop(camera, angle, distance) {
+  // Walk down a column to its highest solid cloud, or the highest below eye level. Leaves the point in `_p`.
+  _drop(camera, angle, distance, below = false) {
     const s = Math.sin(angle) * distance, c = Math.cos(angle) * distance;
     this._p.copy(camera).addScaledVector(this._ahead, c).addScaledVector(this.right, s);
     const floor = Math.min(camera.y - 460, -340);
-    for (let y = Math.min(camera.y + 430, 900); y > floor; y -= 40) {
+    for (let y = below ? camera.y - 10 : Math.min(camera.y + 430, 900); y > floor; y -= 40) {
       this._p.y = y;
       if (this.cloudAt(this._p) >= DENSE) return true;
     }
@@ -92,7 +92,8 @@ export class StrikeFinder {
     return facing * Math.exp(-0.05 * depth);
   }
 
-  findStrike(camera, forward, { superbolt = false, crawler = false, tries = 14 } = {}) {
+  /** `below` keeps the whole channel under eye level, in the sea of cloud, and out of the sky. */
+  findStrike(camera, forward, { superbolt = false, crawler = false, tries = 14, below = false } = {}) {
     this._aim(forward);
     this.inside = false;
     this.fork = 0;
@@ -103,7 +104,7 @@ export class StrikeFinder {
     for (let i = 0; i < tries && best < 1; i++) {
       const reach = 1 + 0.7 * i / tries;
       const angle = this._range(-1, 1) * (superbolt ? 0.36 : 0.72);
-      if (!this._drop(camera, angle, (superbolt ? this._range(220, 500) : this._range(260, 860)) * reach)) continue;
+      if (!this._drop(camera, angle, (superbolt ? this._range(220, 500) : this._range(260, 860)) * reach, below)) continue;
       from.copy(this._p);
       // Set off from somewhat below the crown, still in solid cloud.
       for (let n = this._range(0, 4) | 0; n > 0; n--) {
@@ -114,7 +115,7 @@ export class StrikeFinder {
       const side = this.random() < 0.5 ? -1 : 1;
       for (let k = 0; k < 4 && best < 1; k++) {
         const s = k & 1 ? -side : side;
-        if (crawler) this._dir.copy(this.right).multiplyScalar(s).addScaledVector(this._ahead, this._range(-0.4, 0.4)).setY(this._range(-0.42, 0.16));
+        if (crawler) this._dir.copy(this.right).multiplyScalar(s).addScaledVector(this._ahead, this._range(-0.4, 0.4)).setY(this._range(-0.42, below ? 0 : 0.16));
         else this._dir.copy(this.right).multiplyScalar(s * (k < 2 ? this._range(0.05, 0.4) : this._range(0.6, 1.3)))
           .addScaledVector(this._ahead, this._range(-0.2, 0.2)).setY(-1);
         this._dir.normalize();

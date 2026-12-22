@@ -15,7 +15,7 @@ test('blue jets keep their filaments but never inherit a sprite halo', () => {
   assert.equal(sprite.haloMesh.visible, true);
   assert.equal(jet.haloMesh.visible, false);
   sprite.age = sprite.lifetime * 0.9;
-  storms.triggerAtmosphericEvent(camera, forward, { auroraStrength: 1 });
+  storms._spawnTleInternal(camera, forward, 1, true);
   assert.equal(sprite.kind, 1);
   assert.equal(sprite.haloMesh.visible, false);
   assert.equal(sprite.mesh.visible, true);

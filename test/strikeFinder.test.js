@@ -46,6 +46,24 @@ test('there is no lightning in a clear sky', () => {
   assert.ok(storms._tles.every(slot => !slot.active));
 });
 
+test('under an aurora, lightning stays down in the sea of cloud', () => {
+  const storms = new StormAndParticleSystem(new Scene());
+  storms.strikes.cloudAt = field(BIOMES[4], 0.4, 0.3);
+  let drawn = 0;
+  for (let i = 0; i < 80; i++) {
+    camera.set(i * 733, 230 + (i % 5) * 30, i * -911);
+    forward.set(Math.sin(i * 1.7), 0.2, -Math.cos(i * 1.7)).normalize();
+    assert.ok(!storms._spawnTleInternal(camera, forward, i % 2, true, BIOMES[4]));
+    if (!storms.triggerSuperbolt(camera, forward, BIOMES[4])) continue;
+    drawn++;
+    const slot = storms._bolts.reduce((a, b) => (b.active && b.age <= a.age ? b : a));
+    assert.ok(slot.entryPos.y < camera.y && slot.exitPos.y < camera.y);
+  }
+  assert.ok(drawn > 20, `${drawn} bolts`);
+  assert.equal(storms.triggerAtmosphericEvent(camera.setY(200), forward, BIOMES[4]).type, 'aurora');
+  assert.ok(storms._tles.every(slot => !slot.active));
+});
+
 test('the drawn trunk really starts and ends in those clouds', () => {
   const storms = new StormAndParticleSystem(new Scene());
   const cloudAt = field(BIOMES[0], 0.27, 0.3);

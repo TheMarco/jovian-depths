@@ -7,10 +7,10 @@ const DEG = Math.PI / 180;
 const bearingOf = u => (u - 0.5) * Math.PI * 2;
 const seeded = (s = 7) => () => (s = (s * 16807) % 2147483647) / 2147483647;
 
-test('every painting has storm cells, with bolts that fall from cloud to below it', () => {
+test('every painting but the aurora has storm cells, with bolts that fall from cloud to below it', () => {
   assert.equal(STORM_CELLS.length, PAINTED_SKIES.length);
-  for (const cells of STORM_CELLS) {
-    assert.ok(cells.length > 0);
+  for (const [biome, cells] of STORM_CELLS.entries()) {
+    assert.equal(cells.length > 0, biome !== 4, 'only the aurora sky has no storm');
     for (const c of cells) {
       assert.ok(c.u[0] < c.u[1] && c.glow[0] < c.glow[1]);
       if (c.bolts > 0) assert.ok(c.base[0] > c.foot, 'a bolt needs a base above its foot');
@@ -18,9 +18,19 @@ test('every painting has storm cells, with bolts that fall from cloud to below i
   }
 });
 
+test('auroras and curtains of ice crystals never flash', () => {
+  const far = new FarLightning(seeded());
+  assert.equal(far.strike(4, bearingOf, 0), null);
+  for (let t = 0; t < 300; t += 1 / 30) assert.equal(far.update(1 / 30, 1, 1, 4, bearingOf, 0), null);
+  assert.equal(far.count, 0);
+  // The crystals fall across the right side of the Diamond Rain picture.
+  assert.ok(STORM_CELLS[9].every(c => c.u[1] < 0.6));
+});
+
 test('far strikes stay inside their painted storm', () => {
   const far = new FarLightning(seeded());
   STORM_CELLS.forEach((cells, biome) => {
+    if (!cells.length) return;
     for (let n = 0; n < 60; n++) {
       far.strike(biome, bearingOf, 0);
       const i = far.strikes.findIndex(s => s.age === 0);

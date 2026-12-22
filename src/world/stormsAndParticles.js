@@ -2282,6 +2282,10 @@ function generateDielectricWalk(start, baseDir, totalLength, segCount, opts, out
 // 11-Biome Lightning Palette Profiles (gracefully synced to V6 Biome IDs 0..10)
 // ---------------------------------------------------------------------------
 
+// Skies with curtains of light: the aurora, and the falling crystals of the Diamond Rain.
+const AURORA_BIOME = 4;
+const CURTAINED = [AURORA_BIOME, 9];
+
 const BIOME_BOLT_PALETTES = [
   // 0: Ammonia Citadels — crisp ice-cyan & sapphire white
   { primary: [0.68, 0.94, 1.32], alt: [0.85, 0.98, 1.25], widthScale: 1.0 },
@@ -3184,7 +3188,9 @@ export class StormAndParticleSystem {
     const crawlerChance = (biomeId === 1 || biomeId === 9) ? 0.46 : (biomeId === 10 ? 0.42 : 0.30);
     const isHorizontalCrawler = !isSuperbolt && Math.random() < crawlerChance;
     const pinned = this.strikes.cloudAt !== null;
-    if (pinned && !this.strikes.findStrike(cameraPos, this._fwd, { superbolt: isSuperbolt, crawler: isHorizontalCrawler, tries })) return null;
+    // An aurora is not a cloud. Beneath one, bolts stay down in the clouds.
+    const below = biomeId === AURORA_BIOME;
+    if (pinned && !this.strikes.findStrike(cameraPos, this._fwd, { superbolt: isSuperbolt, crawler: isHorizontalCrawler, tries, below })) return null;
     const slot = this._selectBoltSlot();
 
     let dist;
@@ -4163,8 +4169,9 @@ export class StormAndParticleSystem {
     return { width: flareRadius * 2.55, height: jetHeight * 1.14 };
   }
 
-  // Returns null when there is no storm top for it to stand on.
-  _spawnTleInternal(cameraPos, forwardDir, kind, isForcedCenter = false) {
+  // Returns null when there is no storm top for it to stand on, and where it would shoot up into a curtain of light.
+  _spawnTleInternal(cameraPos, forwardDir, kind, isForcedCenter = false, biome = null) {
+    if (CURTAINED.includes(this._getBiomeId(biome))) return null;
     this._computeCameraBasis(forwardDir);
     const isBlueJet = kind === 1;
     const pinned = this.strikes.cloudAt !== null;
@@ -4265,8 +4272,8 @@ export class StormAndParticleSystem {
 
     if (spriteStorm >= 0.35) {
       // Crimson Plasma Squall & Sprite Storms: Red Sprite + Blue Jet + thunderbolt!
-      const spriteEvt = this._spawnTleInternal(cam, fwd, 0, true);
-      this._spawnTleInternal(cam, fwd, 1, false);
+      const spriteEvt = this._spawnTleInternal(cam, fwd, 0, true, biome);
+      this._spawnTleInternal(cam, fwd, 1, false, biome);
       const boltEvt = this._spawnBoltInternal(cam, fwd, biome, false, 48);
       return spriteEvt ? { type: 'sprite', ...spriteEvt } : { type: 'superbolt', ...boltEvt };
     }
@@ -4275,26 +4282,25 @@ export class StormAndParticleSystem {
       // Crystal Diamond Rain & Turquoise Stratosphere: Prismatic Diamond Cascade Surge + electric bolt!
       this._diamondBurst = 1.15;
       const boltEvt = this._spawnBoltInternal(cam, fwd, biome, true);
-      this._spawnTleInternal(cam, fwd, 1, false);
+      this._spawnTleInternal(cam, fwd, 1, false, biome);
       return { type: 'diamond', ...boltEvt };
     }
 
     if (auroraStrength >= 0.35) {
-      // Sulfur Aurora Belt: 6-second Aurora Surge + upward cobalt Blue Jet!
+      // Sulfur Aurora Belt: 6-second Aurora Surge. The light brightens by itself, without any discharge.
       this._auroraPulse = 1.0;
-      const jetEvt = this._spawnTleInternal(cam, fwd, 1, true);
-      return { type: 'aurora', ...jetEvt };
+      return { type: 'aurora' };
     }
 
     if (stormChance >= 0.65) {
       // Obsidian Supercell / Great Red Cyclone: Twin Superbolt + Blue Jet!
       const boltEvt = this._spawnBoltInternal(cam, fwd, biome, true);
-      this._spawnTleInternal(cam, fwd, 1, true);
+      this._spawnTleInternal(cam, fwd, 1, true, biome);
       return { type: 'superbolt', ...boltEvt };
     }
 
     // All other sunlit/abyssal biomes: Majestic Red Sprite + companion bolt + brief diamond glint!
-    const spriteEvt = this._spawnTleInternal(cam, fwd, 0, true);
+    const spriteEvt = this._spawnTleInternal(cam, fwd, 0, true, biome);
     this._diamondBurst = Math.max(this._diamondBurst, 0.45);
     this._auroraPulse = Math.max(this._auroraPulse, 0.55);
     const boltEvt = this._spawnBoltInternal(cam, fwd, biome, false, 48);
@@ -5232,7 +5238,7 @@ export class StormAndParticleSystem {
       this._tleSpawnTimer -= safeDt;
       if (this._tleSpawnTimer <= 0) {
         const kind = Math.random() < 0.68 ? 0 : 1; // 68% towering Red Sprites, 32% upward Blue Jets
-        this._spawnTleInternal(camPos, fwd, kind, false);
+        this._spawnTleInternal(camPos, fwd, kind, false, biome);
         this._tleSpawnTimer = tleInterval * randRange(0.6, 1.4);
       }
     }

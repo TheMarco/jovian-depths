@@ -8,6 +8,9 @@ import { MathUtils, Vector4 } from 'three';
  * the cloud base that bolts fall from, down to `foot`. Angles are in degrees
  * above the horizon. `bolts` is the share of strikes that show a channel, the
  * rest only glow. Same order as BIOMES.
+ *
+ * Only clouds belong here. An aurora or a curtain of ice crystals is light, not
+ * a storm, so neither it nor the sky right beside it may flash.
  */
 export const STORM_CELLS = [
   [ // Ammonia Citadels
@@ -25,10 +28,7 @@ export const STORM_CELLS = [
   [ // Turquoise Ice Stratosphere
     { u: [0.18, 0.27], glow: [5, 16], bolts: 0, weight: 1 },
   ],
-  [ // Sulfur Aurora Belt
-    { u: [0.68, 0.86], glow: [1, 3.5], bolts: 0, weight: 1, size: 0.55 },
-    { u: [0.06, 0.30], glow: [1, 3.5], bolts: 0, weight: 1, size: 0.55 },
-  ],
+  [], // Sulfur Aurora Belt: the clouds are low, and the aurora hangs right over them
   [ // Amber Abyssal Soup
     { u: [0.06, 0.36], glow: [6, 28], base: [12, 15], at: [0.34, 0.41], foot: 3, bolts: 0.25, weight: 1.4 },
     { u: [0.68, 0.96], glow: [3, 15], bolts: 0, weight: 1 },
@@ -50,7 +50,6 @@ export const STORM_CELLS = [
   [ // Crystal Diamond Rain
     { u: [0.15, 0.27], glow: [5, 28], base: [10, 14], at: [0.25, 0.34], foot: 1.5, bolts: 0.3, weight: 1.4 },
     { u: [0.29, 0.46], glow: [2, 11], bolts: 0, weight: 0.8 },
-    { u: [0.68, 0.94], glow: [16, 30], bolts: 0, weight: 0.7 },
   ],
   [ // Cosmos Twilight Canyon
     { u: [0.22, 0.38], glow: [6, 28], bolts: 0, weight: 1.5 },
