@@ -45,7 +45,8 @@ export class EncounterDirector {
     this.clearance = new Vector3(); // which way to give way to an animal ahead, 0 to 1 long
     this.probe = { point: null, dir: new Vector3(), arc: 0 };
 
-    const register = (actors, radius, role = 'giant') => {
+    // `body` tells the clouds how much of it there is. Sizes are shares of its scale.
+    const register = (actors, radius, role = 'giant', body = null) => {
       for (const actor of actors) {
         const root = actor.group ?? actor.mesh ?? actor.instMesh;
         const trails = [actor.trail, actor.trailL, actor.trailR].filter(Boolean);
@@ -60,25 +61,25 @@ export class EncounterDirector {
         }
         const trailIndex = eco.hunters.indexOf(actor);
         this.catalog.push({
-          actor, root, objects, soft, role, radius, trailIndex,
+          actor, root, objects, soft, role, radius, body, trailIndex,
           wake: trails.length || trailIndex >= 0 ? 70 : 0, // how far its trail may reach
           point: actor.center ?? root.position, view: new Vector3(), dir: new Vector3(),
           here: false, weight: 0, away: 0, clear: 1, clearGoal: 1,
         });
       }
     };
-    register(featured.crowns, 0.6);
-    register(featured.lattices, 0.59);
-    register(featured.spireFormation.members, 0.57);
-    register(eco.floaters, 1.32);
-    register(eco.medusas, 1.61);
-    register(eco.siphonophores, 0.5);
-    register(eco.cycloneKites, 1.08);
-    register(eco.radiolarians, 1.56);
-    register(eco.crownAnemones, 1.05);
-    register(eco.hunters, 1.05, 'seed');
-    register(hunt.combDragons, 0.57, 'chaser');
-    register(hunt.stormShrikes, 1.06, 'chaser');
+    register(featured.crowns, 0.6, 'giant', { size: 0.40, solid: 0.55, glow: [0.03, 0.30, 0.42] });
+    register(featured.lattices, 0.59, 'giant', { size: 0.40, solid: 0.6, glow: [0.86, 0.50, 0.20] });
+    register(featured.spireFormation.members, 0.57, 'giant', { size: 0.30, solid: 0.6, glow: [1.05, 0.08, 0.52] });
+    register(eco.floaters, 1.32, 'giant', { size: 0.92, solid: 0.9, glow: [0.05, 0.025, 0.008] });
+    register(eco.medusas, 1.61, 'giant', { size: 1.05, solid: 0.9, glow: [0.04, 0.05, 0.12] });
+    register(eco.siphonophores, 0.5, 'giant', { size: 0.075, long: 0.28, solid: 0.85, glow: [0.05, 0.16, 0.20] });
+    register(eco.cycloneKites, 1.08, 'giant', { size: 0.85, solid: 0.85, glow: [0.22, 0.08, 0.02] });
+    register(eco.radiolarians, 1.56, 'giant', { size: 1.15, solid: 0.35, glow: [0.05, 0.22, 0.30] });
+    register(eco.crownAnemones, 1.05, 'giant', { size: 0.60, solid: 0.6, glow: [0.26, 0.16, 0.10] });
+    register(eco.hunters, 1.05, 'seed', { size: 0.9, solid: 0.6, glow: [0.05, 0.28, 0.36], vapour: 0.5 });
+    register(hunt.combDragons, 0.57, 'chaser', { size: 0.10, long: 0.26, solid: 0.8, glow: [0.08, 0.14, 0.18], vapour: 0.7 });
+    register(hunt.stormShrikes, 1.06, 'chaser', { size: 0.9, solid: 0.7, vapour: 0.5 });
     register(hunt.shoals, 42, 'shoal');
   }
 

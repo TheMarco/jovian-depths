@@ -7,6 +7,8 @@ import { FarLightning, MAX_FAR_STRIKES } from '../world/farLightning.js';
 import { CLOUD_TIME_SCALE } from '../world/weatherField.js';
 import { blendGrades, blendHaze, GRADE_LEVELS } from './cloudGrade.js';
 import { PaintedSky } from './paintedSky.js';
+import { MAX_BODIES } from '../entities/bodyField.js';
+import { makeSkyTargets, SKY_FILL_FRAG, skyLight } from './skyLight.js';
 
 const NATURAL_STORM = 0.45; // The storm slider's resting position.
 
@@ -227,6 +229,7 @@ uniform sampler2D uCloudMetaTex;
 uniform vec2 uCloudTexelSize;
 uniform float uNear;
 uniform float uFar;
+uniform float uPainted; // how much of the far sky is painted
 
 float linDepth(float d) {
   float z = d * 2.0 - 1.0;
@@ -315,6 +318,15 @@ void main() {
   float visibility = 1.0 - 0.88 * smoothstep(0.04, 0.75, mistSky.x);
   vec3 finalHdr;
   float openSky = 0.0;
+  if (!isSkyPixel) {
+    // Thin mist against the sun is brighter than the screen can show. Over the
+    // painting it is laid on after tone mapping, as a faint veil. Let it be as
+    // faint over a body, or the body would light up as a pale cut-out.
+    float share = clamp(1.0 - cloud.a - bodyOpen, 0.004, 1.0);
+    float bright = dot(cloud.rgb, vec3(0.2126, 0.7152, 0.0722)) / share;
+    float faint = 0.7 / (0.7 + bright * (1.0 - share));
+    cloud.rgb *= mix(1.0, faint, uPainted * smoothstep(0.004, 0.03, share));
+  }
   if (isSkyPixel) {
     if (coverage > 0.004) {
       // The depth sample missed, but a body's rim may cross this pixel.
@@ -500,14 +512,15 @@ uniform sampler2D uSkyA;
 uniform sampler2D uSkyB;
 uniform vec4 uSkySun;
 uniform float uSkyMix;
+uniform vec3 uBlur; // half width and height of the blur, and how far it stays from the poles
 ${AGX_GLSL}
 void main() {
   vec3 sum = vec3(0.0);
   float total = 0.0;
   for (int i = 0; i < 64; i++) {
     float r = sqrt((float(i) + 0.5) / 64.0), a = float(i) * 2.3999632;
-    vec2 at = vUv + r * vec2(cos(a) * 0.045, sin(a) * 0.05);
-    at.y = clamp(at.y, 0.05, 0.95);
+    vec2 at = vUv + r * vec2(cos(a), sin(a)) * uBlur.xy;
+    at.y = clamp(at.y, uBlur.z, 1.0 - uBlur.z);
     vec3 c = textureLod(uSkyA, vec2(uSkySun.x + at.x - uSkySun.y / 6.2831853, at.y), 0.0).rgb;
     if (uSkyMix > 0.0) c = mix(c, textureLod(uSkyB, vec2(uSkySun.z + at.x - uSkySun.w / 6.2831853, at.y), 0.0).rgb, uSkyMix);
     float w = exp(-1.6 * r * r);
@@ -1090,6 +1103,10 @@ export class HDRPipeline {
         uWakeFlow: { value: new THREE.Vector4(1, 0, 0, 0) },
         uWakeLight: { value: new THREE.Vector3() },
         uProbe: { value: new THREE.Vector4() },
+        uBodyCount: { value: 0 },
+        uBody: { value: Array.from({ length: MAX_BODIES }, () => new THREE.Vector4()) },
+        uBodyGlow: { value: Array.from({ length: MAX_BODIES }, () => new THREE.Vector4()) },
+        uBodyDrift: { value: Array.from({ length: MAX_BODIES }, () => new THREE.Vector4()) },
         uCloudProfile: { value: new THREE.Vector4(0.25, 0.25, 0, 0) },
         uRainVeil: { value: 0 },
         uStormIntensity: { value: 0.45 },
@@ -1198,6 +1215,7 @@ export class HDRPipeline {
         uCloudTexelSize: { value: new THREE.Vector2(1, 1) },
         uNear: { value: 0.5 },
         uFar: { value: 2600 },
+        uPainted: this.cloudMaterial.uniforms.uHorizon,
       },
     });
 
@@ -1242,11 +1260,14 @@ export class HDRPipeline {
       },
     });
 
-    // The painting's colours as distant haze, for the clouds to fade into.
-    this.skyAirTarget = new THREE.WebGLRenderTarget(64, 32, {
-      type: THREE.HalfFloatType, format: THREE.RGBAFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
-      wrapS: THREE.RepeatWrapping, wrapT: THREE.ClampToEdgeWrapping, depthBuffer: false, stencilBuffer: false,
-    });
+    // The painting as light: distant haze for the clouds to fade into, and
+    // everything that falls on the animals. See skyLight.js.
+    this.skyTargets = makeSkyTargets();
+    this.skyAirTarget = this.skyTargets.soft;
+    skyLight.uEnvMirror.value = this.skyTargets.mirror.texture;
+    skyLight.uEnvSoft.value = this.skyTargets.soft.texture;
+    skyLight.uEnvFill.value = this.skyTargets.fill.texture;
+    skyLight.uShadeAtlas.value = this.shadowAtlas.texture;
     this.cloudMaterial.uniforms.uSkyAir.value = this.skyAirTarget.texture;
     this.skyAirMaterial = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
@@ -1254,7 +1275,15 @@ export class HDRPipeline {
       fragmentShader: SKY_AIR_FRAG,
       depthWrite: false,
       depthTest: false,
-      uniforms: { uSkyA: { value: null }, uSkyB: { value: null }, uSkySun: { value: new THREE.Vector4() }, uSkyMix: { value: 0 } },
+      uniforms: { uSkyA: { value: null }, uSkyB: { value: null }, uSkySun: { value: new THREE.Vector4() }, uSkyMix: { value: 0 }, uBlur: { value: new THREE.Vector3() } },
+    });
+    this.skyFillMaterial = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: FULLSCREEN_VERT,
+      fragmentShader: SKY_FILL_FRAG,
+      depthWrite: false,
+      depthTest: false,
+      uniforms: { uSoft: { value: this.skyTargets.soft.texture } },
     });
     this._airKey = '';
 
@@ -1579,6 +1608,12 @@ export class HDRPipeline {
       cu.uProbe.value.set(p.x - camera.position.x, p.y - camera.position.y,
         p.z - camera.position.z, probe.scale.x * (state.probe.edgeFade ?? 1));
     } else cu.uProbe.value.w = 0;
+    cu.uBodyCount.value = state.bodies?.count ?? 0;
+    if (state.bodies) {
+      cu.uBody.value = state.bodies.spheres;
+      cu.uBodyGlow.value = state.bodies.glow;
+      cu.uBodyDrift.value = state.bodies.drift;
+    }
     cu.uWakeLight.value.setScalar(0);
     if (state.weather) cu.uFlow.value.copy(state.weather.flow);
     if (state.weather?.wakeBody) {
@@ -1697,22 +1732,33 @@ export class HDRPipeline {
       au.uSkySun.value.copy(pu.uSkySun.value);
       au.uSkyMix.value = pick.mix;
       this.fsMesh.material = this.skyAirMaterial;
-      r.setRenderTarget(this.skyAirTarget);
+      au.uBlur.value.set(0.045, 0.05, 0.05);
+      r.setRenderTarget(this.skyTargets.soft);
+      r.render(this.fsScene, this.fsCamera);
+      au.uBlur.value.set(0.004, 0.008, 0.004);
+      r.setRenderTarget(this.skyTargets.mirror);
+      r.render(this.fsScene, this.fsCamera);
+      this.fsMesh.material = this.skyFillMaterial;
+      r.setRenderTarget(this.skyTargets.fill);
       r.render(this.fsScene, this.fsCamera);
     }
+    skyLight.uEnv.value.set(cu.uHorizon.value, cu.uSkyAirDim.value, 1, 0);
 
-    // 1. Draw the scene, retaining opaque depth for the cloud march.
+    // 1. Cloud shadows first, because they fall on the animals too.
+    camera.updateMatrixWorld();
+    this._invView.copy(camera.matrixWorld);
+    cu.uInvView.value.copy(this._invView);
+    skyLight.uShadeShift.value.copy(state.worldOffset);
+    skyLight.uShadeEye.value.copy(camera.position).add(state.worldOffset);
+    this.fsMesh.material = this.shadowMaterial;
+    r.setRenderTarget(this.shadowAtlas);
+    r.render(this.fsScene, this.fsCamera);
+
+    // 2. Draw the scene, retaining opaque depth for the cloud march.
     r.setRenderTarget(this.sceneTarget);
     r.setClearColor(0x000000, 0);
     r.clear(true, true, false);
     r.render(scene, camera);
-
-    // 2. The scene render has updated the camera's world matrix.
-    this._invView.copy(camera.matrixWorld);
-    cu.uInvView.value.copy(this._invView);
-    this.fsMesh.material = this.shadowMaterial;
-    r.setRenderTarget(this.shadowAtlas);
-    r.render(this.fsScene, this.fsCamera);
 
     this.fsMesh.material = this.cloudMaterial;
     r.setRenderTarget(this.cloudTarget);

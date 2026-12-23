@@ -35,6 +35,7 @@ import { CLOUD_TIME_SCALE } from '../world/weatherField.js';
 import { AIR_END, AIR_START } from '../entities/visibility.js';
 import { CLOUD_GRADE_GLSL } from '../rendering/cloudGrade.js';
 import { CLOUD_COVER_GLSL } from '../world/cloudCover.js';
+import { MAX_BODIES } from '../entities/bodyField.js';
 import { BOLT_VOLUME_SPAN } from '../world/boltLightVolume.js';
 
 export const FULLSCREEN_VERT = /* glsl */ `
@@ -767,32 +768,38 @@ void main() {
 }
 `;
 
-const SHADOW_LOOKUP = /* glsl */ `
-uniform sampler2D uShadowAtlas;
+// The clouds read the atlas for their own shading, solid bodies for theirs (see
+// skyLight.js). Both name their own uniforms. `eye` is the camera in cloud space.
+export const shadowLookup = (name, atlas, eye) => /* glsl */ `
+vec3 ${name}Origin(float pitch) { return floor(${eye} / pitch) - 23.5; }
 
-vec4 sampleShadowLevel(vec3 wp, int level) {
-  float pitch = CELL_METRES[level];
-  vec3 p = clamp(wp / pitch - gridOrigin(pitch), 0.0, 47.0);
+vec4 ${name}Level(vec3 wp, int level) {
+  float pitch = level == 0 ? 18.0 : level == 1 ? 62.0 : 220.0; // CELL_METRES
+  vec3 p = clamp(wp / pitch - ${name}Origin(pitch), 0.0, 47.0);
   // Sample inside the texel centers so bilinear filtering never crosses tiles.
   vec2 uv = (p.xy + 0.5) / 48.0 + vec2(0.0, float(level * 6));
   float z = min(floor(p.z), 46.0);
   vec2 a = vec2(mod(z, 8.0), floor(z / 8.0));
   vec2 b = vec2(mod(z + 1.0, 8.0), floor((z + 1.0) / 8.0));
-  return mix(texture(uShadowAtlas, (uv + a) / vec2(8.0, 18.0)),
-             texture(uShadowAtlas, (uv + b) / vec2(8.0, 18.0)), p.z - z);
+  return mix(textureLod(${atlas}, (uv + a) / vec2(8.0, 18.0), 0.0),
+             textureLod(${atlas}, (uv + b) / vec2(8.0, 18.0), 0.0), p.z - z);
 }
 
-vec4 cloudShadow(vec3 wp, float distanceAlongRay) {
+vec4 ${name}(vec3 wp, float distanceAlongRay) {
   // Blend before reaching the edge, even for an axial ray just before
   // the camera crosses a grid cell. Snapped origins keep the light stable.
-  if (distanceAlongRay >= 22.0 * CELL_METRES.y) return sampleShadowLevel(wp, 2);
-  int level = distanceAlongRay < 22.0 * CELL_METRES.x ? 0 : 1;
-  vec4 shadow = sampleShadowLevel(wp, level);
-  float fade = smoothstep(17.0, 22.0, distanceAlongRay / CELL_METRES[level]);
-  if (fade > 0.0) shadow = mix(shadow, sampleShadowLevel(wp, level + 1), fade);
+  if (distanceAlongRay >= 22.0 * 62.0) return ${name}Level(wp, 2);
+  int level = distanceAlongRay < 22.0 * 18.0 ? 0 : 1;
+  vec4 shadow = ${name}Level(wp, level);
+  float fade = smoothstep(17.0, 22.0, distanceAlongRay / (level == 0 ? 18.0 : 62.0));
+  if (fade > 0.0) shadow = mix(shadow, ${name}Level(wp, level + 1), fade);
   return shadow;
 }
+`;
 
+const SHADOW_LOOKUP = /* glsl */ `
+uniform sampler2D uShadowAtlas;
+${shadowLookup('cloudShadow', 'uShadowAtlas', '(uCameraPos + uWorldOffset)')}
 `;
 
 const CLOUD_DENSITY = /* glsl */ `
@@ -982,6 +989,10 @@ ${SHADOW_LOOKUP}
 uniform sampler3D uBoltLightTex;
 uniform vec3 uWakeLight;
 uniform vec4 uProbe;
+uniform int uBodyCount;
+uniform vec4 uBody[${MAX_BODIES}];      // place from the camera, radius
+uniform vec4 uBodyGlow[${MAX_BODIES}];  // light it gives off, how solid its shade is
+uniform vec4 uBodyDrift[${MAX_BODIES}]; // where its vapour trails to, how much there is
 uniform int uLightningCount;
 uniform ivec4 uBoltChannels;
 in vec2 vUv;
@@ -1026,6 +1037,63 @@ float probeShadow(vec3 samplePos) {
   float fabric = 1.0 - smoothstep(0.36, 1.0, length(canopy / (axes + penumbra)));
   return max(body, 0.66 * fabric) * size / (size + penumbra)
        * smoothstep(0.0, size, depth) * (1.0 - smoothstep(450.0, 1150.0, depth));
+}
+
+// The animals, as the air around them feels them. Returns the sunlight they
+// leave in x and the skylight in y. The sun is wide in a sky full of cloud, so
+// their shade is soft from the start and fades out below them.
+vec2 bodyShade(vec3 p) {
+  vec2 light = vec2(1.0);
+  for (int i = 0; i < uBodyCount; i++) {
+    vec3 q = p - uBody[i].xyz;
+    float size = uBody[i].w, depth = -dot(q, uSunDir), solid = uBodyGlow[i].w;
+    light.y *= 1.0 - 0.55 * solid * exp(-dot(q, q) / (size * size * 1.7));
+    if (depth < -0.6 * size || depth > 820.0) continue;
+    float soft = 0.22 * size + 0.085 * max(depth, 0.0);
+    float across = length(q + depth * uSunDir);
+    float share = size / (size + 0.7 * soft);
+    light.x *= 1.0 - 0.92 * solid * share * share * (1.0 - smoothstep(max(0.0, 0.85 * size - soft), 0.9 * size + soft, across))
+      * smoothstep(-0.6 * size, 0.5 * size, depth) * (1.0 - smoothstep(380.0, 820.0, depth));
+  }
+  return light;
+}
+
+vec3 bodyGlow(vec3 p) {
+  vec3 glow = vec3(0.0);
+  for (int i = 0; i < uBodyCount; i++) {
+    vec3 q = (p - uBody[i].xyz) / uBody[i].w;
+    float d2 = dot(q, q);
+    // Falls off faster than a lamp in clear air: the cloud drinks it up.
+    if (d2 < 12.0) glow += uBodyGlow[i].rgb * pow(1.0 - d2 / 12.0, 2.0) * 1.9 / (0.45 + d2);
+  }
+  return glow;
+}
+
+// Vapour that gathers under a body and trails off behind it. It joins the
+// density of the clouds, so sun, shade and the living light fall on it too.
+float bodyVeil(vec3 p, vec3 wp) {
+  float veil = 0.0;
+  for (int i = 0; i < uBodyCount; i++) {
+    float size = uBody[i].w;
+    vec3 q = (p - uBody[i].xyz) / size;
+    if (dot(q, q) > 16.0) continue;
+    vec3 back = uBodyDrift[i].xyz;
+    float along = clamp(dot(q, back), 0.0, 2.8);
+    q -= back * along * 0.82;
+    q.y = q.y * (q.y > 0.0 ? 1.25 : 0.8) + 0.18; // it hangs rather than rises
+    float r = length(q) / (1.0 + 0.14 * along);
+    if (r > 1.9) continue;
+    float shell = smoothstep(1.9, 1.15, r) * smoothstep(0.45, 1.0, r + 0.5 * along)
+                * smoothstep(0.62, -0.60, q.y);
+    // Strands as wide as a tenth of the body, drawn out along its wake.
+    vec3 at = wp / max(24.0, size);
+    at -= back * dot(at, back) * 0.55;
+    vec4 broad = texture(uShapeTex, at * 0.31 + back * uFlowTime * 0.006);
+    vec4 fine = texture(uDetailTex, at * 0.92 + vec3(0.0, uFlowTime * 0.011, 0.0));
+    float wisp = broad.r * 0.66 + fine.r * 0.34;
+    veil += uBodyDrift[i].w * shell * smoothstep(0.50, 0.86, wisp + 0.10 * shell) * (1.0 - 0.25 * along) * min(1.0, 45.0 / size);
+  }
+  return veil;
 }
 
 // ============================================================================
@@ -1622,6 +1690,8 @@ void main() {
       strataFactor, bandTintCue, upperBank, detailAO, sunSlope, wispCue, morphCue, weatherSample, trail
     );
 
+    if (uBodyCount > 0 && t < 900.0) density += bodyVeil(localPos, worldPos) * (0.16 + 0.22 * uHazeAmount + 0.10 * uFogBankDensity);
+
     if (t < 32.0 && density > 0.01) {
       nearCloudDensity = max(nearCloudDensity, clamp(density * 1.25 * (1.0 - t / 32.0), 0.0, 1.0));
     }
@@ -1705,6 +1775,13 @@ void main() {
         }
       }
 
+      vec2 bodies = vec2(1.0);
+      vec3 glowNear = vec3(0.0);
+      if (uBodyCount > 0 && t < 1500.0 && (density > 0.0022 || fogBank > 0.02)) {
+        bodies = bodyShade(localPos);
+        glowNear = bodyGlow(localPos);
+      }
+
       bool needsShaft = cosTheta > 0.12 && t < 2100.0 && transmittance > 0.14 && sunAltitudeAtten > 0.08;
       vec4 shadow = vec4(0.0);
       if (density > 0.0022 || needsShaft) shadow = cloudShadow(worldPos, t);
@@ -1785,6 +1862,7 @@ void main() {
         vec3 sunRadiance = uSunColor * sampleSunVis;
         float sunMask = 1.0;
         if (uProbe.w > 0.01) sunMask -= 0.94 * probeShadow(localPos);
+        sunMask *= bodies.x;
         sunRadiance *= sunMask;
         if (ePenumbra > 0.01) {
           // Fiery burnt-copper / rose-gold eclipse penumbra tint along cloud rims straddling the umbra boundary!
@@ -1828,6 +1906,7 @@ void main() {
         }
         vec3 skyBounce = coolSkyCrevice * (1.0 - litMix) * detailAO * (1.0 - sampleAbyss);
         ambientLight += skyBounce * (0.20 + 0.64 * skyAccess);
+        ambientLight *= bodies.y;
         cloudAlbedo += vec3(0.028 + 0.15 * skyAccess) * (1.0 - litMix);
         if (uEclipseAmount > 0.005) {
           ambientLight *= mix(1.0, 0.30, eUmbra);
@@ -1851,7 +1930,8 @@ void main() {
         localColor = scatteredSun
                    + cloudAlbedo * ambientLight
                    + iridLight * uSunColor * 0.28
-                   + lightningLight * (0.48 + 0.52 * bandAlbedo);
+                   + lightningLight * (0.48 + 0.52 * bandAlbedo)
+                   + glowNear * (0.35 + 0.65 * bandAlbedo) * detailAO;
 
         // Physical Wavelength-Tinted Optical-Depth Aerial Perspective (starts at 420m -> razor-crisp foreground!)
         float aerialDist = max(0.0, t - 420.0);
@@ -1879,7 +1959,8 @@ void main() {
           vec3 mistAlbedo = mix(horizonAerialCol * 0.96, mix(uCloudMid * 0.78, uCloudLit * 0.94, fogWispCue), 0.44);
           vec3 mistSun = airSunCol * sunAltitudeAtten * airEclipseScale * (0.06 + 0.38 * hgMed) * shaftShadow * (1.0 - uStormIntensity * 0.38);
           vec3 mistAmbient = mix(uAmbientBottom, uAmbientTop, 0.45 + 0.35 * fogWispCue) * (0.46 * mix(1.0, 0.22, abyssDepth) * mix(1.0, 0.32, eUmbra)) + auroraBounceCol * 0.22;
-          vec3 fogBankCol = mistAlbedo * (mistSun + mistAmbient)
+          vec3 fogBankCol = mistAlbedo * (mistSun * bodies.x + mistAmbient * bodies.y)
+                          + glowNear * 0.8
                           + godRay * 0.64
                           + lightningLight * 0.72;
           float bankMix = clamp((fogBank * 0.0062) / max(1e-6, fogBank * 0.0062 + ambientHaze * 0.014), 0.0, 1.0);

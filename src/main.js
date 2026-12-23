@@ -5,6 +5,7 @@ import { BIOMES, BiomeDirector } from './world/biomes.js';
 import { HDRPipeline, QUALITY_PRESETS } from './rendering/HDRPipeline.js';
 import { JovianEcosystem } from './entities/creatures.js';
 import { ScenarioMenagerieSystem } from './entities/scenarioCreatures.js';
+import { BodyField } from './entities/bodyField.js';
 import { EncounterDirector } from './entities/encounterDirector.js';
 import { HuntersAndPreySystem } from './entities/huntersAndPrey.js';
 import { WeatherField } from './world/weatherField.js';
@@ -216,6 +217,7 @@ function init() {
   const ecosystem = new JovianEcosystem(scene, textureLoader);
   const scenarioMenagerie = new ScenarioMenagerieSystem(scene);
   const huntersAndPrey = new HuntersAndPreySystem(scene, textureLoader);
+  const bodies = new BodyField();
   const encounters = new EncounterDirector(ecosystem, scenarioMenagerie, huntersAndPrey);
   const weather = new WeatherField();
   const stormSystem = new StormAndParticleSystem(scene, textureLoader, pipeline.cloudFieldUniforms);
@@ -1214,6 +1216,7 @@ function init() {
         weather
       ) || lastHuntResult;
       encounters.update(camera, dt, effectiveStorm, eclipseAmount);
+      bodies.update(encounters.catalog, camera, dt, weather.gust, settings.biolumMultiplier);
       weather.trackWake(dt, encounters.lead);
 
       if (lastHuntResult.huntStrikeEvent) {
@@ -1286,6 +1289,7 @@ function init() {
         biome,
         weather,
         probe: scenarioMenagerie.probe,
+        bodies,
         biolumMultiplier: settings.biolumMultiplier,
         worldOffset: flight.worldOffset,
         altitudeY,
@@ -1431,6 +1435,7 @@ function init() {
         weather
       ) || lastHuntResult;
       encounters.update(camera, dt, effectiveStorm, eclipseAmount);
+      bodies.update(encounters.catalog, camera, dt, weather.gust, settings.biolumMultiplier);
       weather.trackWake(dt, encounters.lead);
 
       syncSceneLights(biome, effectiveStorm, lastStormResult.activeBolts, auroraPulse, altitudeY, eclipseAmount);
@@ -1440,6 +1445,7 @@ function init() {
         biome,
         weather,
         probe: scenarioMenagerie.probe,
+        bodies,
         biolumMultiplier: settings.biolumMultiplier,
         worldOffset: flight.worldOffset,
         altitudeY,

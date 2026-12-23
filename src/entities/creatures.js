@@ -1,5 +1,6 @@
 import { gasCells, twistChambers, windSpiral } from './alienForms.js';
 import * as THREE from 'three';
+import { skyLight } from '../rendering/skyLight.js';
 import { airFade } from './visibility.js';
 import {
   FLOATER_DOME_VERT,
@@ -1098,6 +1099,7 @@ export class JovianEcosystem {
 
     // Shared global HDR atmosphere / lighting / 11-biome / V8 micro-texture uniform objects (O(1) per-frame updates!)
     this.sharedUniforms = {
+      ...skyLight,
       uTime: { value: 0 },
       uSunDir: { value: new THREE.Vector3(0.46, 0.56, -0.68).normalize() },
       uSunColor: { value: new THREE.Color(0xffe1a6).multiplyScalar(4.4) },

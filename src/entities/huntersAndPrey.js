@@ -1,5 +1,6 @@
 import { gasCells, windSpiral } from './alienForms.js';
 import * as THREE from 'three';
+import { skyLight } from '../rendering/skyLight.js';
 import { AIR_END, airFade } from './visibility.js';
 import {
   PREY_SHOAL_VERT,
@@ -640,6 +641,7 @@ export class HuntersAndPreySystem {
 
     // Shared global HDR atmospheric / lighting / lightning / PBR micro-texture uniforms
     this.sharedUniforms = {
+      ...skyLight,
       uTime: { value: 0 },
       uSunDir: { value: new THREE.Vector3(0.36, 0.42, -0.83).normalize() },
       uSunColor: { value: new THREE.Color(0xffe4ad).multiplyScalar(3.6) },

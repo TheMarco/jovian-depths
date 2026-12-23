@@ -5,6 +5,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { helixCrown, ionLattice, fluxSpire } from './alienForms.js';
 import { ColonyResponse } from './colonyResponse.js';
 import { createPigmentTile } from '../world/pigment.js';
+import { SKY_LIGHT_GLSL, skyLight } from '../rendering/skyLight.js';
 
 // Three procedural lifeforms and the Galileo descent probe share the same
 // atmospheric scattering and floating-origin coordinates.
@@ -148,6 +149,7 @@ uniform vec3 uScSunDir;
 uniform vec3 uScSunColor;
 uniform vec3 uScSkyZenith;
 uniform vec3 uScSkyHorizon;
+uniform vec3 uScAmbientTop;
 uniform vec3 uScAmbientBottom;
 uniform vec3 uScFogColor;
 uniform float uScHazeAmount;
@@ -159,6 +161,7 @@ uniform float uScAuroraStrength;
 varying vec3 vScWorldPos;
 varying vec3 vScWorldNormal;
 varying vec3 vScLocalPos;
+${SKY_LIGHT_GLSL}
 
 float scHash31(vec3 p) {
   p = fract(p * 0.1031);
@@ -296,14 +299,15 @@ function buildScFragPost(archetype) {
     // The body faces away from the sun, so the open sky around it does most of
     // the work. Without this fill the whole animal reads as a dark cut-out.
     vec3 around = mix(uScAmbientBottom * 1.2 + uScFogColor * 0.35, uScSkyZenith * 0.85 + uScSkyHorizon * 0.42, scN.y * 0.5 + 0.5);
+    around = mix(around, fillTop * 1.15, uEnv.x);
     float hollow = 0.42 + 0.58 * smoothstep(-0.9, 0.75, dot(scN, normalize(tissue + 0.0001)) + 0.6 * fine - 0.3);
-    scCol = skin * (around * 1.25 + vec3(0.050, 0.055, 0.085)) * hollow
-      + skin * uScSunColor * scStormDim * (0.30 * max(dot(scN, scL), 0.0));
+    scCol = skin * (around * 1.25 + vec3(0.050, 0.055, 0.085) * (1.0 - uEnv.x)) * hollow
+      + skin * sunLight * scStormDim * (mix(0.30, 0.42, uEnv.x) * max(dot(scN, scL), 0.0));
 
     // Interference colours, strongest where the surface turns edge-on.
     float thickness = 250.0 + 190.0 * pigment + 120.0 * cells + 36.0 * fibre;
     vec3 film = scThinFilm(thickness, scNdotV);
-    vec3 reflected = around * 0.8 + uScSunColor * scStormDim * 0.13;
+    vec3 reflected = mix(around * 0.8 + sunLight * scStormDim * 0.13, mirrorHigh * 0.62 + sunLight * scStormDim * 0.05, uEnv.x);
     scCol += reflected * film * (0.10 + 0.85 * scFresnel) * (0.45 + 0.55 * veil + 0.35 * step(1.5, kind));
 
     // Light-bearing threads, with bright organs strung along them.
@@ -315,21 +319,24 @@ function buildScFragPost(archetype) {
     float organ = smoothstep(0.52, 0.9, bead) * exp(-pow((fract(thread.x) - 0.5) * 3.4, 2.0));
     float activity = (0.30 + 0.85 * pulse + 0.7 * uScRhythm * pulse + 1.4 * response + 0.4 * uScImpulse.w)
       * smoothstep(0.26, 0.66, pigment + 0.22 * flush) * uScBiolumMult;
-    scCol += ${sparkTint} * (line * (0.34 + 1.15 * organ) + halo * (0.07 + 0.42 * organ)) * activity * (1.0 - 0.6 * step(1.5, kind));
-    scCol += lumens * islands * (0.02 + 0.07 * uScRhythm + 0.20 * response) * uScBiolumMult;
+    scCol += ${sparkTint} * (line * (0.34 + 1.15 * organ) + halo * (0.07 + 0.42 * organ)) * activity * (1.0 - 0.6 * step(1.5, kind)) * mix(1.0, glowEase, 0.6);
+    scCol += lumens * islands * (0.02 + 0.07 * uScRhythm + 0.20 * response) * uScBiolumMult * glowEase;
     ${archetype === 'lattice' ? `
     // The inside of the cage is lit by its own sun.
     vec3 toCore = vec3(-0.035, 0.034, 0.018) - tissue;
     float inner = max(dot(normalize(vScRestNormal) * (gl_FrontFacing ? 1.0 : -1.0), normalize(toCore)), 0.0);
-    scCol += (skin * 5.0 + 0.10) * vec3(2.3, 1.02, 0.20) * inner * (0.42 + 0.35 * uScRhythm) * uScBiolumMult;` : ''}
+    scCol += (skin * 5.0 + 0.10) * vec3(2.3, 1.02, 0.20) * inner * (0.42 + 0.35 * uScRhythm) * uScBiolumMult * mix(1.0, glowEase, 0.7);` : ''}
     ${archetype === 'spire' ? `
     // Sails glow where they meet the discharge, then cool towards the rim.
     float mast = length(tissue.xz);
-    scCol += (skin * 3.0 + 0.06) * vec3(2.7, 0.14, 1.25) * exp(-mast * 17.0) * (0.55 + 0.6 * pulse + 0.4 * uScRhythm) * uScBiolumMult;` : ''}
+    scCol += (skin * 3.0 + 0.06) * vec3(2.7, 0.14, 1.25) * exp(-mast * 17.0) * (0.55 + 0.6 * pulse + 0.4 * uScRhythm) * uScBiolumMult * mix(1.0, glowEase, 0.6);` : ''}
 
     // Thin sheets carry the sun straight through; strands stay dark against it.
     float through = smoothstep(-0.25, 0.95, dot(-scV, scL));
-    vec3 ember = uScSunColor * ${archetype === 'spire' ? 'mix(vec3(0.27, 0.075, 0.13), vec3(0.95, 0.40, 0.17), smoothstep(0.13, 0.34, length(tissue.xz)))' : 'vec3(1.05, 0.47, 0.17)'} * scStormDim;
+    vec3 ember = sunLight * ${archetype === 'spire' ? 'mix(vec3(0.27, 0.075, 0.13), vec3(0.95, 0.40, 0.17), smoothstep(0.13, 0.34, length(tissue.xz)))' : 'vec3(1.05, 0.47, 0.17)'} * scStormDim;
+    // The sheets take their light from whatever stands behind them.
+    vec3 stain = ember / max(dot(ember, ENV_LUMA), 0.0001);
+    ember = mix(ember, (behindGlow * 1.15 + sunLight * 0.10) * mix(vec3(1.0), stain, 0.42), uEnv.x);
     scCol += ember * (0.035 + ${archetype === 'spire' ? '0.13' : '0.40'} * through) * veil * (0.35 + 0.65 * fine) * (0.55 + 0.45 * fibre);
     float edgeLight = scSafePow(1.0 - abs(dot(scN, scV)), 1.7);
     scCol += ember * edgeLight * (0.10 + 0.52 * through) * (0.45 + 0.75 * cells);
@@ -345,13 +352,14 @@ function buildScFragPost(archetype) {
     vec3 scR = reflect(-scV, scN);
     float scReflUp = clamp(scR.y * 0.5 + 0.5, 0.0, 1.0);
     vec3 scEnvRefl = mix(uScAmbientBottom * 0.55, mix(uScSkyHorizon * 0.72, uScSkyZenith * 0.78, smoothstep(0.45, 0.92, scReflUp)), scReflUp);
+    scEnvRefl = mix(scEnvRefl, mirrorHigh * 0.5, uEnv.x);
     vec3 scH = normalize(scL + scV);
     float scMetalGlint = scSafePow(max(dot(scN, scH), 0.0), 72.0) * 0.85;
     // Warm amber / cyan reflection from upper antenna strobe beacon onto top deck
     float scTopDeck = smoothstep(0.05, 0.48, vScLocalPos.y) * smoothstep(-0.1, 0.7, scN.y);
     vec3 scBeaconTint = vec3(1.85, 1.05, 0.28);
     vec3 scBeaconBounce = scBeaconTint * scTopDeck * uScBeaconPulse * 0.55;
-    scCol += scEnvRefl * (0.14 + 0.48 * scFresnel) + uScSunColor * scMetalGlint * (0.28 + 0.72 * scFresnel) * scStormDim + scBeaconBounce;
+    scCol += scEnvRefl * (0.14 + 0.48 * scFresnel) + sunLight * scMetalGlint * (0.28 + 0.72 * scFresnel) * scStormDim + scBeaconBounce;
     `;
   }
 
@@ -384,13 +392,18 @@ function buildScFragPost(archetype) {
   float scFresnel = scSafePow(1.0 - scNdotV, 3.2);
   float scSharpEdge = scSafePow(1.0 - scNdotV, 5.0);
   float scStormDim = 1.0 - uScStorm * 0.34;
+  gatherLight(vScWorldPos, scN, scV, scL, uScSunColor, uScSkyZenith, uScSkyHorizon, uScAmbientTop, uScAmbientBottom, uScFogColor, ${archetype === 'probe' ? '0.25' : '0.35'});
+  ${archetype === 'probe' ? `// The hull is lit by the scene's lamps. Give them the colour of this sky.
+  vec3 scTint = fillTop + sunLight * 0.3 * sunOpen;
+  scCol *= mix(vec3(1.0), scTint / max(dot(scTint, ENV_LUMA), 0.001) * (0.45 + 0.55 * sunOpen), uEnv.x);` : ''}
 
   // Subtle Cosmos chiaroscuro sunlit rim matching volumetric clouds & native fauna
   float scRimDrive = (smoothstep(-0.32, 0.92, dot(-scV, scL)) * 0.72 + smoothstep(-0.18, 0.72, dot(scN, scL)) * 0.52) * scStormDim;
-  scCol += uScSunColor * (scFresnel * 0.12 + scSharpEdge * 0.24) * scRimDrive;
-  scCol += uScSkyHorizon * scFresnel * 0.09 * smoothstep(-0.3, 0.7, scN.y);
+  // In front of a painting an edge shows the light that stands behind it.
+  vec3 scEdge = sunLight * (scFresnel * 0.12 + scSharpEdge * 0.24) * scRimDrive + uScSkyHorizon * scFresnel * 0.09 * smoothstep(-0.3, 0.7, scN.y);
+  scCol += mix(scEdge, behindGlow * (scFresnel * 0.24 + scSharpEdge * 0.40), uEnv.x);
   if (uScAuroraStrength > 0.01) {
-    scCol += uScAuroraColorA * (smoothstep(-0.15, 0.85, scN.y) * 0.22 + scFresnel * 0.35) * uScAuroraStrength * 0.42;
+    scCol += uScAuroraColorA * (smoothstep(-0.15, 0.85, scN.y) * 0.22 + scFresnel * 0.35) * uScAuroraStrength * 0.42 * (1.0 - 0.7 * uEnv.x);
   }
 
   ${archetypeFx}
@@ -398,13 +411,11 @@ function buildScFragPost(archetype) {
   // Wavelength-tinted Jovian aerial perspective matching V7 volumetric clouds
   float scDist = length(vScWorldPos - cameraPosition);
   float scFogScale = (0.00028 + uScHazeAmount * 0.00036 + max(0.0, uScFogBankDensity - 0.8) * 0.00016) * ${archetype === 'probe' ? '0.68' : '0.80'};
-  vec3 scAerialTrans = exp(-vec3(0.84, 0.98, 1.24) * scFogScale * scDist);
   float scWrapFade = 1.0 - smoothstep(0.10, 0.72, uScEdgeFade);
   float scSunAlign = scSafePow(max(dot(-scV, scL), 0.0), 5.0);
-  vec3 scHazeCol = mix(uScFogColor * 0.60, uScSkyHorizon * 0.56, 0.44)
-                 + uScSunColor * scSunAlign * 0.07
-                 + uScAuroraColorA * uScAuroraStrength * 0.035;
-  vec3 scVeiled = scCol * scAerialTrans + scHazeCol * (vec3(1.0) - scAerialTrans);
+  airTone += (sunLight * scSunAlign * 0.07 + uScAuroraColorA * uScAuroraStrength * 0.035) * (1.0 - uEnv.x);
+  vec3 scHazeCol = airTone;
+  vec3 scVeiled = throughAir(scCol, scDist, scFogScale);
   scCol = mix(scVeiled, scHazeCol, clamp(scWrapFade * 0.90, 0.0, 0.92));
 
   gl_FragColor.rgb = clamp(max(scCol, vec3(0.0)), vec3(0.0), vec3(24.0));
@@ -481,6 +492,8 @@ in vec3 vLocalPos;
 
 layout(location = 0) out vec4 fragColor;
 
+${SKY_LIGHT_GLSL}
+
 float hash21(vec2 p) {
   p = fract(p * vec2(123.34, 456.21));
   p += dot(p, p + 45.32);
@@ -518,6 +531,7 @@ void main() {
   vec3 N = normalize(vWorldNormal);
   if (!gl_FrontFacing) N = -N;
   vec3 L = normalize(uScSunDir);
+  gatherLight(vWorldPos, N, V, L, uScSunColor, uScSkyHorizon, uScSkyHorizon, uScAmbientTop, uScAmbientBottom, uScFogColor, 0.9);
 
   // Seamless periodic angle for tattered skirt & 16 Dacron radial gores (8 aligned directly with riser tapes!)
   float ang = atan(vLocalPos.z, vLocalPos.x);
@@ -555,21 +569,20 @@ void main() {
 
   float stormDim = 1.0 - uScStorm * 0.32;
   float wrapDiff = clamp((dot(N, L) + 0.32) / 1.32, 0.0, 1.0);
-  vec3 amb = mix(uScAmbientBottom * 0.48, uScAmbientTop * 0.56, N.y * 0.5 + 0.5);
+  vec3 amb = mix(fillBottom * 0.48, fillTop * 0.56, max(N.y * 0.5 + 0.5, uEnv.x));
 
   // Luminous backlit translucent Dacron transmission when sunlight passes through the tattered canopy
   float backLight = safePow(clamp(dot(V, -normalize(L + N * 0.35)), 0.0, 1.0), 2.4);
   vec3 transGlow = mix(vec3(1.15, 0.78, 0.42), vec3(1.25, 0.52, 0.22), isOrangeGore * 0.6)
-                 * uScSunColor * (0.14 + backLight * 0.46) * (1.0 - seamTape * 0.7) * stormDim;
+                 * mix(sunLight * (0.14 + backLight * 0.46), behindGlow * 0.42 + sunLight * backLight * 0.30, uEnv.x) * (1.0 - seamTape * 0.7) * stormDim;
 
-  vec3 col = baseCloth * (uScSunColor * wrapDiff * 0.28 * stormDim + amb) + transGlow;
+  vec3 col = baseCloth * (sunLight * wrapDiff * 0.28 * stormDim + amb) + transGlow;
 
   // Wavelength-tinted aerial perspective
   float dist = length(vWorldPos - cameraPosition);
   float fogScale = (0.00028 + uScHazeAmount * 0.00036 + max(0.0, uScFogBankDensity - 0.8) * 0.00016) * 0.72;
-  vec3 trans = exp(-vec3(0.84, 0.98, 1.24) * fogScale * dist);
-  vec3 hazeCol = mix(uScFogColor * 0.60, uScSkyHorizon * 0.56, 0.44) + uScAuroraColorA * uScAuroraStrength * 0.035;
-  col = col * trans + hazeCol * (vec3(1.0) - trans);
+  airTone += uScAuroraColorA * uScAuroraStrength * 0.035 * (1.0 - uEnv.x);
+  col = throughAir(col, dist, fogScale);
 
   // Translucent weathered Dacron alpha (seam tapes slightly denser, frayed edges feather softly)
   float baseAlpha = mix(0.68, 0.88, seamTape) * clothMask * clamp(uScEdgeFade, 0.0, 1.0);
@@ -624,20 +637,21 @@ in vec3 vWorldNormal;
 
 layout(location = 0) out vec4 fragColor;
 
+${SKY_LIGHT_GLSL}
+
 void main() {
   vec3 N = normalize(vWorldNormal);
   vec3 V = normalize(cameraPosition - vWorldPos);
   vec3 L = normalize(uScSunDir);
+  gatherLight(vWorldPos, N, V, L, uScSunColor, uScSkyHorizon, uScSkyHorizon, uScAmbientTop, uScAmbientTop, uScFogColor, 0.9);
   vec3 H = normalize(L + V);
   float diff = clamp((dot(N, L) + 0.35) / 1.35, 0.0, 1.0);
   float spec = pow(max(1e-5, max(dot(N, H), 0.0)), 36.0) * 0.55;
-  vec3 col = vec3(0.32, 0.29, 0.25) * (uScSunColor * diff * 0.30 * (1.0 - uScStorm * 0.3) + uScAmbientTop * 0.55)
-           + uScSunColor * spec * 0.35;
+  vec3 col = vec3(0.32, 0.29, 0.25) * (sunLight * diff * 0.30 * (1.0 - uScStorm * 0.3) + fillTop * 0.55)
+           + sunLight * spec * 0.35;
 
   float dist = length(vWorldPos - cameraPosition);
-  vec3 trans = exp(-vec3(0.84, 0.98, 1.24) * (0.00028 + uScHazeAmount * 0.00036) * 0.72 * dist);
-  vec3 hazeCol = mix(uScFogColor * 0.60, uScSkyHorizon * 0.56, 0.44);
-  col = col * trans + hazeCol * (vec3(1.0) - trans);
+  col = throughAir(col, dist, (0.00028 + uScHazeAmount * 0.00036) * 0.72);
   fragColor = vec4(clamp(max(col, vec3(0.0)), vec3(0.0), vec3(24.0)), 1.0);
 }
 `;
@@ -924,6 +938,7 @@ export class ScenarioMenagerieSystem {
     pigment.magFilter = THREE.LinearFilter;
     pigment.needsUpdate = true;
     this.sharedUniforms = {
+      ...skyLight,
       uScPigment: { value: pigment },
       uScTime: { value: 0 },
       uScGust: { value: new THREE.Vector3() },

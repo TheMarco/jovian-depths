@@ -13,6 +13,8 @@
  *  8. Curling Tendril Mist Wrap (grazing-faded premultiplied translucent mist collars)
  */
 
+import { SKY_LIGHT_GLSL } from '../rendering/skyLight.js';
+
 const COMMON_FRAG_HEADER = /* glsl */ `
 precision highp float;
 
@@ -135,6 +137,12 @@ vec3 perturbNormal(vec3 N, vec3 worldPos, vec2 uv, vec3 mapN, float strength) {
   return normalize(T * nLocal.x + B * nLocal.y + N * max(0.08, nLocal.z));
 }
 
+${SKY_LIGHT_GLSL}
+// The light at this point of the body. Everything below works with it.
+void lightHere(vec3 at, vec3 n, vec3 v, float rough) {
+  gatherLight(at, n, v, normalize(uSunDir), uSunColor, uSkyZenith, uSkyHorizon, uAmbientTop, uAmbientBottom, uFogColor, rough);
+}
+
 // Evaluate dynamic HDR lightning contribution from up to 4 active superbolts
 void evalLightning(
   vec3 worldPos,
@@ -171,7 +179,8 @@ vec3 evalAuroraBounce(vec3 worldPos, vec3 N, vec3 V, float intensityScale) {
   float curtainWave = 0.5 + 0.5 * sin(worldPos.x * 0.014 + worldPos.z * 0.011 + uTime * 0.85 + sin(worldPos.y * 0.02) * 1.5);
   float shimmer = 0.55 + 0.45 * sin(worldPos.x * 0.036 - uTime * 1.65 + worldPos.z * 0.022);
   vec3 auroraCol = mix(uAuroraColorA, uAuroraColorB, curtainWave);
-  return auroraCol * (upward * 0.45 + rim * 0.72) * shimmer * uAuroraStrength * intensityScale;
+  // A painted aurora already lights the skin from where it stands.
+  return auroraCol * (upward * 0.45 + rim * 0.72) * shimmer * uAuroraStrength * intensityScale * (1.0 - 0.7 * uEnv.x);
 }
 
 // Frosty ice-crystal grazing rim sheen + pinpoint prismatic diamond sparkles
@@ -182,6 +191,7 @@ vec3 evalCrystalIridescence(vec3 localPos, vec3 N, vec3 V, vec3 L, float frostSc
   float fresnel = safePow(1.0 - NdotV, 3.2);
   vec3 irid = thinFilmPalette((1.0 - NdotV) * 1.65 + localPos.y * 0.85 + uTime * 0.08);
   vec3 frostRim = mix(vec3(0.55, 0.92, 1.15), irid, 0.55) * fresnel * (uIridescence * 0.34 + uDiamondRain * 0.42);
+  frostRim *= mix(1.0, min(1.3, 1.5 * dot(behindGlow, ENV_LUMA)), uEnv.x);
 
   vec3 sparkle = vec3(0.0);
   if (uDiamondRain > 0.05) {
@@ -212,9 +222,14 @@ vec3 evalChiaroscuroRim(vec3 N, vec3 V, vec3 L, float stormDim, float strength) 
   float backAlign = smoothstep(-0.35, 0.95, dot(-V, L));
   float crestLit = smoothstep(-0.18, 0.72, dot(N, L));
   float rimDrive = (backAlign * 0.78 + crestLit * 0.58) * stormDim;
-  vec3 sunRim = uSunColor * (grazing * 0.16 + sharpEdge * 0.34) * rimDrive;
-  vec3 skySkim = uSkyHorizon * grazing * 0.10 * smoothstep(-0.3, 0.7, N.y);
-  return (sunRim + skySkim) * strength;
+  vec3 sunRim = sunLight * (grazing * 0.16 + sharpEdge * 0.34) * rimDrive;
+  vec3 skySkim = mirrorLow * grazing * 0.10 * smoothstep(-0.3, 0.7, N.y);
+  // In front of a painting the edge shows the light that stands behind it, so
+  // it is bright against the sun and hardly there against a dark cloud.
+  float facing = safePow(max(dot(-V, L), 0.0), 6.0);
+  vec3 around = behindGlow * (grazing * 0.30 + sharpEdge * 0.55)
+              + sunLight * sharpEdge * (0.05 * crestLit + 0.22 * facing) * stormDim;
+  return mix(sunRim + skySkim, around, uEnv.x) * strength;
 }
 
 // Fiery copper-crimson cyclone/squall underlighting + phosphine cavern upwelling
@@ -224,21 +239,18 @@ vec3 evalBiomeUnderlight(vec3 N, vec3 V, float strength) {
   float warmth = clamp((uAccentColor.r - uAccentColor.b) * 1.1 + uSpriteStorm * 0.75, 0.0, 1.35);
   vec3 fieryUp = uAccentColor * (0.22 * warmth + 0.14 * uSpriteStorm) * (downMask * 0.85 + rim * 0.45);
   vec3 bioUp = uAccentColor * max(0.0, uBiolumMult - 1.1) * 0.14 * downMask;
-  return (fieryUp + bioUp) * strength;
+  return (fieryUp + bioUp) * strength * (1.0 - 0.75 * uEnv.x);
 }
 
 // Physical wavelength-tinted aerial perspective matching V7 volumetric clouds + biome smoke dissolution
 vec3 applyAerialIntegration(vec3 color, vec3 worldPos, vec3 viewDir, float strength) {
   float dist = length(worldPos - cameraPosition);
   float fogScale = (0.00028 + uHazeAmount * 0.00036 + max(0.0, uFogBankDensity - 0.8) * 0.00016) * strength;
-  vec3 aerialBeta = vec3(0.84, 0.98, 1.24) * fogScale;
-  vec3 aerialTrans = exp(-aerialBeta * dist);
   float wrapFade = 1.0 - smoothstep(0.10, 0.72, uScaleFade);
   float sunAlign = safePow(max(dot(-viewDir, uSunDir), 0.0), 5.0);
-  vec3 hazeCol = mix(uFogColor * 0.60, uSkyHorizon * 0.56, 0.44)
-               + uSunColor * sunAlign * 0.07
-               + uAuroraColorA * uAuroraStrength * 0.035;
-  vec3 veiled = color * aerialTrans + hazeCol * (vec3(1.0) - aerialTrans);
+  airTone += (sunLight * sunAlign * 0.07 + uAuroraColorA * uAuroraStrength * 0.035) * (1.0 - uEnv.x);
+  vec3 hazeCol = airTone;
+  vec3 veiled = throughAir(color, dist, fogScale);
   return mix(veiled, hazeCol, clamp(wrapFade * 0.90, 0.0, 0.92));
 }
 
@@ -251,9 +263,10 @@ vec3 applyTendrilSmokeWrap(vec3 color, vec3 worldPos, vec3 viewDir, float hangT)
   float mistAmount = clamp(smokeLayer * (0.48 + uHazeAmount * 0.45 + uRainDensity * 0.25 + uFogBankDensity * 0.12), 0.0, 0.85);
 
   float sunAlign = safePow(max(dot(-viewDir, uSunDir), 0.0), 3.0);
-  vec3 smokeTint = mix(uFogColor * 0.62, uAmbientBottom * 0.75 + uSkyHorizon * 0.32, 0.48)
-                 + uSunColor * sunAlign * 0.10
+  vec3 smokeTint = mix(uFogColor * 0.62, fillBottom * 0.75 + mirrorLow * 0.32, 0.48)
+                 + sunLight * sunAlign * 0.10
                  + uAccentColor * (0.06 + uAuroraStrength * 0.10 + uSpriteStorm * 0.08);
+  smokeTint = mix(smokeTint, airTone * 0.55 + fillTop * 0.35, uEnv.x);
   return mix(color, smokeTint, mistAmount);
 }
 `;
@@ -426,12 +439,13 @@ void main() {
   albedo *= mix(vec3(1.0), mix(vec3(0.84, 0.81, 0.78), memAlb * 1.18, 0.75), 0.24);
 
   vec3 L = normalize(uSunDir);
+  lightHere(vWorldPos, N, V, 0.75);
   float NdotL = dot(N, L);
   float wrapDiff = clamp((NdotL + 0.18) / 1.18, 0.0, 1.0);
   float crispDiff = max(NdotL, 0.0);
   float stormDim = 1.0 - uStormIntensity * 0.36;
 
-  vec3 directSun = uSunColor * (wrapDiff * 0.20 + crispDiff * 0.12) * stormDim;
+  vec3 directSun = sunLight * (wrapDiff * 0.20 + crispDiff * 0.12) * stormDim;
 
   vec3 H = normalize(L + V);
   float NdotV = max(dot(N, V), 0.001);
@@ -439,14 +453,14 @@ void main() {
   float roughSpecMod = mix(1.36, 0.64, memRough);
   float sheenExp = mix(mix(13.0, 30.0, isEmber), mix(6.5, 16.0, isEmber), memRough);
   float softSheen = safePow(max(dot(N, H), 0.0), sheenExp) * (0.032 + isEmber * 0.08 + uDiamondRain * 0.045) * roughSpecMod * (1.0 - vPartMask.x * 0.65);
-  vec3 sunSpec = uSunColor * softSheen * stormDim;
+  vec3 sunSpec = sunLight * softSheen * stormDim;
 
   // Grounded chiaroscuro shadow contrast (deep rich espresso-umber shadow hemisphere vs blazing sunlit crest!)
   float exoticTint = clamp(uAuroraStrength + uDiamondRain + uIridescence * 0.7 + uSpriteStorm, 0.0, 1.0);
-  vec3 warmTopFill = mix(vec3(0.74, 0.60, 0.44), uAmbientTop, 0.50 + 0.50 * exoticTint);
+  vec3 warmTopFill = mix(vec3(0.74, 0.60, 0.44), fillTop, max(0.50 + 0.50 * exoticTint, uEnv.x));
   float upMask = N.y * 0.5 + 0.5;
   float shadowGround = mix(0.54, 1.0, smoothstep(-0.48, 0.38, NdotL));
-  vec3 ambient = mix(uAmbientBottom * 0.42, warmTopFill * 0.46, upMask) * shadowGround;
+  vec3 ambient = mix(fillBottom * 0.42, warmTopFill * 0.46, upMask) * shadowGround;
   float ao = 1.0 - vPartMask.x * (0.38 + 0.24 * (1.0 - gillCrease)) - waistShade * 0.30;
 
   // Translucent Honey-Amber / Thermal SSS (extra luscious in Amber Abyssal Soup, Twilight Canyon & Ember-Bellows!)
@@ -454,7 +468,7 @@ void main() {
   float backScatter = safePow(clamp(dot(V, -backLightDir), 0.0, 1.0), 2.8);
   float thinness = clamp(0.20 + vPartMask.x * 0.55 + waistShade * 0.25 + fresnel * 0.35 + (1.0 - memRough) * 0.12 + (memVein - 0.5) * 0.08, 0.0, 1.0);
   vec3 sssTint = mix(vec3(1.25, 0.48, 0.12), uAccentColor * 1.15, exoticTint * 0.35);
-  vec3 sunSSS = sssTint * uSunColor * backScatter * thinness * (0.18 + uHazeAmount * 0.10) * stormDim;
+  vec3 sunSSS = sssTint * sunLight * backScatter * thinness * (0.18 + uHazeAmount * 0.10) * stormDim;
 
   float breathGlow = 0.74 + 0.26 * sin(uTime * 0.28 + uPhase - vLocalPos.y * 2.0);
   float bellowsSeam = isEmber * smoothstep(0.65, 0.98, 0.5 + 0.5 * sin(vLocalPos.y * 26.0));
@@ -488,12 +502,13 @@ void main() {
              + sunSpec
              + boltSpec
              + sunSSS
-             + thermalCore
+             + mirrorLow * fresnel * 0.16 * uEnv.x
+             + thermalCore * glowEase
              + rimLight
              + biomeAurora
              + biomeCrystal
              + biomeUnder
-             + bioEmission;
+             + bioEmission * glowEase;
 
   if (vPartMask.z > 0.05) {
     color = applyTendrilSmokeWrap(color, vWorldPos, V, vPartMask.z * 0.55);
@@ -561,6 +576,7 @@ void main() {
   vec3 N = normalize(vWorldNormal);
   vec3 V = normalize(cameraPosition - vWorldPos);
   vec3 L = normalize(uSunDir);
+  lightHere(vWorldPos, N, V, 0.8);
 
   float hang = vTendrilData.x;
   float seed = vTendrilData.y;
@@ -570,7 +586,7 @@ void main() {
   float backLight = safePow(clamp(dot(V, -L), 0.0, 1.0), 2.8);
   float fresnel = safePow(1.0 - max(dot(N, V), 0.0), 2.4);
 
-  vec3 lit = baseCol * (uSunColor * (wrapDiff * 0.18 + backLight * 0.22) * (1.0 - uStormIntensity * 0.32) + uAmbientBottom * 0.45 + uAmbientTop * 0.28);
+  vec3 lit = baseCol * (sunLight * (wrapDiff * 0.18 + backLight * 0.22) * (1.0 - uStormIntensity * 0.32) + fillBottom * 0.45 + fillTop * 0.28);
 
   float beadPhase = fract(hang * 8.0 - uTime * (0.12 + seed * 0.07) + seed * 4.0);
   float bead = smoothstep(0.14, 0.0, abs(beadPhase - 0.5));
@@ -584,7 +600,7 @@ void main() {
   vec3 boltDiff, boltSpec;
   evalLightning(vWorldPos, N, V, 16.0, 0.15, boltDiff, boltSpec);
 
-  vec3 color = lit + baseCol * boltDiff + boltSpec + bio + evalBiomeUnderlight(N, V, 0.55);
+  vec3 color = lit + baseCol * boltDiff + boltSpec + bio * glowEase + evalBiomeUnderlight(N, V, 0.55);
   color = applyTendrilSmokeWrap(color, vWorldPos, V, hang);
   color = applyAerialIntegration(color, vWorldPos, V, 0.88);
   fragColor = vec4(sanitizeOut(color), 1.0);
@@ -700,20 +716,21 @@ void main() {
   vec3 obsidianBase = mix(vec3(0.007, 0.006, 0.016), vec3(0.032, 0.028, 0.062), chitinRelief);
 
   vec3 L = normalize(uSunDir);
+  lightHere(vWorldPos, Ncoat, V, 0.25);
   vec3 H = normalize(L + V);
   float NdotL = max(dot(N, L), 0.0);
   float specWet = safePow(max(dot(N, H), 0.0), 56.0) * (0.28 + uRainDensity * 0.18);
   float specClearcoat = safePow(max(dot(Ncoat, H), 0.0), 260.0) * (1.45 + uDiamondRain * 0.55);
   float stormDim = 1.0 - uStormIntensity * 0.22;
 
-  vec3 sunDiff = obsidianBase * uSunColor * (NdotL * 0.30 + 0.03) * stormDim;
-  vec3 sunSpec = uSunColor * (specWet + specClearcoat) * (0.22 + 0.78 * fresnel) * stormDim;
+  vec3 sunDiff = obsidianBase * sunLight * (NdotL * 0.30 + 0.03) * stormDim;
+  vec3 sunSpec = sunLight * (specWet + specClearcoat) * (0.22 + 0.78 * fresnel) * stormDim;
 
   vec3 R = reflect(-V, Ncoat);
   float reflUp = R.y * 0.5 + 0.5;
-  vec3 envRefl = mix(vec3(0.02, 0.018, 0.04), mix(uSkyHorizon * 0.42, uSkyZenith * 0.55, smoothstep(0.45, 0.92, reflUp)), reflUp);
+  vec3 envRefl = mix(vec3(0.02, 0.018, 0.04), mix(mirrorLow * 0.42, mirrorHigh * 0.55, smoothstep(0.45, 0.92, reflUp)), reflUp);
   float reflBand = 0.65 + 0.55 * noise3D(R * 3.8 + vec3(uTime * 0.04, 0.0, 0.0));
-  envRefl *= reflBand;
+  envRefl = mix(envRefl * reflBand, mirrorHigh * 0.55, uEnv.x);
 
   vec3 boltDiff, boltSpec;
   evalLightning(vWorldPos, Ncoat, V, 140.0, 1.35, boltDiff, boltSpec);
@@ -760,15 +777,15 @@ void main() {
     veilColor = veilRim + biomeArcBase * veilPulse * (0.14 + uStormIntensity * 0.42 + uSpriteStorm * 0.32 + uCallPulse * 0.95) * (1.0 - hangT * 0.48);
   }
 
-  vec3 ambient = obsidianBase * mix(uAmbientBottom * 0.30, uAmbientTop * 0.48, N.y * 0.5 + 0.5);
+  vec3 ambient = obsidianBase * mix(fillBottom * 0.30, fillTop * 0.48, N.y * 0.5 + 0.5);
   vec3 baseSurface = sunDiff + ambient + obsidianBase * boltDiff
-                   + envRefl * (0.025 + 0.46 * fresnel)
-                   + mix(vec3(0.18, 0.16, 0.34), uAccentColor * 0.38, 0.35) * fresnel * 0.20
+                   + envRefl * (0.025 + 0.055 * uEnv.x + 0.46 * fresnel)
+                   + mix(vec3(0.18, 0.16, 0.34), uAccentColor * 0.38, 0.35) * fresnel * 0.20 * mix(1.0, min(1.0, dot(behindGlow, ENV_LUMA)), uEnv.x)
                    + evalChiaroscuroRim(Ncoat, V, L, stormDim, 0.85)
                    + sunSpec + boltSpec
                    + biomeAurora + biomeCrystal + biomeUnder;
 
-  vec3 color = mix(baseSurface, baseSurface * 0.55 + veilColor, veilMask) + electricGlow;
+  vec3 color = mix(baseSurface, baseSurface * 0.55 + veilColor * glowEase, veilMask) + electricGlow * glowEase;
   if (veilMask > 0.05) {
     color = applyTendrilSmokeWrap(color, vWorldPos, V, hangT * veilMask);
   }
@@ -1081,10 +1098,13 @@ void main() {
 
   vec3 bodyBase = mix(vec3(0.012, 0.026, 0.095), vec3(0.042, 0.016, 0.115), uVariant);
   vec3 L = normalize(uSunDir);
+  lightHere(vWorldPos, N, V, 0.4);
+  // In daylight the membranes are pale and let the light through.
+  bodyBase = mix(bodyBase, mix(vec3(0.20, 0.27, 0.36), vec3(0.32, 0.24, 0.38), uVariant), 0.75 * uEnv.x * (1.0 - glowEase));
   float wrapDiff = clamp((dot(N, L) + 0.35) / 1.35, 0.0, 1.0);
   vec3 H = normalize(L + V);
   float spec = safePow(max(dot(N, H), 0.0), 64.0) * 0.22;
-  vec3 litBody = bodyBase * (uSunColor * wrapDiff * 0.16 + uAmbientTop * 0.45 + uAmbientBottom * 0.30) + uSunColor * spec * 0.22;
+  vec3 litBody = bodyBase * (sunLight * wrapDiff * 0.16 + fillTop * 0.45 + fillBottom * 0.30) + sunLight * spec * 0.22;
 
   vec3 cyanBio = vec3(0.08, 1.38, 2.15);
   vec3 cobaltBio = vec3(0.18, 0.52, 2.25);
@@ -1107,7 +1127,8 @@ void main() {
   vec3 boltDiff, boltSpec;
   evalLightning(vWorldPos, N, V, 42.0, 0.35, boltDiff, boltSpec);
 
-  vec3 color = litBody + bodyBase * boltDiff + boltSpec + biomeCrystal + neuralEmission + rimEmission;
+  vec3 color = litBody + bodyBase * boltDiff + boltSpec + biomeCrystal + (neuralEmission + rimEmission * mix(1.0, 0.45, uEnv.x)) * glowEase * mix(1.0, 0.75, uEnv.x)
+             + (mirrorLow * 0.5 * (0.05 + 0.6 * fresnel) + behindGlow * edgeGlow * 0.35) * uEnv.x;
   color = applyAerialIntegration(color, vWorldPos, V, 0.55);
   fragColor = vec4(sanitizeOut(color), 1.0);
 }
@@ -1209,12 +1230,16 @@ void main() {
   );
 
   vec3 L = normalize(uSunDir);
+  lightHere(vWorldPos, N, V, 0.55);
   vec3 H = normalize(L + V);
   float wrapDiff = clamp((dot(N, L) + 0.35) / 1.35, 0.0, 1.0);
   float memSpec = safePow(max(dot(N, H), 0.0), mix(44.0, 14.0, memRough)) * mix(0.22, 0.06, memRough);
   vec3 veilBase = mix(vec3(0.016, 0.026, 0.072), vec3(0.048, 0.018, 0.088), uVariant);
+  // The walls of the chambers scatter daylight, some milky and some stained.
+  vec3 milk = mix(mix(vec3(0.10, 0.34, 0.42), vec3(0.42, 0.40, 0.40), 0.5 + 0.5 * sin(spineT * 23.0 + uPhase)), iridCol * 0.4, 0.18);
+  veilBase = mix(veilBase, milk, 0.9 * uEnv.x * (1.0 - glowEase));
   veilBase *= mix(vec3(1.0), memAlb * 1.18, 0.26);
-  vec3 litVeil = veilBase * (uSunColor * wrapDiff * 0.16 + uAmbientTop * 0.42 + uAmbientBottom * 0.32) + uSunColor * memSpec * 0.24;
+  vec3 litVeil = veilBase * (sunLight * wrapDiff * 0.16 + fillTop * 0.42 + fillBottom * 0.32) + sunLight * memSpec * 0.24;
 
   float memVeinMod = mix(0.86, 1.16, dot(memAlb, vec3(0.35, 0.35, 0.30)));
   float striation = (0.55 + 0.45 * sin(spineT * 180.0 + finEdge * 12.0)) * memVeinMod;
@@ -1243,7 +1268,8 @@ void main() {
   vec3 boltDiff, boltSpec;
   evalLightning(vWorldPos, N, V, 32.0, 0.28, boltDiff, boltSpec);
 
-  vec3 color = litVeil + veilBase * boltDiff + boltSpec + evalAuroraBounce(vWorldPos, N, V, 0.45) + finGlow + nodeEmission + callRibbon;
+  vec3 color = litVeil + veilBase * boltDiff + boltSpec + evalAuroraBounce(vWorldPos, N, V, 0.45) + (finGlow + nodeEmission + callRibbon) * glowEase
+             + (mirrorLow * 0.45 * (0.04 + 0.5 * fresnel) + behindGlow * fresnel * 0.22) * uEnv.x;
   color = applyAerialIntegration(color, vWorldPos, V, 0.68);
   fragColor = vec4(sanitizeOut(color), 1.0);
 }
@@ -1338,6 +1364,7 @@ void main() {
   float sharpFresnel = safePow(1.0 - NdotV, 4.5);
 
   vec3 L = normalize(uSunDir);
+  lightHere(vWorldPos, N, V, 0.2);
   vec3 H = normalize(L + V);
   float NdotL = max(dot(N, L), 0.0);
   float wrapDiff = clamp((dot(N, L) + 0.35) / 1.35, 0.0, 1.0);
@@ -1355,12 +1382,12 @@ void main() {
 
   // Crisp mirror sky reflection across faceted crystalline struts
   vec3 R = reflect(-V, N);
-  vec3 envRefl = mix(uSkyHorizon * 0.45, uSkyZenith * 0.85, clamp(R.y * 0.5 + 0.5, 0.0, 1.0));
+  vec3 envRefl = mix(mirrorLow * 0.45, mirrorHigh * 0.85, clamp(R.y * 0.5 + 0.5, 0.0, 1.0));
 
-  vec3 litGlass = glassBase * (uSunColor * wrapDiff * 0.28 + uAmbientTop * 0.65 + uAmbientBottom * 0.35)
+  vec3 litGlass = glassBase * (sunLight * wrapDiff * 0.28 + fillTop * 0.65 + fillBottom * 0.35)
                 + envRefl * (0.08 + 0.55 * sharpFresnel)
-                + mix(vec3(0.65, 1.15, 1.45), prism * 1.35, 0.65) * fresnel * 0.24
-                + uSunColor * (specBroad + specDiamond) * (0.25 + 0.75 * fresnel);
+                + mix(vec3(0.65, 1.15, 1.45), prism * 1.35, 0.65) * fresnel * 0.24 * mix(1.0, min(1.0, dot(behindGlow, ENV_LUMA)), uEnv.x)
+                + sunLight * (specBroad + specDiamond) * (0.25 + 0.75 * fresnel);
 
   // Propagate the flash out from the cells and along the branching shell.
   float pulse = smoothstep(-0.15, 1.0, sin(uTime * 1.17 + uPhase - length(vLocalPos) * 3.0 - vLocalPos.y * 1.8));
@@ -1386,7 +1413,8 @@ void main() {
   vec3 boltDiff, boltSpec;
   evalLightning(vWorldPos, N, V, 120.0, 1.4, boltDiff, boltSpec);
 
-  vec3 color = litGlass + glassBase * boltDiff + boltSpec + evalCrystalIridescence(vLocalPos, N, V, L, 1.25) + emission;
+  vec3 color = litGlass + glassBase * boltDiff + boltSpec + evalCrystalIridescence(vLocalPos, N, V, L, 1.25) + emission * glowEase
+             + behindGlow * glassBase * 1.2 * uEnv.x;
   color = applyAerialIntegration(color, vWorldPos, V, 0.65);
   fragColor = vec4(sanitizeOut(color), 1.0);
 }
@@ -1464,6 +1492,7 @@ void main() {
   float fresnel = safePow(1.0 - NdotV, 2.5);
 
   vec3 L = normalize(uSunDir);
+  lightHere(vWorldPos, N, V, 0.6);
   float wrapDiff = clamp((dot(N, L) + 0.35) / 1.35, 0.0, 1.0);
   vec3 H = normalize(L + V);
   float spec = safePow(max(dot(N, H), 0.0), mix(42.0, 18.0, sail)) * mix(0.65, 0.18, sail);
@@ -1484,6 +1513,8 @@ void main() {
   float backScatter = safePow(clamp(dot(V, -backDir), 0.0, 1.0), 2.4);
   vec3 emberSSS = mix(vec3(1.85, 0.52, 0.08), vec3(1.95, 0.22, 0.35), clamp(uSpriteStorm * 0.7, 0.0, 0.7))
                 * (0.28 + backScatter * 1.15) * sail * (0.45 + 0.55 * veinSignal);
+  // Lit from behind by whatever stands there.
+  emberSSS = mix(emberSSS, vec3(1.25, 0.52, 0.20) * (behindGlow * 0.55 + sunLight * 0.22 * backScatter) * sail * (0.45 + 0.55 * veinSignal), uEnv.x);
 
   // Travelling arterial heat-exchange pulses racing from spine out to wingtips & trailing wake ribbons!
   float pulseWave = 0.5 + 0.5 * sin(span * 10.0 - uTime * 1.75 + uPhase * 2.0);
@@ -1502,10 +1533,10 @@ void main() {
 
   float shadowGround = mix(0.52, 1.0, smoothstep(-0.45, 0.35, dot(N, L)));
   float stormDim = 1.0 - uStormIntensity * 0.32;
-  vec3 lit = baseCol * (uSunColor * wrapDiff * 0.26 * stormDim + (uAmbientTop * 0.36 + uAmbientBottom * 0.55) * shadowGround + boltDiff)
-           + uSunColor * spec * 0.38 * stormDim + boltSpec
+  vec3 lit = baseCol * (sunLight * wrapDiff * 0.26 * stormDim + (fillTop * 0.36 + fillBottom * 0.55) * shadowGround + boltDiff)
+           + sunLight * spec * 0.38 * stormDim + boltSpec
            + evalChiaroscuroRim(N, V, L, stormDim, 1.25)
-           + emberSSS + emberGlow + callFlash
+           + emberSSS + (emberGlow + callFlash) * glowEase + mirrorLow * 0.4 * (0.03 + 0.4 * fresnel) * uEnv.x
            + evalBiomeUnderlight(N, V, 0.85);
 
   if (ribbonT > 0.1) {
@@ -1618,6 +1649,7 @@ void main() {
   float fresnel = safePow(1.0 - NdotV, 2.4);
 
   vec3 L = normalize(uSunDir);
+  lightHere(vWorldPos, N, V, 0.55);
   float wrapDiff = clamp((dot(N, L) + 0.35) / 1.35, 0.0, 1.0);
   vec3 H = normalize(L + V);
   float spec = safePow(max(dot(N, H), 0.0), mix(48.0, 18.0, memRough)) * mix(0.38, 0.16, memRough);
@@ -1627,13 +1659,14 @@ void main() {
   vec3 rosePlum = vec3(0.24, 0.095, 0.14);
   vec3 baseBody = mix(deepIndigo, rosePlum, clamp(uIridescence * 0.85 + (1.0 - uAuroraStrength) * 0.25, 0.0, 0.85));
   // Subtle ribbed meridian striping around the sculpted scalloped torus lobes + restrained membrane veining
+  baseBody = mix(baseBody, mix(vec3(0.15, 0.13, 0.24), vec3(0.42, 0.30, 0.27), max(cilia, hangT)), 0.8 * uEnv.x * (1.0 - glowEase));
   float rib = 0.5 + 0.5 * cos(ang * 16.0);
   baseBody *= (0.72 + 0.56 * rib) * mix(vec3(1.0), memAlb * 1.16, 0.24);
 
   float shadowGround = mix(0.55, 1.0, smoothstep(-0.45, 0.35, dot(N, L)));
   float stormDim = 1.0 - uStormIntensity * 0.32;
-  vec3 litBody = baseBody * (uSunColor * wrapDiff * 0.24 * stormDim + (uAmbientTop * 0.44 + uAmbientBottom * 0.34) * shadowGround)
-               + uSunColor * spec * 0.28 * stormDim
+  vec3 litBody = baseBody * (sunLight * wrapDiff * 0.24 * stormDim + (fillTop * 0.44 + fillBottom * 0.34) * shadowGround)
+               + sunLight * spec * 0.28 * stormDim
                + evalChiaroscuroRim(N, V, L, stormDim, 0.95);
 
   // Circumferential pulsing bioluminescent wave racing serenely around the 48 inward cilia & halo ridge!
@@ -1661,7 +1694,7 @@ void main() {
   vec3 color = litBody + baseBody * boltDiff + boltSpec
              + evalAuroraBounce(vWorldPos, N, V, 0.65)
              + evalCrystalIridescence(vLocalPos, N, V, L, 0.75)
-             + emission;
+             + emission * glowEase + (mirrorLow * 0.4 * (0.04 + 0.5 * fresnel) + behindGlow * fresnel * 0.18) * uEnv.x;
 
   if (hangT > 0.05) {
     color = applyTendrilSmokeWrap(color, vWorldPos, V, hangT);
@@ -1801,6 +1834,7 @@ layout(location = 0) out vec4 fragColor;
 void main() {
   vec3 V = normalize(cameraPosition - vWorldPos);
   vec3 N = normalize(vWorldNormal);
+  lightHere(vWorldPos, vec3(0.0, 1.0, 0.0), V, 1.0);
   float hang = vMistData.x;
   float seed = vMistData.y;
 
@@ -1826,10 +1860,11 @@ void main() {
   if (alpha < 0.008) discard;
 
   float sunAlign = safePow(max(dot(-V, uSunDir), 0.0), 3.0);
-  vec3 mistCol = mix(uFogColor * 0.62, uSkyHorizon * 0.56 + uAmbientBottom * 0.35, 0.45)
-               + uSunColor * (0.07 + sunAlign * 0.20) * (1.0 - uStormIntensity * 0.35)
+  vec3 mistCol = mix(uFogColor * 0.62, mirrorLow * 0.56 + fillBottom * 0.35, 0.45)
+               + sunLight * (0.07 + sunAlign * 0.20) * (1.0 - uStormIntensity * 0.35)
                + uAuroraColorA * uAuroraStrength * 0.16
                + uAccentColor * (0.05 + uSpriteStorm * 0.10 + uIridescence * 0.08);
+  mistCol = mix(mistCol, airTone * 0.6 + fillTop * 0.35 + sunLight * 0.06 * sunAlign, uEnv.x);
 
   fragColor = vec4(sanitizeOut(mistCol) * alpha, alpha);
 }

@@ -10,6 +10,8 @@
  * - Additive HDR plasma trails, wingtip ribbons & stun flashes render premultipliedAlpha: true with a = 0.0
  */
 
+import { SKY_LIGHT_GLSL } from '../rendering/skyLight.js';
+
 const COMMON_HP_FRAG_HEADER = /* glsl */ `
 precision highp float;
 
@@ -129,6 +131,12 @@ vec3 iridescentSpectrum(float phaseVal) {
   return 0.52 + 0.48 * cos(6.28318 * (phaseVal + vec3(0.0, 0.33, 0.67)));
 }
 
+${SKY_LIGHT_GLSL}
+// The light at this point of the body. Everything below works with it.
+void lightHere(vec3 at, vec3 n, vec3 v, float rough) {
+  gatherLight(at, n, v, safeNorm(uSunDir), uSunColor, uSkyZenith, uSkyHorizon, uAmbientTop, uAmbientBottom, uFogColor, rough);
+}
+
 void evalLightning(
   vec3 worldPos,
   vec3 N,
@@ -162,14 +170,17 @@ vec3 evalAuroraBounce(vec3 worldPos, vec3 N, vec3 V, float scaleAmt) {
   float rim = safePow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.4);
   float wave = 0.5 + 0.5 * sin(worldPos.x * 0.015 + worldPos.z * 0.012 + uTime * 0.9);
   vec3 auroraCol = mix(uAuroraColorA, uAuroraColorB, wave);
-  return auroraCol * (upward * 0.42 + rim * 0.70) * uAuroraStrength * scaleAmt;
+  return auroraCol * (upward * 0.42 + rim * 0.70) * uAuroraStrength * scaleAmt * (1.0 - 0.7 * uEnv.x);
 }
 
 // Dramatic chiaroscuro backlit golden/sunlit rim-scatter (matching Cosmos Twilight Canyon & sunlit cloud cliffs!)
 vec3 evalSunBacklitRim(vec3 N, vec3 V, vec3 L, float fresnel, float stormDim, float strength) {
   float backAlign = smoothstep(-0.25, 0.92, dot(-V, L));
   float grazedSun = smoothstep(-0.20, 0.75, dot(N, L) * 0.5 + 0.5);
-  return uSunColor * fresnel * (0.08 + 0.34 * backAlign) * (0.42 + 0.58 * grazedSun) * stormDim * strength;
+  vec3 plain = sunLight * fresnel * (0.08 + 0.34 * backAlign) * (0.42 + 0.58 * grazedSun) * stormDim;
+  float facing = safePow(max(dot(-V, L), 0.0), 6.0);
+  vec3 around = behindGlow * fresnel * 0.62 + sunLight * fresnel * fresnel * (0.04 * grazedSun + 0.22 * facing) * stormDim;
+  return mix(plain, around, uEnv.x) * strength;
 }
 
 vec3 evalCrystalSheen(vec3 localPos, vec3 N, vec3 V, vec3 L, float scaleAmt) {
@@ -179,6 +190,7 @@ vec3 evalCrystalSheen(vec3 localPos, vec3 N, vec3 V, vec3 L, float scaleAmt) {
   float fresnel = safePow(1.0 - NdotV, 3.0);
   vec3 irid = iridescentSpectrum((1.0 - NdotV) * 1.6 + localPos.z * 0.9 + uTime * 0.14);
   vec3 rim = mix(vec3(0.62, 0.95, 1.20), irid, 0.62) * fresnel * (uIridescence * 0.36 + uDiamondRain * 0.44);
+  rim *= mix(1.0, min(1.3, 1.5 * dot(behindGlow, ENV_LUMA)), uEnv.x);
 
   vec3 glint = vec3(0.0);
   if (uDiamondRain > 0.05) {
@@ -205,8 +217,6 @@ vec3 applyAerialDissolve(vec3 color, vec3 worldPos, vec3 viewDir, float strength
   float dist = length(worldPos - cameraPosition);
   float bankFactor = clamp(uFogBankDensity, 0.4, 2.0);
   float fogScale = (0.00028 + uHazeAmount * 0.00034 + (bankFactor - 0.7) * 0.00014) * strength;
-  vec3 aerialBeta = vec3(0.84, 0.98, 1.24) * fogScale;
-  vec3 aerialTrans = exp(-aerialBeta * dist);
   // Large, moving pockets of mist hide the silhouette. Keep solid depth
   // wherever the body remains visible so lightning stays behind it.
   float visibility = min(uScaleFade, presenceFade);
@@ -218,10 +228,9 @@ vec3 applyAerialDissolve(vec3 color, vec3 worldPos, vec3 viewDir, float strength
   }
   float edgeDissolve = 1.0 - smoothstep(0.06, 0.52, visibility);
   float sunAlign = safePow(max(dot(-viewDir, safeNorm(uSunDir)), 0.0), 4.5);
-  vec3 hazeCol = mix(uFogColor * 0.60, uSkyHorizon * 0.56, 0.44)
-               + uSunColor * sunAlign * 0.07
-               + uAuroraColorA * uAuroraStrength * 0.035;
-  vec3 veiled = color * aerialTrans + hazeCol * (vec3(1.0) - aerialTrans);
+  airTone += (sunLight * sunAlign * 0.07 + uAuroraColorA * uAuroraStrength * 0.035) * (1.0 - uEnv.x);
+  vec3 hazeCol = airTone;
+  vec3 veiled = throughAir(color, dist, fogScale);
   return mix(veiled, hazeCol, clamp(edgeDissolve * 0.92, 0.0, 0.92));
 }
 `;
@@ -395,6 +404,7 @@ void main() {
     albedo = mix(albedo, albedo * chitinMod, mix(0.26, 0.16, finMask));
   }
 
+  lightHere(vWorldPos, N, V, 0.45);
   float NdotV = clamp(dot(N, V), 0.001, 1.0);
   float fresnel = safePow(1.0 - NdotV, 2.5);
   float NdotL = dot(N, L);
@@ -407,9 +417,9 @@ void main() {
   vec3 backDir = safeNorm(L + N * 0.4);
   float backScatter = safePow(clamp(dot(V, -backDir), 0.0, 1.0), 2.8);
 
-  vec3 litSurface = albedo * (uSunColor * wrapDiff * 0.26 * stormDim + uAmbientTop * 0.52 + uAmbientBottom * 0.36)
-                  + uSunColor * spec * stormDim * (0.45 + 0.55 * fresnel)
-                  + finTint * uSunColor * backScatter * finMask * 0.24 * stormDim;
+  vec3 litSurface = albedo * (sunLight * wrapDiff * 0.26 * stormDim + fillTop * 0.52 + fillBottom * 0.36)
+                  + sunLight * spec * stormDim * (0.45 + 0.55 * fresnel)
+                  + finTint * sunLight * backScatter * finMask * 0.24 * stormDim;
 
   // Pulsing alarm organs + fleeing startled bioluminescence wave (graceful oceanic pulse)
   float pulseWave = 0.5 + 0.5 * sin(axialT * 12.0 - uTime * 2.4 - alarm * 1.3 + instPhase);
@@ -432,8 +442,9 @@ void main() {
              + evalSunBacklitRim(N, V, L, fresnel, stormDim, 0.65 + finMask * 0.55)
              + evalAuroraBounce(vWorldPos, N, V, 0.55)
              + evalCrystalSheen(vLocalPos, N, V, L, crystalSheenBoost)
-             + calmGlow * 0.48
-             + panicGlow * 0.63;
+             + mirrorLow * 0.45 * (0.04 + 0.5 * fresnel) * uEnv.x
+             + calmGlow * 0.48 * glowEase
+             + panicGlow * 0.63 * mix(1.0, glowEase, 0.5);
 
   color = applyAerialDissolve(color, vWorldPos, V, 0.62, uBiomePresence);
   fragColor = vec4(sanitizeHdr(color), 1.0);
@@ -586,6 +597,7 @@ void main() {
   vec3 N = perturbNormalMicro(geoN, vWorldPos, chitinUv, chitinNormTex, 0.42 * armorMask);
   // Subtle damp clearcoat layer partially smooths over underlying chitin micro-striations
   vec3 Ncoat = safeNorm(mix(geoN, N, 0.32));
+  lightHere(vWorldPos, Ncoat, V, 0.12);
 
   float NdotV = clamp(dot(N, V), 0.001, 1.0);
   float fresnel = safePow(1.0 - NdotV, 3.2);
@@ -611,11 +623,11 @@ void main() {
   float specCoat = safePow(max(dot(Ncoat, H), 0.0), mix(120.0, 230.0, chitinGloss)) * mix(0.75, 1.75, safePow(chitinGloss, 1.15));
   vec3 R = reflect(-V, Ncoat);
   float reflUp = R.y * 0.5 + 0.5;
-  vec3 envRefl = mix(uAmbientBottom * 0.25, mix(uSkyHorizon * 0.45, uSkyZenith * 0.55, smoothstep(0.4, 0.9, reflUp)), reflUp);
+  vec3 envRefl = mix(mix(fillBottom * 0.25, mix(mirrorLow * 0.45, mirrorHigh * 0.55, smoothstep(0.4, 0.9, reflUp)), reflUp), mirrorHigh * 0.55, uEnv.x);
 
-  vec3 litBody = carapaceCol * (uSunColor * (NdotL * 0.32 + 0.05) * stormDim + mix(uAmbientBottom * 0.35, uAmbientTop * 0.55, N.y * 0.5 + 0.5))
-               + uSunColor * (specBroad + specCoat) * (0.28 + 0.72 * fresnel) * stormDim
-               + envRefl * (0.04 + 0.44 * fresnel) * mix(0.62, 1.24, chitinGloss);
+  vec3 litBody = carapaceCol * (sunLight * (NdotL * 0.32 + 0.05) * stormDim + mix(fillBottom * 0.35, fillTop * 0.55, N.y * 0.5 + 0.5))
+               + sunLight * (specBroad + specCoat) * (0.28 + 0.72 * fresnel) * stormDim
+               + envRefl * (0.04 + 0.05 * uEnv.x + 0.44 * fresnel) * mix(0.62, 1.24, chitinGloss);
 
   // Biome-adapted apex predator plasma hue (emerald in Phosphine/Aurora, crimson in Squall/Cyclone, violet-cyan in Obsidian!)
   vec3 apexPrimary = mix(vec3(0.18, 1.55, 2.20), uAccentColor * 2.10, 0.72);
@@ -666,9 +678,7 @@ void main() {
              + evalSunBacklitRim(N, V, L, fresnel, stormDim, 0.82)
              + evalAuroraBounce(vWorldPos, N, V, 0.75)
              + evalCrystalSheen(vLocalPos, N, V, L, 0.85)
-             + combEmission
-             + seamGlow
-             + headEmission
+             + (combEmission * glowEase * mix(1.0, 0.6, uEnv.x) + seamGlow + headEmission) * glowEase
              + strikeGlow;
 
   color = applyAerialDissolve(color, vWorldPos, V, 0.58, uBiomePresence);
@@ -767,6 +777,7 @@ void main() {
   float normStrength = mix(0.42, 0.22, bladeMask) * (1.0 - opticMask * 0.75);
   vec3 N = perturbNormalMicro(geoN, vWorldPos, chitinUv, chitinNormTex, normStrength);
 
+  lightHere(vWorldPos, N, V, 0.2);
   float NdotV = clamp(dot(N, V), 0.001, 1.0);
   float fresnel = safePow(1.0 - NdotV, 2.8);
   float NdotL = dot(N, L);
@@ -790,10 +801,10 @@ void main() {
   // Sunlit backlit membrane subsurface scattering across translucent crescent wingblades
   vec3 backDir = safeNorm(L + N * 0.45);
   float backScatter = safePow(clamp(dot(V, -backDir), 0.0, 1.0), 2.6);
-  vec3 wingSSS = mix(uAccentColor, vec3(0.95, 1.15, 1.35), 0.35) * uSunColor * backScatter * bladeMask * 0.28 * stormDim;
+  vec3 wingSSS = mix(uAccentColor, vec3(0.95, 1.15, 1.35), 0.35) * sunLight * backScatter * bladeMask * 0.28 * stormDim;
 
-  vec3 litBody = albedo * (uSunColor * wrapDiff * 0.28 * stormDim + mix(uAmbientBottom * 0.38, uAmbientTop * 0.58, N.y * 0.5 + 0.5))
-               + uSunColor * (specSharp + specBroad) * (0.3 + 0.7 * fresnel) * stormDim
+  vec3 litBody = albedo * (sunLight * wrapDiff * 0.28 * stormDim + mix(fillBottom * 0.38, fillTop * 0.58, N.y * 0.5 + 0.5))
+               + sunLight * (specSharp + specBroad) * (0.3 + 0.7 * fresnel) * stormDim
                + wingSSS;
 
   // Strobing predatory flank & razor-wingtip chevrons (hypnotic oceanic hunting cadence)
@@ -826,8 +837,8 @@ void main() {
              + evalSunBacklitRim(N, V, L, fresnel, stormDim, 0.95 + bladeMask * 0.45)
              + evalAuroraBounce(vWorldPos, N, V, 0.65)
              + evalCrystalSheen(vLocalPos, N, V, L, 1.10)
-             + flankStrobe
-             + opticGlow;
+             + mirrorHigh * 0.53 * (0.07 + 0.5 * fresnel) * mix(0.6, 1.0, chitinGloss) * uEnv.x
+             + (flankStrobe * glowEase + opticGlow) * glowEase;
 
   color = applyAerialDissolve(color, vWorldPos, V, 0.54, uBiomePresence);
   fragColor = vec4(sanitizeHdr(color), 1.0);
